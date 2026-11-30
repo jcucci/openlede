@@ -1,0 +1,19 @@
+# Binaries
+/bin/
+/openlede
+*.exe
+
+# Local runtime data & config overrides
+/data/
+*.db
+*.db-shm
+*.db-wal
+config.yaml
+config.local.yaml
+.env
+
+# OS & editor files
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,13 @@
+# Sample systemd --user unit. Adjust WorkingDirectory and ExecStart paths to match your install location.
+[Unit]
+Description=OpenLede personal daily news briefing (web + scheduler)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/openlede
+ExecStart=%h/projects/openlede/bin/openlede run -config %h/projects/openlede/config.yaml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

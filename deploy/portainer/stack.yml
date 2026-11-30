@@ -1,0 +1,45 @@
+# Homelab / Portainer Stack (zero host config files required).
+#
+# Deploy directly in Portainer (Stacks -> Add stack -> Git repository or Web editor):
+# - Seeds starter free/open feeds & interests into the named volume on first boot.
+# - Manage sources & hierarchical interests anytime from the Web UI (/sources, /interests).
+# - Configure timezone (TZ) and optional AI provider via Portainer Stack environment variables.
+#
+# Access at: http://<docker-host>:8080
+
+services:
+  aggregator:
+    image: ${OPENLEDE_IMAGE:-ghcr.io/jcucci/openlede:latest}
+    command: ["daemon", "-config", "/app/config.example.yaml"]
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: ${TZ:-UTC}
+      OPENLEDE_DB: /data/openlede.db
+      OPENLEDE_AI_PROVIDER: ${OPENLEDE_AI_PROVIDER:-extractive}
+      OPENLEDE_AI_ENDPOINT: ${OPENLEDE_AI_ENDPOINT:-}
+      OPENLEDE_AI_MODEL: ${OPENLEDE_AI_MODEL:-}
+      OPENLEDE_AI_API_KEY: ${OPENLEDE_AI_API_KEY:-}
+    volumes:
+      - openlede-data:/data
+
+  web:
+    image: ${OPENLEDE_IMAGE:-ghcr.io/jcucci/openlede:latest}
+    command: ["serve", "-addr", ":8080"]
+    restart: unless-stopped
+    ports:
+      - "${OPENLEDE_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-UTC}
+      OPENLEDE_DB: /data/openlede.db
+    volumes:
+      - openlede-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  openlede-data:

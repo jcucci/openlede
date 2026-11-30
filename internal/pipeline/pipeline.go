@@ -1,0 +1,367 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/jcucci/openlede/internal/config"
+	"github.com/jcucci/openlede/internal/dedup"
+	"github.com/jcucci/openlede/internal/ingest"
+	"github.com/jcucci/openlede/internal/paywall"
+	"github.com/jcucci/openlede/internal/store"
+	"github.com/jcucci/openlede/internal/summarize"
+	"github.com/jcucci/openlede/internal/topics"
+)
+
+// ErrAlreadyRunning is returned when RunOnce is invoked while another pass is in progress.
+var ErrAlreadyRunning = errors.New("ingestion run already in progress")
+
+// RunStats reports what happened during an ingestion and edition generation pass.
+type RunStats struct {
+	EditionDate    string
+	SourcesFetched int
+	SourcesFailed  int
+	ArticlesIngest int
+	PaywalledSkip  int
+	FetchErrorSkip int
+	StoriesBuilt   int
+	Duration       time.Duration
+}
+
+// Pipeline coordinates fetching, paywall/license filtering, topic matching, dedup, and summarization.
+type Pipeline struct {
+	Cfg        *config.Config
+	Store      *store.Store
+	Fetcher    *ingest.Fetcher
+	Detector   *paywall.Detector
+	Summarizer summarize.Summarizer
+
+	mu sync.Mutex
+}
+
+func New(cfg *config.Config, st *store.Store) *Pipeline {
+	return &Pipeline{
+		Cfg:        cfg,
+		Store:      st,
+		Fetcher:    ingest.NewFetcher(cfg.Ingest.UserAgent, time.Duration(cfg.Ingest.TimeoutSeconds)*time.Second),
+		Detector:   paywall.NewDetector(cfg.Paywall.EffectiveBlockedDomains(), cfg.Paywall.AllowedCopyLicenses),
+		Summarizer: summarize.New(cfg.Summarizer),
+	}
+}
+
+// RunOnce executes a full ingest -> filter -> rescore -> cluster -> summarize cycle for today's daily edition.
+func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
+	if !p.mu.TryLock() {
+		return RunStats{}, ErrAlreadyRunning
+	}
+	defer p.mu.Unlock()
+
+	start := time.Now()
+	editionDate := start.Format("2006-01-02")
+	stats := RunStats{EditionDate: editionDate}
+
+	sources, err := p.Store.ListSources(ctx, true)
+	if err != nil {
+		return stats, fmt.Errorf("list sources: %w", err)
+	}
+	interestTree, err := p.Store.ListInterestTree(ctx, true)
+	if err != nil {
+		return stats, fmt.Errorf("list interests: %w", err)
+	}
+
+	concurrency := p.Cfg.Ingest.Concurrency
+	if concurrency < 1 {
+		concurrency = 1
+	}
+
+	cutoff := time.Now().UTC().Add(-time.Duration(p.Cfg.Ingest.MaxArticleAgeHours) * time.Hour)
+
+	type fetchResult struct {
+		source store.Source
+		items  []ingest.FeedItem
+		err    error
+	}
+
+	// Step 1: fetch feeds concurrently.
+	sem := make(chan struct{}, concurrency)
+	feedResults := make([]fetchResult, len(sources))
+	var wg sync.WaitGroup
+	for i, src := range sources {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(idx int, s store.Source) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				feedResults[idx] = fetchResult{source: s, err: ctx.Err()}
+				return
+			}
+			items, err := p.Fetcher.FetchFeed(ctx, s.URL, p.Cfg.Ingest.MaxItemsPerFeed)
+			feedResults[idx] = fetchResult{source: s, items: items, err: err}
+		}(i, src)
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return stats, ctx.Err()
+	}
+
+	type candidateItem struct {
+		source store.Source
+		item   ingest.FeedItem
+	}
+	var candidates []candidateItem
+	for _, res := range feedResults {
+		if res.err != nil {
+			stats.SourcesFailed++
+			log.Printf("source %q (%s) failed: %v", res.source.Name, res.source.URL, res.err)
+			continue
+		}
+		stats.SourcesFetched++
+		_ = p.Store.MarkSourceFetched(ctx, res.source.ID, time.Now().UTC())
+		for _, item := range res.items {
+			if !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
+				continue
+			}
+			candidates = append(candidates, candidateItem{source: res.source, item: item})
+		}
+	}
+
+	// Step 2: fetch & analyze candidate article pages concurrently with a bounded worker pool.
+	analyzed := make([]analyzedItem, len(candidates))
+	pageSem := make(chan struct{}, concurrency)
+	var pageWG sync.WaitGroup
+
+	for i, cand := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		pageWG.Add(1)
+		go func(idx int, c candidateItem) {
+			defer pageWG.Done()
+			select {
+			case pageSem <- struct{}{}:
+				defer func() { <-pageSem }()
+			case <-ctx.Done():
+				return
+			}
+			analyzed[idx] = p.analyzeCandidate(ctx, c.source, c.item, interestTree)
+		}(i, cand)
+	}
+	pageWG.Wait()
+	if ctx.Err() != nil {
+		return stats, ctx.Err()
+	}
+
+	// Step 3: persist results sequentially into SQLite.
+	for _, a := range analyzed {
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		if a.paywalled != "" {
+			stats.PaywalledSkip++
+			_ = p.Store.MarkArticlePaywalled(ctx, a.paywalled)
+			continue
+		}
+		if a.fetchErr {
+			stats.FetchErrorSkip++
+			continue
+		}
+		if a.article == nil {
+			continue
+		}
+		if _, err := p.Store.UpsertArticle(ctx, *a.article); err != nil {
+			log.Printf("upsert article %q: %v", a.article.CanonicalURL, err)
+			continue
+		}
+		stats.ArticlesIngest++
+	}
+
+	// Step 4: re-score all recent free articles against current interest tree (reflects Web UI edits).
+	recentAll, err := p.Store.ListRecentFreeArticles(ctx, cutoff, 0)
+	if err != nil {
+		return stats, fmt.Errorf("list recent articles: %w", err)
+	}
+	var eligible []store.Article
+	for i := range recentAll {
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		art := recentAll[i]
+		body := art.FullText
+		if len(body) < len(art.Excerpt) {
+			body = art.Excerpt
+		}
+		m := p.scoreTopics(art.Title, body, interestTree)
+		art.MatchedTopics = m.MatchedPaths
+		art.RelevanceScore = m.Score
+		_ = p.Store.UpdateArticleTopics(ctx, art.ID, art.MatchedTopics, art.RelevanceScore)
+		if art.RelevanceScore >= p.Cfg.Edition.MinRelevanceScore {
+			eligible = append(eligible, art)
+		}
+	}
+
+	// Step 5: deduplicate, cluster, and summarize top stories.
+	clusters := dedup.ClusterArticles(eligible, p.Cfg.Edition.DedupSimilarity)
+	if len(clusters) > p.Cfg.Edition.MaxStoriesPerDay {
+		clusters = clusters[:p.Cfg.Edition.MaxStoriesPerDay]
+	}
+
+	stories := make([]store.Story, 0, len(clusters))
+	articleTotal := 0
+	for _, cl := range clusters {
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		sum, err := p.Summarizer.Summarize(ctx, cl.PrimaryTopic, cl.Articles)
+		if err != nil {
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			log.Printf("summarize story %q: %v", cl.Articles[0].Title, err)
+			continue
+		}
+		stories = append(stories, store.Story{
+			EditionDate:     editionDate,
+			PrimaryTopic:    cl.PrimaryTopic,
+			Title:           sum.Title,
+			BriefSummary:    sum.Brief,
+			DetailedSummary: sum.Detailed,
+			Score:           cl.Score,
+			Provider:        sum.Provider,
+			Articles:        cl.Articles,
+		})
+		articleTotal += len(cl.Articles)
+	}
+
+	edition := store.Edition{
+		Date:         editionDate,
+		GeneratedAt:  time.Now().UTC(),
+		StoryCount:   len(stories),
+		ArticleCount: articleTotal,
+		IntroNote:    fmt.Sprintf("Curated %d deduplicated stories from %d open, non-paywalled articles.", len(stories), articleTotal),
+		Stories:      stories,
+	}
+	if err := p.Store.SaveEdition(ctx, edition); err != nil {
+		return stats, fmt.Errorf("save edition: %w", err)
+	}
+
+	// Prune old unreferenced articles (> 30 days) to keep SQLite compact.
+	if _, err := p.Store.PruneOldArticles(ctx, time.Now().UTC().Add(-30*24*time.Hour)); err != nil {
+		log.Printf("prune old articles: %v", err)
+	}
+
+	stats.StoriesBuilt = len(stories)
+	stats.Duration = time.Since(start)
+	return stats, nil
+}
+
+type analyzedItem struct {
+	article   *store.Article
+	paywalled string
+	fetchErr  bool
+}
+
+func (p *Pipeline) analyzeCandidate(ctx context.Context, src store.Source, item ingest.FeedItem, interestTree []store.Interest) analyzedItem {
+	canonical := ingest.CanonicalizeURL(item.URL)
+	outbound := ingest.SanitizeOutboundURL(item.URL)
+	if outbound == "" {
+		return analyzedItem{fetchErr: true}
+	}
+	if p.Detector.IsBlockedURL(canonical) {
+		return analyzedItem{paywalled: canonical}
+	}
+
+	var pageHTML string
+	statusCode := 200
+	if p.Cfg.Ingest.FetchArticlePages {
+		body, code, finalURL, err := p.Fetcher.Get(ctx, item.URL)
+		statusCode = code
+		if finalURL != "" {
+			if p.Detector.IsBlockedURL(finalURL) {
+				return analyzedItem{paywalled: ingest.CanonicalizeURL(finalURL)}
+			}
+			canonical = ingest.CanonicalizeURL(finalURL)
+			if san := ingest.SanitizeOutboundURL(finalURL); san != "" {
+				outbound = san
+			}
+		}
+		if err != nil {
+			if code == 402 {
+				return analyzedItem{paywalled: canonical}
+			}
+			// Do not fall through as "free" on 403/404/5xx/timeouts.
+			return analyzedItem{fetchErr: true}
+		}
+		pageHTML = string(body)
+	}
+
+	verdict := p.Detector.Analyze(canonical, statusCode, pageHTML, src.License, src.AllowFullCopy)
+	if verdict.Status == paywall.StatusPaywalled {
+		return analyzedItem{paywalled: canonical}
+	}
+	if verdict.Status != paywall.StatusFree {
+		return analyzedItem{fetchErr: true}
+	}
+
+	analysisText := item.Content
+	if len(verdict.ExtractedText) > len(analysisText) {
+		analysisText = verdict.ExtractedText
+	}
+	excerpt := item.Excerpt
+	if excerpt == "" {
+		excerpt = ingest.Truncate(analysisText, 400)
+	}
+
+	match := p.scoreTopics(item.Title, analysisText, interestTree)
+	if match.Score == 0 {
+		return analyzedItem{}
+	}
+
+	// Respect licensing: only persist full article text when copying is explicitly allowed.
+	storedFullText := ""
+	if verdict.AllowCopy {
+		storedFullText = analysisText
+	}
+
+	art := &store.Article{
+		SourceID:       src.ID,
+		CanonicalURL:   canonical,
+		OriginalURL:    outbound,
+		Title:          item.Title,
+		Author:         item.Author,
+		PublishedAt:    item.PublishedAt,
+		Excerpt:        excerpt,
+		FullText:       storedFullText,
+		License:        verdict.License,
+		AllowCopy:      verdict.AllowCopy,
+		PaywallStatus:  verdict.Status,
+		ContentHash:    ingest.ContentHash(item.Title, analysisText),
+		MatchedTopics:  match.MatchedPaths,
+		RelevanceScore: match.Score,
+	}
+	return analyzedItem{article: art}
+}
+
+func (p *Pipeline) scoreTopics(title, body string, interestTree []store.Interest) topics.MatchResult {
+	m := topics.Match(title, body, interestTree)
+	if m.Score == 0 && p.Cfg.Edition.IncludeGeneralMatch {
+		minScore := p.Cfg.Edition.MinRelevanceScore
+		if minScore <= 0 {
+			minScore = 1.0
+		}
+		return topics.MatchResult{
+			MatchedPaths: []string{"General"},
+			PrimaryTopic: "General",
+			Score:        minScore,
+		}
+	}
+	return m
+}

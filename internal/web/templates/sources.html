@@ -1,0 +1,77 @@
+{{template "header" .}}
+
+<section class="card">
+  <h2 class="topic-heading">Add a News Source</h2>
+  <form method="post" action="/sources">
+    <div class="form-grid">
+      <div>
+        <label for="name">Name</label>
+        <input id="name" name="name" type="text" placeholder="e.g. RNZ Sport" required>
+      </div>
+      <div>
+        <label for="url">Feed URL (RSS / Atom / JSON Feed)</label>
+        <input id="url" name="url" type="url" placeholder="https://example.org/rss.xml" required>
+      </div>
+      <div>
+        <label for="license">License (optional)</label>
+        <input id="license" name="license" type="text" placeholder="e.g. CC-BY-4.0">
+      </div>
+    </div>
+    <p style="margin:0.85rem 0 0;">
+      <label style="display:inline-flex;align-items:center;gap:0.45rem;color:var(--text);">
+        <input type="checkbox" name="allow_full_copy" value="1">
+        Allow storing local full-text copy (only check for open-licensed / permitted sources)
+      </label>
+    </p>
+    <p style="margin:0.9rem 0 0;">
+      <button class="btn btn-primary" type="submit">Add Source</button>
+    </p>
+  </form>
+</section>
+
+<section class="card">
+  <h2 class="topic-heading">Configured Sources ({{len .Sources}})</h2>
+  {{if .Sources}}
+  <table>
+    <thead>
+      <tr>
+        <th>Source</th>
+        <th>License / Copy</th>
+        <th>Status</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Sources}}
+      <tr>
+        <td>
+          <strong>{{.Name}}</strong><br>
+          <span class="muted" style="font-size:0.8rem;word-break:break-all;">{{.URL}}</span>
+        </td>
+        <td>
+          {{if .License}}<code>{{.License}}</code>{{else}}<span class="muted">Summary + link</span>{{end}}
+          {{if .AllowFullCopy}}<br><span class="pill open-copy">Copy allowed</span>{{end}}
+        </td>
+        <td>
+          {{if .Enabled}}Active{{else}}<span class="muted">Paused</span>{{end}}
+          {{if .LastFetchedAt}}<br><span class="muted" style="font-size:0.78rem;">{{.LastFetchedAt.Format "Jan 02 15:04"}}</span>{{end}}
+        </td>
+        <td>
+          <form class="inline-form" method="post" action="/sources/{{.ID}}/toggle">
+            <input type="hidden" name="enabled" value="{{if .Enabled}}0{{else}}1{{end}}">
+            <button class="btn" type="submit">{{if .Enabled}}Pause{{else}}Enable{{end}}</button>
+          </form>
+          <form class="inline-form" method="post" action="/sources/{{.ID}}/delete">
+            <button class="btn btn-danger" type="submit">Delete</button>
+          </form>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="muted">No sources configured yet.</p>
+  {{end}}
+</section>
+
+{{template "footer" .}}

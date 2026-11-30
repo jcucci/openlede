@@ -1,0 +1,297 @@
+package config
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"time"
+	"unicode"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config holds all runtime settings for openlede.
+type Config struct {
+	Server     ServerConfig     `yaml:"server"`
+	Storage    StorageConfig    `yaml:"storage"`
+	Schedule   ScheduleConfig   `yaml:"schedule"`
+	Ingest     IngestConfig     `yaml:"ingest"`
+	Paywall    PaywallConfig    `yaml:"paywall"`
+	Summarizer SummarizerConfig `yaml:"summarizer"`
+	Edition    EditionConfig    `yaml:"edition"`
+	Sources    []SourceConfig   `yaml:"sources"`
+	Interests  []InterestConfig `yaml:"interests"`
+}
+
+type ServerConfig struct {
+	Addr  string `yaml:"addr"`
+	Title string `yaml:"title"`
+}
+
+type StorageConfig struct {
+	SQLitePath string `yaml:"sqlite_path"`
+}
+
+type ScheduleConfig struct {
+	// Interval between ingestion runs in daemon/run mode (e.g. "6h", "24h").
+	Interval string `yaml:"interval"`
+	// RunImmediately triggers an ingestion pass right when daemon/run starts.
+	RunImmediately bool `yaml:"run_immediately"`
+}
+
+type IngestConfig struct {
+	UserAgent          string `yaml:"user_agent"`
+	TimeoutSeconds     int    `yaml:"timeout_seconds"`
+	MaxItemsPerFeed    int    `yaml:"max_items_per_feed"`
+	MaxArticleAgeHours int    `yaml:"max_article_age_hours"`
+	FetchArticlePages  bool   `yaml:"fetch_article_pages"`
+	Concurrency        int    `yaml:"concurrency"`
+}
+
+type PaywallConfig struct {
+	// BlockedDomains overrides the default paywall domain blocklist when set.
+	BlockedDomains []string `yaml:"blocked_domains"`
+	// ExtraBlockedDomains appends additional domains without replacing BlockedDomains.
+	ExtraBlockedDomains []string `yaml:"extra_blocked_domains"`
+	// AllowedCopyLicenses lists licenses that permit caching full article text locally.
+	AllowedCopyLicenses []string `yaml:"allowed_copy_licenses"`
+}
+
+type SummarizerConfig struct {
+	// Provider: "extractive", "ollama", "openai", or "gemini".
+	Provider        string `yaml:"provider"`
+	FallbackToLocal bool   `yaml:"fallback_to_local"`
+	// Endpoint and Model default per provider inside summarize.New() when empty.
+	Endpoint       string `yaml:"endpoint"`
+	Model          string `yaml:"model"`
+	APIKeyEnv      string `yaml:"api_key_env"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
+type EditionConfig struct {
+	MaxStoriesPerDay    int     `yaml:"max_stories_per_day"`
+	MinRelevanceScore   float64 `yaml:"min_relevance_score"`
+	DedupSimilarity     float64 `yaml:"dedup_similarity"`
+	IncludeGeneralMatch bool    `yaml:"include_general_match"`
+}
+
+type SourceConfig struct {
+	Name          string `yaml:"name"`
+	URL           string `yaml:"url"`
+	Kind          string `yaml:"kind"` // rss, atom, jsonfeed (auto-detected if empty)
+	License       string `yaml:"license"`
+	AllowFullCopy bool   `yaml:"allow_full_copy"`
+	Enabled       *bool  `yaml:"enabled,omitempty"`
+}
+
+// InterestConfig represents a node in a general-to-specific interest hierarchy.
+// Example: Sports -> Rugby -> NZ All Blacks.
+type InterestConfig struct {
+	Name     string           `yaml:"name"`
+	Slug     string           `yaml:"slug,omitempty"`
+	Keywords []string         `yaml:"keywords"`
+	Exclude  []string         `yaml:"exclude,omitempty"`
+	Weight   float64          `yaml:"weight,omitempty"`
+	Children []InterestConfig `yaml:"children,omitempty"`
+}
+
+// Default returns a ready-to-use configuration with conservative, open defaults.
+func Default() *Config {
+	return &Config{
+		Server: ServerConfig{
+			Addr:  "127.0.0.1:8080",
+			Title: "OpenLede Daily",
+		},
+		Storage: StorageConfig{
+			SQLitePath: "data/openlede.db",
+		},
+		Schedule: ScheduleConfig{
+			Interval:       "6h",
+			RunImmediately: true,
+		},
+		Ingest: IngestConfig{
+			UserAgent:          "OpenLede/0.1 (+https://github.com/jcucci/openlede; personal news aggregator)",
+			TimeoutSeconds:     15,
+			MaxItemsPerFeed:    30,
+			MaxArticleAgeHours: 48,
+			FetchArticlePages:  true,
+			Concurrency:        4,
+		},
+		Paywall: PaywallConfig{
+			BlockedDomains: []string{
+				"wsj.com",
+				"ft.com",
+				"nytimes.com",
+				"economist.com",
+				"bloomberg.com",
+				"washingtonpost.com",
+				"thetimes.co.uk",
+				"telegraph.co.uk",
+				"theathletic.com",
+				"barrons.com",
+				"businessinsider.com",
+				"newyorker.com",
+				"theatlantic.com",
+				"wired.com",
+			},
+			AllowedCopyLicenses: []string{
+				"CC-BY-4.0",
+				"CC-BY-3.0",
+				"CC-BY-2.5",
+				"CC-BY-SA-4.0",
+				"CC-BY-SA-3.0",
+				"CC-BY-ND-4.0",
+				"CC0-1.0",
+				"PUBLIC-DOMAIN",
+				"MIT",
+				"APACHE-2.0",
+			},
+		},
+		Summarizer: SummarizerConfig{
+			Provider:        "extractive",
+			FallbackToLocal: true,
+			APIKeyEnv:       "OPENLEDE_AI_API_KEY",
+			TimeoutSeconds:  45,
+		},
+		Edition: EditionConfig{
+			MaxStoriesPerDay:    25,
+			MinRelevanceScore:   1.0,
+			DedupSimilarity:     0.38,
+			IncludeGeneralMatch: false,
+		},
+	}
+}
+
+// Load reads a YAML config file, merging it over Default(), and always applies
+// environment overrides and normalization (even when path == "").
+func Load(path string) (*Config, error) {
+	cfg := Default()
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read config %q: %w", path, err)
+		}
+		if err := yaml.Unmarshal(raw, cfg); err != nil {
+			return nil, fmt.Errorf("parse config %q: %w", path, err)
+		}
+	}
+
+	applyEnvOverrides(cfg)
+	normalizeConfig(cfg)
+	return cfg, nil
+}
+
+// EffectiveBlockedDomains combines BlockedDomains and ExtraBlockedDomains.
+func (p PaywallConfig) EffectiveBlockedDomains() []string {
+	out := make([]string, 0, len(p.BlockedDomains)+len(p.ExtraBlockedDomains))
+	out = append(out, p.BlockedDomains...)
+	out = append(out, p.ExtraBlockedDomains...)
+	return out
+}
+
+func applyEnvOverrides(cfg *Config) {
+	if v := os.Getenv("OPENLEDE_ADDR"); v != "" {
+		cfg.Server.Addr = v
+	}
+	if v := os.Getenv("OPENLEDE_DB"); v != "" {
+		cfg.Storage.SQLitePath = v
+	}
+	if v := os.Getenv("OPENLEDE_AI_PROVIDER"); v != "" {
+		cfg.Summarizer.Provider = v
+	}
+	if v := os.Getenv("OPENLEDE_AI_ENDPOINT"); v != "" {
+		cfg.Summarizer.Endpoint = v
+	}
+	if v := os.Getenv("OPENLEDE_AI_MODEL"); v != "" {
+		cfg.Summarizer.Model = v
+	}
+}
+
+func normalizeConfig(cfg *Config) {
+	if cfg.Server.Addr == "" {
+		cfg.Server.Addr = "127.0.0.1:8080"
+	}
+	if cfg.Server.Title == "" {
+		cfg.Server.Title = "OpenLede Daily"
+	}
+	if cfg.Storage.SQLitePath == "" {
+		cfg.Storage.SQLitePath = "data/openlede.db"
+	}
+	if cfg.Ingest.TimeoutSeconds <= 0 {
+		cfg.Ingest.TimeoutSeconds = 15
+	}
+	if cfg.Ingest.MaxItemsPerFeed <= 0 {
+		cfg.Ingest.MaxItemsPerFeed = 30
+	}
+	if cfg.Ingest.MaxArticleAgeHours <= 0 {
+		cfg.Ingest.MaxArticleAgeHours = 48
+	}
+	if cfg.Ingest.Concurrency <= 0 {
+		cfg.Ingest.Concurrency = 4
+	}
+	if cfg.Summarizer.Provider == "" {
+		cfg.Summarizer.Provider = "extractive"
+	}
+	if cfg.Summarizer.APIKeyEnv == "" {
+		cfg.Summarizer.APIKeyEnv = "OPENLEDE_AI_API_KEY"
+	}
+	if cfg.Summarizer.TimeoutSeconds <= 0 {
+		cfg.Summarizer.TimeoutSeconds = 45
+	}
+	if cfg.Edition.MaxStoriesPerDay <= 0 {
+		cfg.Edition.MaxStoriesPerDay = 25
+	}
+	if cfg.Edition.DedupSimilarity <= 0 || cfg.Edition.DedupSimilarity > 1 {
+		cfg.Edition.DedupSimilarity = 0.38
+	}
+	for i := range cfg.Interests {
+		normalizeInterest(&cfg.Interests[i], 1.0)
+	}
+}
+
+func normalizeInterest(node *InterestConfig, defaultWeight float64) {
+	if node.Slug == "" {
+		node.Slug = Slugify(node.Name)
+	}
+	if node.Weight <= 0 {
+		node.Weight = defaultWeight
+	}
+	for i := range node.Children {
+		normalizeInterest(&node.Children[i], node.Weight+0.5)
+	}
+}
+
+// ScheduleDuration parses Schedule.Interval with a logged fallback of 6h on invalid values.
+func (c *Config) ScheduleDuration() time.Duration {
+	if strings.TrimSpace(c.Schedule.Interval) == "" {
+		return 6 * time.Hour
+	}
+	d, err := time.ParseDuration(c.Schedule.Interval)
+	if err != nil {
+		log.Printf("warning: invalid schedule.interval %q (%v); defaulting to 6h", c.Schedule.Interval, err)
+		return 6 * time.Hour
+	}
+	if d < time.Minute {
+		log.Printf("warning: schedule.interval %q is under 1m; defaulting to 6h", c.Schedule.Interval)
+		return 6 * time.Hour
+	}
+	return d
+}
+
+// Slugify converts a display name to a lowercase Unicode-safe URL-friendly slug.
+func Slugify(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	lastDash := false
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
+}

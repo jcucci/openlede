@@ -1,0 +1,58 @@
+{{template "header" .}}
+
+{{if .Flash}}
+<div class="edition-bar">{{.Flash}}</div>
+{{end}}
+
+{{if .Edition}}
+<div class="edition-bar">
+  <div>
+    <strong>Edition {{.Edition.Date}}</strong>
+    <span class="muted"> · {{.Edition.IntroNote}}</span>
+  </div>
+  {{if .Editions}}
+  <div class="edition-dates">
+    {{range .Editions}}
+      <a class="pill{{if eq .Date $.Edition.Date}} active{{end}}" href="/editions/{{.Date}}">{{.Date}}</a>
+    {{end}}
+  </div>
+  {{end}}
+</div>
+
+{{if .Groups}}
+  {{range .Groups}}
+  <section class="topic-section">
+    <h2 class="topic-heading">{{.Topic}}</h2>
+    {{range .Stories}}
+    <article class="story-card">
+      <h3 class="story-title"><a href="/stories/{{.ID}}">{{.Title}}</a></h3>
+      <p class="story-brief">{{.BriefSummary}}</p>
+      <div class="story-meta">
+        <a href="/stories/{{.ID}}"><strong>Detailed summary &amp; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>
+        {{range .Articles}}
+          <span>·</span>
+          <a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.SourceName}}</a>
+          {{if .AllowCopy}}
+            <span class="pill open-copy">Open copy{{if .License}} ({{.License}}){{end}}</span>
+          {{end}}
+        {{end}}
+      </div>
+    </article>
+    {{end}}
+  </section>
+  {{end}}
+{{else}}
+  <div class="empty">
+    <p>No stories matched your interests for {{.Edition.Date}}.</p>
+    <p>Try adding more <a href="/sources">sources</a> or broadening your <a href="/interests">interests</a>.</p>
+  </div>
+{{end}}
+
+{{else}}
+<div class="empty">
+  <h2>No Daily Edition Yet</h2>
+  <p>Run <code>openlede ingest</code> or click <strong>Refresh Edition</strong> above to fetch your configured feeds and build today's report.</p>
+</div>
+{{end}}
+
+{{template "footer" .}}

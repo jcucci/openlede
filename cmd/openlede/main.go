@@ -1,0 +1,365 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/jcucci/openlede/internal/config"
+	"github.com/jcucci/openlede/internal/pipeline"
+	"github.com/jcucci/openlede/internal/store"
+	"github.com/jcucci/openlede/internal/web"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(1)
+	}
+
+	cmd := os.Args[1]
+	args := os.Args[2:]
+
+	var err error
+	switch cmd {
+	case "run":
+		err = cmdRun(args)
+	case "ingest":
+		err = cmdIngest(args)
+	case "daemon":
+		err = cmdDaemon(args)
+	case "serve":
+		err = cmdServe(args)
+	case "sync-config":
+		err = cmdSyncConfig(args)
+	case "source":
+		err = cmdSource(args)
+	case "-h", "--help", "help":
+		usage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
+		usage()
+		os.Exit(1)
+	}
+
+	if err != nil {
+		log.Fatalf("openlede %s: %v", cmd, err)
+	}
+}
+
+func usage() {
+	fmt.Println(`openlede — personal, paywall-free daily news briefing
+
+Usage:
+  openlede <command> [flags]
+
+Commands:
+  run          Run both the web UI and scheduled background aggregator (best for local use)
+  ingest       Run a single ingestion + daily edition build pass and exit
+  daemon       Run continuous scheduled ingestion only (for systemd / Docker aggregator container)
+  serve        Serve the daily edition web UI only (for Docker web container)
+  sync-config  Upsert sources & interests from config.yaml into SQLite
+  source       Manage news sources via CLI (openlede source list | add)
+
+Flags (for run, ingest, daemon, serve, sync-config):
+  -config <path>   Path to YAML config file (default: config.yaml if present)`)
+}
+
+func loadApp(configPath string, seed bool) (*config.Config, *store.Store, error) {
+	if configPath == "" {
+		if envCfg := strings.TrimSpace(os.Getenv("OPENLEDE_CONFIG")); envCfg != "" {
+			configPath = envCfg
+		} else if _, err := os.Stat("config.yaml"); err == nil {
+			configPath = "config.yaml"
+		}
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := store.Open(cfg.Storage.SQLitePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if seed {
+		if err := st.SeedFromConfig(context.Background(), cfg); err != nil {
+			_ = st.Close()
+			return nil, nil, err
+		}
+	}
+	return cfg, st, nil
+}
+
+func cmdSyncConfig(args []string) error {
+	fs := flag.NewFlagSet("sync-config", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	_ = fs.Parse(args)
+
+	cfg, st, err := loadApp(*cfgPath, false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	if err := st.SyncFromConfig(context.Background(), cfg); err != nil {
+		return err
+	}
+	log.Printf("synced %d sources and %d top-level interest groups from config", len(cfg.Sources), len(cfg.Interests))
+	return nil
+}
+
+func cmdIngest(args []string) error {
+	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	_ = fs.Parse(args)
+
+	cfg, st, err := loadApp(*cfgPath, true)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	pipe := pipeline.New(cfg, st)
+	stats, err := pipe.RunOnce(ctx)
+	if err != nil {
+		return err
+	}
+	log.Printf("edition %s ready: %d stories from %d articles (%d sources ok, %d failed, %d paywalled skipped, %d fetch errors) in %s",
+		stats.EditionDate, stats.StoriesBuilt, stats.ArticlesIngest,
+		stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.FetchErrorSkip, stats.Duration.Round(time.Millisecond))
+	return nil
+}
+
+func cmdDaemon(args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	_ = fs.Parse(args)
+
+	cfg, st, err := loadApp(*cfgPath, true)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	pipe := pipeline.New(cfg, st)
+	runLoop(ctx, pipe, cfg.ScheduleDuration(), cfg.Schedule.RunImmediately)
+	return nil
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	addrFlag := fs.String("addr", "", "override listen address (e.g. :8080)")
+	_ = fs.Parse(args)
+
+	// Read-only startup: do not re-seed on serve.
+	cfg, st, err := loadApp(*cfgPath, false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	addr := cfg.Server.Addr
+	if *addrFlag != "" {
+		addr = *addrFlag
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	srv, err := web.NewServer(cfg.Server.Title, st, nil, ctx, nil)
+	if err != nil {
+		return err
+	}
+	return serveHTTP(ctx, addr, srv.Handler())
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	addrFlag := fs.String("addr", "", "override listen address (e.g. :8080)")
+	_ = fs.Parse(args)
+
+	cfg, st, err := loadApp(*cfgPath, true)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	addr := cfg.Server.Addr
+	if *addrFlag != "" {
+		addr = *addrFlag
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	pipe := pipeline.New(cfg, st)
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		runLoop(ctx, pipe, cfg.ScheduleDuration(), cfg.Schedule.RunImmediately)
+	}()
+
+	srv, err := web.NewServer(cfg.Server.Title, st, pipe, ctx, &bgWG)
+	if err != nil {
+		stop()
+		bgWG.Wait()
+		return err
+	}
+	serveErr := serveHTTP(ctx, addr, srv.Handler())
+	stop()
+	// Wait for scheduler and any in-flight manual refresh before closing SQLite.
+	bgWG.Wait()
+	return serveErr
+}
+
+func cmdSource(args []string) error {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "Usage: openlede source [list | add -name <name> -url <url> [-license <lic>] [-allow-copy]]")
+		os.Exit(1)
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("source list", flag.ExitOnError)
+		cfgPath := fs.String("config", "", "path to config.yaml")
+		_ = fs.Parse(rest)
+
+		_, st, err := loadApp(*cfgPath, false)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+
+		sources, err := st.ListSources(context.Background(), false)
+		if err != nil {
+			return err
+		}
+		for _, src := range sources {
+			status := "enabled"
+			if !src.Enabled {
+				status = "paused"
+			}
+			fmt.Printf("[%d] %-24s %-8s %s\n", src.ID, src.Name, status, src.URL)
+		}
+		return nil
+
+	case "add":
+		fs := flag.NewFlagSet("source add", flag.ExitOnError)
+		cfgPath := fs.String("config", "", "path to config.yaml")
+		name := fs.String("name", "", "source display name")
+		url := fs.String("url", "", "RSS/Atom/JSON Feed URL")
+		license := fs.String("license", "", "optional content license (e.g. CC-BY-4.0)")
+		allowCopy := fs.Bool("allow-copy", false, "allow storing local full-text copies")
+		_ = fs.Parse(rest)
+
+		_, st, err := loadApp(*cfgPath, true)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+
+		id, err := st.AddSource(context.Background(), store.Source{
+			Name:          *name,
+			URL:           *url,
+			License:       *license,
+			AllowFullCopy: *allowCopy,
+			Enabled:       true,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("added source #%d: %s (%s)\n", id, *name, *url)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown source subcommand %q (expected list or add)", sub)
+	}
+}
+
+func runLoop(ctx context.Context, pipe *pipeline.Pipeline, interval time.Duration, runImmediately bool) {
+	run := func() {
+		stats, err := pipe.RunOnce(ctx)
+		if errors.Is(err, pipeline.ErrAlreadyRunning) {
+			log.Printf("scheduled ingest skipped: another run is already in progress")
+			return
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("scheduled ingest failed: %v", err)
+			}
+			return
+		}
+		log.Printf("edition %s updated: %d stories from %d articles (%d paywalled skipped) in %s",
+			stats.EditionDate, stats.StoriesBuilt, stats.ArticlesIngest, stats.PaywalledSkip, stats.Duration.Round(time.Millisecond))
+	}
+
+	if runImmediately {
+		run()
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	log.Printf("scheduler running every %s", interval)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
+	}
+}
+
+func serveHTTP(ctx context.Context, addr string, handler http.Handler) error {
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		displayAddr := addr
+		if strings.HasPrefix(displayAddr, ":") {
+			displayAddr = "0.0.0.0" + displayAddr
+		}
+		log.Printf("web UI listening on http://%s", displayAddr)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return httpSrv.Shutdown(shutdownCtx)
+	case err := <-errCh:
+		return err
+	}
+}

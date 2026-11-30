@@ -1,0 +1,34 @@
+{{define "header"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.PageTitle}} — {{.SiteTitle}}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="masthead">
+    <div class="masthead-top">
+      <a class="brand" href="/">{{.SiteTitle}}</a>
+      <span class="muted">Paywall-free personal daily briefing</span>
+    </div>
+    <nav class="main-nav">
+      <a href="/" class="{{if eq .ActiveNav "edition"}}active{{end}}">Daily Edition</a>
+      <a href="/sources" class="{{if eq .ActiveNav "sources"}}active{{end}}">Sources</a>
+      <a href="/interests" class="{{if eq .ActiveNav "interests"}}active{{end}}">Interests</a>
+      <span class="nav-spacer"></span>
+      {{if .CanIngest}}
+      <form class="inline-form" method="post" action="/ingest">
+        <button class="btn btn-primary" type="submit">Refresh Edition</button>
+      </form>
+      {{end}}
+    </nav>
+  </header>
+{{end}}
+
+{{define "footer"}}
+</div>
+</body>
+</html>
+{{end}}

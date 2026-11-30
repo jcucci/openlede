@@ -1,0 +1,8 @@
+# Sample systemd --user oneshot unit paired with openlede-ingest.timer.
+[Unit]
+Description=OpenLede daily ingestion pass
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/openlede
+ExecStart=%h/projects/openlede/bin/openlede ingest -config %h/projects/openlede/config.yaml

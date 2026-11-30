@@ -1,0 +1,73 @@
+{{template "header" .}}
+
+<section class="card">
+  <h2 class="topic-heading">Add Interest (General &rarr; Specific)</h2>
+  <form method="post" action="/interests">
+    <div class="form-grid">
+      <div>
+        <label for="parent_id">Parent Topic (optional)</label>
+        <select id="parent_id" name="parent_id">
+          <option value="">— Top-level topic —</option>
+          {{range .Interests}}
+            <option value="{{.ID}}">{{.Path}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div>
+        <label for="name">Topic Name</label>
+        <input id="name" name="name" type="text" placeholder="e.g. NZ All Blacks" required>
+      </div>
+      <div>
+        <label for="keywords">Keywords (comma-separated)</label>
+        <input id="keywords" name="keywords" type="text" placeholder="all blacks, new zealand rugby, eden park" required>
+      </div>
+      <div>
+        <label for="exclude">Exclude Keywords (optional)</label>
+        <input id="exclude" name="exclude" type="text" placeholder="rugby league, nrl">
+      </div>
+      <div>
+        <label for="weight">Priority Weight</label>
+        <input id="weight" name="weight" type="number" step="0.1" min="0.1" max="10" value="1.5">
+      </div>
+    </div>
+    <p style="margin:0.9rem 0 0;">
+      <button class="btn btn-primary" type="submit">Add Interest</button>
+    </p>
+  </form>
+</section>
+
+<section class="card">
+  <h2 class="topic-heading">Interest Hierarchy ({{len .Interests}})</h2>
+  {{if .Interests}}
+  <table>
+    <thead>
+      <tr>
+        <th>Topic Path</th>
+        <th>Keywords</th>
+        <th>Exclude</th>
+        <th>Weight</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Interests}}
+      <tr>
+        <td><strong>{{.Path}}</strong></td>
+        <td>{{join .Keywords ", "}}</td>
+        <td class="muted">{{join .Exclude ", "}}</td>
+        <td>{{printf "%.1f" .Weight}}</td>
+        <td>
+          <form class="inline-form" method="post" action="/interests/{{.ID}}/delete">
+            <button class="btn btn-danger" type="submit">Delete</button>
+          </form>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="muted">No interests configured yet — all free articles will appear under General.</p>
+  {{end}}
+</section>
+
+{{template "footer" .}}

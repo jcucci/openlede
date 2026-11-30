@@ -1,0 +1,53 @@
+# Two-container Docker Compose layout (works on a homelab Docker VM or local Linux):
+# - aggregator: runs scheduled feed fetching, paywall filtering, dedup, and summarization
+# - web: serves the daily briefing website on demand
+# Both share the same SQLite volume (WAL mode).
+#
+# Quick start:
+#   cp config.example.yaml config.yaml
+#   docker compose up -d --build
+#
+# Optional env vars:
+#   OPENLEDE_BIND=0.0.0.0   (set to 127.0.0.1 for local-only access)
+#   OPENLEDE_PORT=8080
+#   TZ=America/New_York
+
+services:
+  aggregator:
+    build: .
+    command: ["daemon", "-config", "/app/config.yaml"]
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: ${TZ:-UTC}
+      OPENLEDE_DB: /data/openlede.db
+      # Uncomment to use Ollama (local or LAN host) or a cloud API:
+      # OPENLEDE_AI_PROVIDER: ollama
+      # OPENLEDE_AI_ENDPOINT: http://host.docker.internal:11434
+      # OPENLEDE_AI_MODEL: llama3.2
+      # OPENLEDE_AI_API_KEY: ${OPENLEDE_AI_API_KEY:-}
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - openlede-data:/data
+
+  web:
+    build: .
+    command: ["serve", "-config", "/app/config.yaml", "-addr", ":8080"]
+    restart: unless-stopped
+    ports:
+      - "${OPENLEDE_BIND:-0.0.0.0}:${OPENLEDE_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-UTC}
+      OPENLEDE_DB: /data/openlede.db
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - openlede-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  openlede-data:

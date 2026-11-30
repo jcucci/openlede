@@ -1,0 +1,898 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/jcucci/openlede/internal/config"
+)
+
+// Store wraps SQLite persistence for sources, interests, articles, stories, and daily editions.
+type Store struct {
+	db *sql.DB
+}
+
+type Source struct {
+	ID            int64
+	Name          string
+	URL           string
+	Kind          string
+	License       string
+	AllowFullCopy bool
+	Enabled       bool
+	LastFetchedAt *time.Time
+	CreatedAt     time.Time
+}
+
+type Interest struct {
+	ID       int64
+	ParentID *int64
+	Name     string
+	Slug     string
+	Path     string
+	Keywords []string
+	Exclude  []string
+	Weight   float64
+	Enabled  bool
+	Children []Interest
+}
+
+type Article struct {
+	ID             int64
+	SourceID       int64
+	SourceName     string
+	CanonicalURL   string
+	OriginalURL    string
+	Title          string
+	Author         string
+	PublishedAt    time.Time
+	Excerpt        string
+	FullText       string
+	License        string
+	AllowCopy      bool
+	PaywallStatus  string // "free", "paywalled", "unknown"
+	ContentHash    string
+	MatchedTopics  []string
+	RelevanceScore float64
+	CreatedAt      time.Time
+}
+
+type Story struct {
+	ID              int64
+	EditionDate     string
+	PrimaryTopic    string
+	Title           string
+	BriefSummary    string
+	DetailedSummary string
+	Score           float64
+	Provider        string
+	Articles        []Article
+	CreatedAt       time.Time
+}
+
+type Edition struct {
+	Date         string
+	GeneratedAt  time.Time
+	StoryCount   int
+	ArticleCount int
+	IntroNote    string
+	Stories      []Story
+}
+
+// Open opens (or creates) the SQLite database at path, applies pragmas in deterministic order, and runs migrations.
+func Open(path string) (*Store, error) {
+	if path != ":memory:" {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("create db directory %q: %w", dir, err)
+			}
+		}
+	}
+
+	// Pass raw path (no unescaped file:%s URI pitfalls) and no cache=shared for :memory:.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", path, err)
+	}
+	db.SetMaxOpenConns(1)
+
+	ctx := context.Background()
+	// Set busy_timeout FIRST so concurrent containers wait cleanly before WAL/migrations.
+	if _, err := db.ExecContext(ctx, `PRAGMA busy_timeout = 5000`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("set busy_timeout: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable foreign_keys: %w", err)
+	}
+	if path != ":memory:" {
+		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("enable WAL mode: %w", err)
+		}
+	}
+
+	s := &Store{db: db}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS sources (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	url TEXT NOT NULL UNIQUE,
+	kind TEXT NOT NULL DEFAULT 'auto',
+	license TEXT NOT NULL DEFAULT '',
+	allow_full_copy INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_fetched_at TEXT,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS interests (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	parent_id INTEGER REFERENCES interests(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	slug TEXT NOT NULL,
+	path TEXT NOT NULL UNIQUE,
+	keywords_json TEXT NOT NULL DEFAULT '[]',
+	exclude_json TEXT NOT NULL DEFAULT '[]',
+	weight REAL NOT NULL DEFAULT 1.0,
+	enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS articles (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+	canonical_url TEXT NOT NULL UNIQUE,
+	original_url TEXT NOT NULL,
+	title TEXT NOT NULL,
+	author TEXT NOT NULL DEFAULT '',
+	published_at TEXT NOT NULL,
+	excerpt TEXT NOT NULL DEFAULT '',
+	full_text TEXT NOT NULL DEFAULT '',
+	license TEXT NOT NULL DEFAULT '',
+	allow_copy INTEGER NOT NULL DEFAULT 0,
+	paywall_status TEXT NOT NULL DEFAULT 'free',
+	content_hash TEXT NOT NULL,
+	matched_topics_json TEXT NOT NULL DEFAULT '[]',
+	relevance_score REAL NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_articles_paywall ON articles(paywall_status);
+
+CREATE TABLE IF NOT EXISTS editions (
+	edition_date TEXT PRIMARY KEY,
+	generated_at TEXT NOT NULL,
+	story_count INTEGER NOT NULL DEFAULT 0,
+	article_count INTEGER NOT NULL DEFAULT 0,
+	intro_note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS stories (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	edition_date TEXT NOT NULL REFERENCES editions(edition_date) ON DELETE CASCADE,
+	primary_topic TEXT NOT NULL,
+	title TEXT NOT NULL,
+	brief_summary TEXT NOT NULL,
+	detailed_summary TEXT NOT NULL,
+	score REAL NOT NULL DEFAULT 0,
+	provider TEXT NOT NULL DEFAULT 'extractive',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stories_edition ON stories(edition_date, score DESC);
+
+CREATE TABLE IF NOT EXISTS story_articles (
+	story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+	article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+	PRIMARY KEY (story_id, article_id)
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+`
+	_, err := s.db.ExecContext(ctx, schema)
+	if err != nil {
+		return fmt.Errorf("apply schema: %w", err)
+	}
+	return nil
+}
+
+// SeedFromConfig seeds initial sources and interests ONLY once per database (so deletions
+// or edits made via the Web UI / CLI are never resurrected on restart).
+func (s *Store) SeedFromConfig(ctx context.Context, cfg *config.Config) error {
+	var seeded string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'config_seeded'`).Scan(&seeded)
+	if err == nil && seeded == "1" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	if err := s.SyncFromConfig(ctx, cfg); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('config_seeded', '1')`)
+	return err
+}
+
+// SyncFromConfig upserts all sources and interests defined in cfg into SQLite.
+func (s *Store) SyncFromConfig(ctx context.Context, cfg *config.Config) error {
+	for _, src := range cfg.Sources {
+		if err := validateHTTPURL(src.URL); err != nil {
+			return fmt.Errorf("invalid source URL %q: %w", src.URL, err)
+		}
+		enabled := true
+		if src.Enabled != nil {
+			enabled = *src.Enabled
+		}
+		kind := src.Kind
+		if kind == "" {
+			kind = "auto"
+		}
+		_, err := s.db.ExecContext(ctx, `
+INSERT INTO sources (name, url, kind, license, allow_full_copy, enabled, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(url) DO UPDATE SET
+	name = excluded.name,
+	kind = excluded.kind,
+	license = excluded.license,
+	allow_full_copy = excluded.allow_full_copy,
+	enabled = excluded.enabled`,
+			strings.TrimSpace(src.Name), strings.TrimSpace(src.URL), kind, strings.TrimSpace(src.License),
+			boolToInt(src.AllowFullCopy), boolToInt(enabled), time.Now().UTC().Format(time.RFC3339),
+		)
+		if err != nil {
+			return fmt.Errorf("sync source %q: %w", src.Name, err)
+		}
+	}
+
+	for _, interest := range cfg.Interests {
+		if err := s.syncInterestTree(ctx, nil, "", interest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) syncInterestTree(ctx context.Context, parentID *int64, parentPath string, node config.InterestConfig) error {
+	path := node.Name
+	if parentPath != "" {
+		path = parentPath + " > " + node.Name
+	}
+	slug := node.Slug
+	if slug == "" {
+		slug = config.Slugify(node.Name)
+	}
+	weight := node.Weight
+	if weight <= 0 {
+		weight = 1.0
+	}
+	kwJSON := marshalStringSlice(node.Keywords)
+	exJSON := marshalStringSlice(node.Exclude)
+
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO interests (parent_id, name, slug, path, keywords_json, exclude_json, weight, enabled)
+VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+ON CONFLICT(path) DO UPDATE SET
+	parent_id = excluded.parent_id,
+	name = excluded.name,
+	slug = excluded.slug,
+	keywords_json = excluded.keywords_json,
+	exclude_json = excluded.exclude_json,
+	weight = excluded.weight`,
+		parentID, node.Name, slug, path, kwJSON, exJSON, weight,
+	)
+	if err != nil {
+		return fmt.Errorf("sync interest %q: %w", path, err)
+	}
+
+	var id int64
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM interests WHERE path = ?`, path).Scan(&id); err != nil {
+		return fmt.Errorf("lookup interest %q: %w", path, err)
+	}
+
+	for _, child := range node.Children {
+		if err := s.syncInterestTree(ctx, &id, path, child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- Sources ---
+
+func (s *Store) ListSources(ctx context.Context, onlyEnabled bool) ([]Source, error) {
+	query := `SELECT id, name, url, kind, license, allow_full_copy, enabled, last_fetched_at, created_at FROM sources`
+	if onlyEnabled {
+		query += ` WHERE enabled = 1`
+	}
+	query += ` ORDER BY name ASC`
+
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Source
+	for rows.Next() {
+		var src Source
+		var allowCopy, enabled int
+		var lastFetched sql.NullString
+		var createdAt string
+		if err := rows.Scan(&src.ID, &src.Name, &src.URL, &src.Kind, &src.License, &allowCopy, &enabled, &lastFetched, &createdAt); err != nil {
+			return nil, err
+		}
+		src.AllowFullCopy = allowCopy != 0
+		src.Enabled = enabled != 0
+		if lastFetched.Valid && lastFetched.String != "" {
+			if t, err := time.Parse(time.RFC3339, lastFetched.String); err == nil {
+				src.LastFetchedAt = &t
+			}
+		}
+		src.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+		out = append(out, src)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddSource(ctx context.Context, src Source) (int64, error) {
+	srcURL := strings.TrimSpace(src.URL)
+	if err := validateHTTPURL(srcURL); err != nil {
+		return 0, err
+	}
+	if strings.TrimSpace(src.Name) == "" {
+		src.Name = srcURL
+	}
+	if src.Kind == "" {
+		src.Kind = "auto"
+	}
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO sources (name, url, kind, license, allow_full_copy, enabled, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		strings.TrimSpace(src.Name),
+		srcURL,
+		src.Kind,
+		strings.TrimSpace(src.License),
+		boolToInt(src.AllowFullCopy),
+		boolToInt(src.Enabled),
+		time.Now().UTC().Format(time.RFC3339),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) SetSourceEnabled(ctx context.Context, id int64, enabled bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = ? WHERE id = ?`, boolToInt(enabled), id)
+	return err
+}
+
+// DeleteSource removes a source and cleans up any stories left without articles.
+func (s *Store) DeleteSource(ctx context.Context, id int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sources WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM stories
+WHERE id NOT IN (SELECT DISTINCT story_id FROM story_articles)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE editions
+SET story_count = (SELECT COUNT(*) FROM stories WHERE stories.edition_date = editions.edition_date),
+    article_count = (
+        SELECT COUNT(DISTINCT sa.article_id)
+        FROM stories st
+        JOIN story_articles sa ON sa.story_id = st.id
+        WHERE st.edition_date = editions.edition_date
+    )`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) MarkSourceFetched(ctx context.Context, id int64, when time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sources SET last_fetched_at = ? WHERE id = ?`, when.UTC().Format(time.RFC3339), id)
+	return err
+}
+
+// --- Interests ---
+
+func (s *Store) ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error) {
+	query := `SELECT id, parent_id, name, slug, path, keywords_json, exclude_json, weight, enabled FROM interests`
+	if onlyEnabled {
+		query += ` WHERE enabled = 1`
+	}
+	query += ` ORDER BY path ASC`
+
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Interest
+	for rows.Next() {
+		var it Interest
+		var parentID sql.NullInt64
+		var kwJSON, exJSON string
+		var enabled int
+		if err := rows.Scan(&it.ID, &parentID, &it.Name, &it.Slug, &it.Path, &kwJSON, &exJSON, &it.Weight, &enabled); err != nil {
+			return nil, err
+		}
+		if parentID.Valid {
+			v := parentID.Int64
+			it.ParentID = &v
+		}
+		_ = json.Unmarshal([]byte(kwJSON), &it.Keywords)
+		_ = json.Unmarshal([]byte(exJSON), &it.Exclude)
+		it.Enabled = enabled != 0
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListInterestTree(ctx context.Context, onlyEnabled bool) ([]Interest, error) {
+	flat, err := s.ListInterestsFlat(ctx, onlyEnabled)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]Interest, len(flat))
+	for _, it := range flat {
+		byID[it.ID] = it
+	}
+	childrenByParent := make(map[int64][]int64)
+	var rootIDs []int64
+	for _, it := range flat {
+		if it.ParentID != nil {
+			if _, ok := byID[*it.ParentID]; ok {
+				childrenByParent[*it.ParentID] = append(childrenByParent[*it.ParentID], it.ID)
+				continue
+			}
+		}
+		rootIDs = append(rootIDs, it.ID)
+	}
+	var build func(id int64) Interest
+	build = func(id int64) Interest {
+		node := byID[id]
+		node.Children = nil
+		for _, cid := range childrenByParent[id] {
+			node.Children = append(node.Children, build(cid))
+		}
+		return node
+	}
+	result := make([]Interest, 0, len(rootIDs))
+	for _, id := range rootIDs {
+		result = append(result, build(id))
+	}
+	return result, nil
+}
+
+func (s *Store) AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64) (int64, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, errors.New("interest name is required")
+	}
+	if weight <= 0 {
+		weight = 1.0
+	}
+	path := name
+	if parentID != nil {
+		var parentPath string
+		if err := s.db.QueryRowContext(ctx, `SELECT path FROM interests WHERE id = ?`, *parentID).Scan(&parentPath); err != nil {
+			return 0, fmt.Errorf("parent interest not found: %w", err)
+		}
+		path = parentPath + " > " + name
+	}
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO interests (parent_id, name, slug, path, keywords_json, exclude_json, weight, enabled)
+VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+		parentID, name, config.Slugify(name), path, marshalStringSlice(keywords), marshalStringSlice(exclude), weight,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) DeleteInterest(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM interests WHERE id = ?`, id)
+	return err
+}
+
+// --- Articles ---
+
+// UpsertArticle atomically inserts or updates an article by canonical_url while preserving
+// previously cached open-licensed copies (AllowCopy/FullText) and timestamps.
+func (s *Store) UpsertArticle(ctx context.Context, a Article) (int64, error) {
+	topicsJSON := marshalStringSlice(a.MatchedTopics)
+	now := time.Now().UTC()
+	pub := a.PublishedAt
+	if pub.IsZero() {
+		pub = now
+	}
+	pubStr := pub.UTC().Format(time.RFC3339)
+	nowStr := now.Format(time.RFC3339)
+
+	// Only update published_at on conflict when caller supplied a known timestamp.
+	hasKnownPub := 0
+	if !a.PublishedAt.IsZero() {
+		hasKnownPub = 1
+	}
+
+	var id int64
+	err := s.db.QueryRowContext(ctx, `
+INSERT INTO articles (
+	source_id, canonical_url, original_url, title, author, published_at,
+	excerpt, full_text, license, allow_copy, paywall_status, content_hash,
+	matched_topics_json, relevance_score, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(canonical_url) DO UPDATE SET
+	original_url = excluded.original_url,
+	title = excluded.title,
+	author = CASE WHEN excluded.author != '' THEN excluded.author ELSE articles.author END,
+	published_at = CASE WHEN ? = 1 THEN excluded.published_at ELSE articles.published_at END,
+	excerpt = CASE WHEN length(excluded.excerpt) >= length(articles.excerpt) THEN excluded.excerpt ELSE articles.excerpt END,
+	license = CASE WHEN excluded.license != '' THEN excluded.license ELSE articles.license END,
+	allow_copy = MAX(articles.allow_copy, excluded.allow_copy),
+	full_text = CASE
+		WHEN excluded.allow_copy = 1 AND length(excluded.full_text) >= length(articles.full_text) THEN excluded.full_text
+		ELSE articles.full_text
+	END,
+	paywall_status = excluded.paywall_status,
+	content_hash = excluded.content_hash,
+	matched_topics_json = excluded.matched_topics_json,
+	relevance_score = excluded.relevance_score
+RETURNING id`,
+		a.SourceID, a.CanonicalURL, a.OriginalURL, a.Title, a.Author, pubStr,
+		a.Excerpt, a.FullText, a.License, boolToInt(a.AllowCopy), a.PaywallStatus, a.ContentHash,
+		topicsJSON, a.RelevanceScore, nowStr,
+		hasKnownPub,
+	).Scan(&id)
+	return id, err
+}
+
+// MarkArticlePaywalled marks an already-stored article as paywalled and wipes any cached FullText.
+func (s *Store) MarkArticlePaywalled(ctx context.Context, canonicalURL string) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE articles SET paywall_status = 'paywalled', allow_copy = 0, full_text = ''
+WHERE canonical_url = ?`, canonicalURL)
+	return err
+}
+
+// UpdateArticleTopics updates an article's matched topics and relevance score (used when interests change).
+func (s *Store) UpdateArticleTopics(ctx context.Context, id int64, matchedTopics []string, score float64) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE articles SET matched_topics_json = ?, relevance_score = ?
+WHERE id = ?`, marshalStringSlice(matchedTopics), score, id)
+	return err
+}
+
+func (s *Store) ListRecentFreeArticles(ctx context.Context, since time.Time, minScore float64) ([]Article, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT a.id, a.source_id, src.name, a.canonical_url, a.original_url, a.title, a.author,
+       a.published_at, a.excerpt, a.full_text, a.license, a.allow_copy, a.paywall_status,
+       a.content_hash, a.matched_topics_json, a.relevance_score, a.created_at
+FROM articles a
+JOIN sources src ON src.id = a.source_id
+WHERE a.paywall_status = 'free'
+  AND a.published_at >= ?
+  AND a.relevance_score >= ?
+ORDER BY a.relevance_score DESC, a.published_at DESC`,
+		since.UTC().Format(time.RFC3339), minScore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Article
+	for rows.Next() {
+		a, err := scanArticle(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// PruneOldArticles removes unreferenced articles older than cutoff to bound SQLite size.
+func (s *Store) PruneOldArticles(ctx context.Context, olderThan time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM articles
+WHERE published_at < ?
+  AND id NOT IN (SELECT DISTINCT article_id FROM story_articles)`,
+		olderThan.UTC().Format(time.RFC3339),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// --- Editions & Stories ---
+
+func (s *Store) SaveEdition(ctx context.Context, ed Edition) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM stories WHERE edition_date = ?`, ed.Date); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO editions (edition_date, generated_at, story_count, article_count, intro_note)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(edition_date) DO UPDATE SET
+	generated_at = excluded.generated_at,
+	story_count = excluded.story_count,
+	article_count = excluded.article_count,
+	intro_note = excluded.intro_note`,
+		ed.Date, ed.GeneratedAt.UTC().Format(time.RFC3339), ed.StoryCount, ed.ArticleCount, ed.IntroNote,
+	); err != nil {
+		return err
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, st := range ed.Stories {
+		res, err := tx.ExecContext(ctx, `
+INSERT INTO stories (edition_date, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary, st.Score, st.Provider, now,
+		)
+		if err != nil {
+			return err
+		}
+		storyID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		for _, art := range st.Articles {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO story_articles (story_id, article_id) VALUES (?, ?)`, storyID, art.ID); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) ListEditions(ctx context.Context, limit int) ([]Edition, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT edition_date, generated_at, story_count, article_count, intro_note
+FROM editions
+ORDER BY edition_date DESC
+LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Edition
+	for rows.Next() {
+		var ed Edition
+		var gen string
+		if err := rows.Scan(&ed.Date, &gen, &ed.StoryCount, &ed.ArticleCount, &ed.IntroNote); err != nil {
+			return nil, err
+		}
+		ed.GeneratedAt, _ = time.Parse(time.RFC3339, gen)
+		out = append(out, ed)
+	}
+	return out, rows.Err()
+}
+
+// GetEdition reads an edition and all its stories+articles inside a consistent read transaction.
+func (s *Store) GetEdition(ctx context.Context, date string) (*Edition, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var ed Edition
+	var gen string
+	err = tx.QueryRowContext(ctx, `
+SELECT edition_date, generated_at, story_count, article_count, intro_note
+FROM editions WHERE edition_date = ?`, date).Scan(&ed.Date, &gen, &ed.StoryCount, &ed.ArticleCount, &ed.IntroNote)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ed.GeneratedAt, _ = time.Parse(time.RFC3339, gen)
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT id, edition_date, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at
+FROM stories
+WHERE edition_date = ?
+ORDER BY score DESC, id ASC`, date)
+	if err != nil {
+		return nil, err
+	}
+
+	for rows.Next() {
+		var st Story
+		var created string
+		if err := rows.Scan(&st.ID, &st.EditionDate, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary, &st.Score, &st.Provider, &created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		st.CreatedAt, _ = time.Parse(time.RFC3339, created)
+		ed.Stories = append(ed.Stories, st)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	for i := range ed.Stories {
+		arts, err := listArticlesForStoryTx(ctx, tx, ed.Stories[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		ed.Stories[i].Articles = arts
+	}
+	return &ed, nil
+}
+
+func (s *Store) GetLatestEdition(ctx context.Context) (*Edition, error) {
+	var date string
+	err := s.db.QueryRowContext(ctx, `SELECT edition_date FROM editions ORDER BY edition_date DESC LIMIT 1`).Scan(&date)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetEdition(ctx, date)
+}
+
+func (s *Store) GetStory(ctx context.Context, id int64) (*Story, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var st Story
+	var created string
+	err = tx.QueryRowContext(ctx, `
+SELECT id, edition_date, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at
+FROM stories WHERE id = ?`, id).Scan(&st.ID, &st.EditionDate, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary, &st.Score, &st.Provider, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	st.CreatedAt, _ = time.Parse(time.RFC3339, created)
+	arts, err := listArticlesForStoryTx(ctx, tx, st.ID)
+	if err != nil {
+		return nil, err
+	}
+	st.Articles = arts
+	return &st, nil
+}
+
+func listArticlesForStoryTx(ctx context.Context, tx *sql.Tx, storyID int64) ([]Article, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT a.id, a.source_id, src.name, a.canonical_url, a.original_url, a.title, a.author,
+       a.published_at, a.excerpt, a.full_text, a.license, a.allow_copy, a.paywall_status,
+       a.content_hash, a.matched_topics_json, a.relevance_score, a.created_at
+FROM story_articles sa
+JOIN articles a ON a.id = sa.article_id
+JOIN sources src ON src.id = a.source_id
+WHERE sa.story_id = ?
+ORDER BY a.relevance_score DESC, a.published_at DESC`, storyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Article
+	for rows.Next() {
+		a, err := scanArticle(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanArticle(r scanner) (Article, error) {
+	var a Article
+	var pub, created, topicsJSON string
+	var allowCopy int
+	if err := r.Scan(
+		&a.ID, &a.SourceID, &a.SourceName, &a.CanonicalURL, &a.OriginalURL, &a.Title, &a.Author,
+		&pub, &a.Excerpt, &a.FullText, &a.License, &allowCopy, &a.PaywallStatus,
+		&a.ContentHash, &topicsJSON, &a.RelevanceScore, &created,
+	); err != nil {
+		return a, err
+	}
+	a.AllowCopy = allowCopy != 0
+	a.PublishedAt, _ = time.Parse(time.RFC3339, pub)
+	a.CreatedAt, _ = time.Parse(time.RFC3339, created)
+	_ = json.Unmarshal([]byte(topicsJSON), &a.MatchedTopics)
+	return a, nil
+}
+
+func validateHTTPURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errors.New("URL is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
+		return errors.New("URL must use http or https with a valid host")
+	}
+	return nil
+}
+
+func marshalStringSlice(in []string) string {
+	if len(in) == 0 {
+		return "[]"
+	}
+	b, _ := json.Marshal(in)
+	return string(b)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

@@ -1,0 +1,112 @@
+# Copy to config.yaml and customize for your interests and sources.
+# Sources and interests defined here are seeded into SQLite on first run;
+# you can edit them anytime via the Web UI (/sources, /interests), CLI
+# (`openlede source add ...`), or re-sync this file with `openlede sync-config`.
+
+server:
+  addr: "127.0.0.1:8080"
+  title: "OpenLede Daily"
+
+storage:
+  sqlite_path: "data/openlede.db"
+
+schedule:
+  interval: "6h"
+  run_immediately: true
+
+ingest:
+  user_agent: "OpenLede/0.1 (+https://github.com/jcucci/openlede; personal news aggregator)"
+  timeout_seconds: 15
+  max_items_per_feed: 30
+  max_article_age_hours: 48
+  fetch_article_pages: true
+  concurrency: 4
+
+paywall:
+  # Use extra_blocked_domains to append to built-in paywall domains without replacing them.
+  extra_blocked_domains: []
+  allowed_copy_licenses:
+    - CC-BY-4.0
+    - CC-BY-3.0
+    - CC-BY-2.5
+    - CC-BY-SA-4.0
+    - CC-BY-SA-3.0
+    - CC-BY-ND-4.0
+    - CC0-1.0
+    - PUBLIC-DOMAIN
+    - MIT
+    - APACHE-2.0
+
+summarizer:
+  # Options: "extractive" (offline, zero-LLM), "ollama", "openai", "gemini"
+  provider: "extractive"
+  fallback_to_local: true
+  # endpoint & model automatically pick provider defaults when omitted:
+  #   ollama -> http://127.0.0.1:11434 / llama3.2
+  #   openai -> https://api.openai.com/v1 / gpt-4o-mini (set OPENLEDE_AI_API_KEY)
+  #   gemini -> https://generativelanguage.googleapis.com/v1beta / gemini-2.5-flash (set OPENLEDE_AI_API_KEY)
+  # endpoint: ""
+  # model: ""
+  api_key_env: "OPENLEDE_AI_API_KEY"
+  timeout_seconds: 45
+
+edition:
+  max_stories_per_day: 25
+  min_relevance_score: 1.0
+  dedup_similarity: 0.38
+  include_general_match: false
+
+# Hierarchical interests: general -> specific.
+# Deeper matches automatically earn a specificity boost.
+interests:
+  - name: "Sports"
+    keywords: ["world cup", "championship", "test match", "tournament"]
+    weight: 1.0
+    children:
+      - name: "Rugby"
+        keywords: ["rugby", "rugby union", "six nations", "super rugby", "rugby championship", "world rugby"]
+        exclude: ["rugby league", "nrl"]
+        weight: 1.4
+        children:
+          - name: "NZ All Blacks"
+            keywords: ["all blacks", "new zealand rugby", "scott robertson", "eden park", "bledisloe"]
+            weight: 2.0
+
+  - name: "Technology"
+    keywords: ["open source", "software", "cybersecurity", "programming"]
+    weight: 1.0
+    children:
+      - name: "Linux & Self-Hosting"
+        keywords: ["linux", "kernel", "wayland", "hyprland", "docker", "sqlite", "golang", "self-hosted"]
+        weight: 1.6
+
+  - name: "World & Science"
+    keywords: ["climate", "space", "astronomy", "energy", "physics", "public health"]
+    weight: 1.0
+
+# Starter free / open-access / open-source news feeds.
+sources:
+  - name: "Wikinews"
+    url: "https://en.wikinews.org/w/index.php?title=Special:NewsFeed&feed=rss&categories=Published&notcategories=No%20publish%7CArchived%7CAutoArchived%7Cdisputed&namespace=0&count=25&ordermethod=categoryadd&stablepages=only"
+    license: "CC-BY-2.5"
+    allow_full_copy: true
+
+  - name: "RNZ Sport"
+    url: "https://www.rnz.co.nz/rss/sport.xml"
+
+  - name: "BBC Sport Rugby Union"
+    url: "https://feeds.bbci.co.uk/sport/rugby-union/rss.xml"
+
+  - name: "NPR News"
+    url: "https://feeds.npr.org/1001/rss.xml"
+
+  - name: "The Conversation (Global)"
+    url: "https://theconversation.com/global/articles.atom"
+    license: "CC-BY-ND-4.0"
+    allow_full_copy: true
+
+  - name: "Lobste.rs"
+    url: "https://lobste.rs/rss"
+
+  - name: "Hacker News (Frontpage)"
+    url: "https://hnrss.org/frontpage"

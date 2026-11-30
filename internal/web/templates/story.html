@@ -1,0 +1,45 @@
+{{template "header" .}}
+
+<p><a class="btn" href="/editions/{{.Story.EditionDate}}">&larr; Back to {{.Story.EditionDate}} Edition</a></p>
+
+<article class="card">
+  <div class="topic-heading">{{.Story.PrimaryTopic}}</div>
+  <h1 class="story-title" style="font-size:1.75rem;">{{.Story.Title}}</h1>
+  <p class="muted" style="font-size:0.85rem;">
+    Edition {{.Story.EditionDate}} · Summarized via <code>{{.Story.Provider}}</code> · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}
+  </p>
+
+  <div class="detail-body">
+    {{range .Paragraphs}}
+      <p>{{.}}</p>
+    {{end}}
+  </div>
+</article>
+
+<section class="card">
+  <h2 class="topic-heading">Non-Paywalled Sources</h2>
+  <ul class="source-list">
+    {{range .Story.Articles}}
+    <li class="source-item">
+      <div>
+        <strong><a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a></strong>
+      </div>
+      <div class="muted" style="font-size:0.85rem;">
+        {{.SourceName}}{{if .Author}} · {{.Author}}{{end}} · {{.PublishedAt.Format "2006-01-02 15:04 UTC"}}
+        {{if .License}} · License: <code>{{.License}}</code>{{end}}
+      </div>
+      {{if .Excerpt}}
+      <p style="margin:0.5rem 0 0;">{{.Excerpt}}</p>
+      {{end}}
+      {{if and .AllowCopy .FullText}}
+      <details style="margin-top:0.65rem;">
+        <summary style="cursor:pointer;">Read cached open-licensed copy ({{if .License}}{{.License}}{{else}}Permitted source{{end}})</summary>
+        <div class="copy-box">{{.FullText}}</div>
+      </details>
+      {{end}}
+    </li>
+    {{end}}
+  </ul>
+</section>
+
+{{template "footer" .}}
