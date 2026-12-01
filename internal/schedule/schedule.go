@@ -224,11 +224,25 @@ func (s *Schedule) Next(ref time.Time) time.Time {
 //     time.Date produces a time whose wall-clock hour/minute does not match tod. We snap to the
 //     exact DST transition instant (e.g. 03:00 EDT) so the daily run is never skipped and runs once.
 //   - Fall-back overlap (ambiguous wall-clock time, e.g. 01:30 occurring twice):
-//     Go's time.Date deterministically returns the first occurrence (e.g. 01:30 EDT), ensuring
-//     a daily slot runs exactly once on fall-back days.
+//     time.Date does not guarantee the first occurrence across all timezones (e.g. Europe/London
+//     resolves 01:30 on fall-back day to GMT rather than earlier BST). We explicitly check the
+//     prior zone offset and select the earlier matching instant so every daily slot runs once at
+//     its first occurrence.
 func resolveWallClock(year int, month time.Month, day int, tod TimeOfDay, loc *time.Location) time.Time {
 	t := time.Date(year, month, day, tod.Hour, tod.Minute, 0, 0, loc)
 	if t.Hour() == tod.Hour && t.Minute() == tod.Minute {
+		if start, _ := t.ZoneBounds(); !start.IsZero() {
+			_, curOff := t.Zone()
+			_, prevOff := start.Add(-time.Nanosecond).In(loc).Zone()
+			if prevOff > curOff {
+				shift := time.Duration(prevOff-curOff) * time.Second
+				earlier := t.Add(-shift).In(loc)
+				if earlier.Year() == t.Year() && earlier.Month() == t.Month() && earlier.Day() == t.Day() &&
+					earlier.Hour() == tod.Hour && earlier.Minute() == tod.Minute {
+					return earlier
+				}
+			}
+		}
 		return t
 	}
 
@@ -322,15 +336,16 @@ func (s *Schedule) runWithClock(
 		if delay > 0 {
 			// Cap individual monotonic timer sleeps so host/VM suspend or NTP wall-clock jumps
 			// cannot delay a daily wall-clock run by hours.
-			if maxSlice > 0 && delay > maxSlice {
-				if !waitFn(ctx, maxSlice) {
-					return
-				}
-				continue
+			waitFor := delay
+			if maxSlice > 0 && waitFor > maxSlice {
+				waitFor = maxSlice
 			}
-			if !waitFn(ctx, delay) {
+			if !waitFn(ctx, waitFor) {
 				return
 			}
+			// Always recheck the wall-clock deadline after waking up in case the timer
+			// woke early or the system clock stepped backward during the wait.
+			continue
 		}
 		if ctx.Err() != nil {
 			return
@@ -340,15 +355,29 @@ func (s *Schedule) runWithClock(
 			return
 		}
 
-		// Anchor at max(now, nextRun) so an early timer wakeup or sub-nanosecond job
-		// cannot trigger the same wall-clock slot twice.
-		anchor := nowFn()
-		if anchor.Before(nextRun) {
-			anchor = nextRun
-		}
-		nextRun = s.Next(anchor)
+		nextRun = s.advanceAfterRun(nextRun, nowFn())
 		notify(nextRun)
 	}
+}
+
+// advanceAfterRun computes the next scheduled run time after the run for scheduledAt completes at now.
+// In interval mode, it preserves fixed-period cadence (scheduledAt + k*interval) while skipping
+// any overdue ticks when a run exceeds the interval.
+func (s *Schedule) advanceAfterRun(scheduledAt, now time.Time) time.Time {
+	if s.mode == ModeInterval {
+		if now.Before(scheduledAt) {
+			return scheduledAt.Add(s.interval).In(s.loc)
+		}
+		steps := now.Sub(scheduledAt)/s.interval + 1
+		return scheduledAt.Add(steps * s.interval).In(s.loc)
+	}
+
+	// Anchor at max(now, scheduledAt) so a sub-nanosecond job cannot trigger the same slot twice.
+	anchor := now
+	if anchor.Before(scheduledAt) {
+		anchor = scheduledAt
+	}
+	return s.Next(anchor)
 }
 
 func formatDurationShort(d time.Duration) string {

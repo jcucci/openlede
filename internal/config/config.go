@@ -70,12 +70,21 @@ func (s *StringList) UnmarshalYAML(value *yaml.Node) error {
 }
 
 func parseCSVList(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
 	var out []string
-	for _, part := range strings.Split(raw, ",") {
+	for _, part := range strings.Split(trimmed, ",") {
 		part = strings.TrimSpace(part)
 		if part != "" {
 			out = append(out, part)
 		}
+	}
+	if len(out) == 0 {
+		// Retain non-empty punctuation-only input (e.g. ",,") so downstream validation
+		// reports an error instead of silently falling back to interval mode.
+		return []string{trimmed}
 	}
 	return out
 }
@@ -248,14 +257,8 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("OPENLEDE_DB"); v != "" {
 		cfg.Storage.SQLitePath = v
 	}
-	if v := strings.TrimSpace(os.Getenv("OPENLEDE_RUN_AT")); v != "" {
-		if parsed := parseCSVList(v); len(parsed) > 0 {
-			cfg.Schedule.RunAt = parsed
-		} else {
-			// Retain raw non-empty value so schedule.FromConfig reports a clear validation error
-			// instead of silently clearing YAML run_at and falling back to interval mode.
-			cfg.Schedule.RunAt = StringList{v}
-		}
+	if parsed := parseCSVList(os.Getenv("OPENLEDE_RUN_AT")); len(parsed) > 0 {
+		cfg.Schedule.RunAt = parsed
 	}
 	if v := os.Getenv("OPENLEDE_AI_PROVIDER"); v != "" {
 		cfg.Summarizer.Provider = v

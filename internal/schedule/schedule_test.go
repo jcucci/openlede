@@ -2,6 +2,8 @@ package schedule
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -215,6 +217,42 @@ func TestDSTFallBackNormalAndAmbiguousTime(t *testing.T) {
 	}
 }
 
+func TestDSTFallBackAmbiguousEuropeLondon(t *testing.T) {
+	// Europe/London falls back on Sunday 2026-10-25 (01:59:59 BST -> 01:00:00 GMT).
+	// Go's time.Date(2026, 10, 25, 1, 30, 0, 0, loc) resolves to the later GMT instant (01:30 UTC),
+	// so resolveWallClock must explicitly select the earlier BST occurrence (00:30 UTC).
+	loc := mustLoadLocation(t, "Europe/London")
+	sched, err := NewDaily([]string{"01:30"}, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Starting at 00:45 BST (2026-10-24 23:45 UTC): must pick 01:30 BST (2026-10-25 00:30 UTC).
+	beforeFirst := time.Date(2026, 10, 24, 23, 45, 0, 0, time.UTC).In(loc)
+	first := sched.Next(beforeFirst)
+	wantFirstUTC := time.Date(2026, 10, 25, 0, 30, 0, 0, time.UTC)
+	if !first.Equal(wantFirstUTC) {
+		t.Fatalf("Europe/London ambiguous Next(%v) = %v (UTC %v), want UTC %v (01:30 BST)",
+			beforeFirst, first, first.UTC(), wantFirstUTC)
+	}
+	if name, _ := first.Zone(); name != "BST" {
+		t.Errorf("expected BST zone for first occurrence, got %q", name)
+	}
+
+	// After firing at 01:30 BST (00:30:01 UTC): must advance to Monday 2026-10-26 01:30 GMT (not Sunday 01:30 GMT).
+	afterFirst := sched.Next(first.Add(time.Second))
+	wantMon := time.Date(2026, 10, 26, 1, 30, 0, 0, loc)
+	if !afterFirst.Equal(wantMon) {
+		t.Fatalf("after first 01:30 BST, Next = %v, want Monday %v", afterFirst, wantMon)
+	}
+
+	// During the repeated 01:15 GMT hour (01:15 UTC): must still point to Monday 01:30 GMT.
+	secondHour := time.Date(2026, 10, 25, 1, 15, 0, 0, time.UTC).In(loc)
+	if got := sched.Next(secondHour); !got.Equal(wantMon) {
+		t.Fatalf("during repeated GMT hour %v, Next = %v, want Monday %v", secondHour, got, wantMon)
+	}
+}
+
 func TestDSTSouthernHemisphere(t *testing.T) {
 	// Pacific/Auckland springs forward last Sunday of Sept (2026-09-27: 02:00 NZST -> 03:00 NZDT)
 	// and falls back first Sunday of April (2026-04-05: 03:00 NZDT -> 02:00 NZST).
@@ -313,23 +351,31 @@ func TestRunLoopDeterministicAndNoDoubleFire(t *testing.T) {
 
 	var runs []time.Time
 	var scheduled []time.Time
+	var waitDurations []time.Duration
 
 	waitStep := 0
 	waitFn := func(_ context.Context, d time.Duration) bool {
 		waitStep++
-		if waitStep == 1 {
-			// Simulate timer waking up 5ms EARLY (06:29:59.995) — must NOT double-fire 06:30!
+		waitDurations = append(waitDurations, d)
+		switch waitStep {
+		case 1:
+			// Simulate timer waking up 5ms EARLY (06:29:59.995) — loop must recheck deadline
+			// and wait out the remaining 5ms before running!
 			now = now.Add(d - 5*time.Millisecond)
 			return true
-		}
-		if waitStep == 2 {
+		case 2:
+			// Remaining 5ms to reach exact 06:30:00 deadline.
+			now = now.Add(d)
+			return true
+		case 3:
 			// Advance to 18:00 normally.
 			now = now.Add(d)
 			return true
+		default:
+			// Stop after 2 scheduled runs.
+			cancel()
+			return false
 		}
-		// Stop after 2 scheduled runs.
-		cancel()
-		return false
 	}
 
 	sched.runWithClock(
@@ -346,9 +392,24 @@ func TestRunLoopDeterministicAndNoDoubleFire(t *testing.T) {
 		0,
 	)
 
-	// 1 immediate run (06:00) + 2 scheduled runs (06:29:59.995 early wakeup, 18:00:00)
-	if len(runs) != 3 {
-		t.Fatalf("expected 3 runs, got %d: %v", len(runs), runs)
+	// Verify the early wakeup caused a second wait of exactly 5ms before running.
+	if len(waitDurations) < 2 || waitDurations[1] != 5*time.Millisecond {
+		t.Fatalf("expected 5ms remainder wait after early wakeup, got waits=%v", waitDurations)
+	}
+
+	// 1 immediate run (06:00) + 2 scheduled runs at exact deadlines (06:30:00, 18:00:00)
+	wantRuns := []time.Time{
+		time.Date(2026, 5, 10, 6, 0, 0, 0, loc),
+		time.Date(2026, 5, 10, 6, 30, 0, 0, loc),
+		time.Date(2026, 5, 10, 18, 0, 0, 0, loc),
+	}
+	if len(runs) != len(wantRuns) {
+		t.Fatalf("expected %d runs, got %d: %v", len(wantRuns), len(runs), runs)
+	}
+	for i := range wantRuns {
+		if !runs[i].Equal(wantRuns[i]) {
+			t.Errorf("runs[%d] = %v, want %v", i, runs[i], wantRuns[i])
+		}
 	}
 	// Scheduled notifications: startup (06:30), after first scheduled run (18:00), after second (next day 06:30)
 	wantScheduled := []time.Time{
@@ -358,6 +419,115 @@ func TestRunLoopDeterministicAndNoDoubleFire(t *testing.T) {
 	}
 	if len(scheduled) != len(wantScheduled) {
 		t.Fatalf("expected %d scheduled updates, got %d: %v", len(wantScheduled), len(scheduled), scheduled)
+	}
+	for i := range wantScheduled {
+		if !scheduled[i].Equal(wantScheduled[i]) {
+			t.Errorf("scheduled[%d] = %v, want %v", i, scheduled[i], wantScheduled[i])
+		}
+	}
+}
+
+func TestRunLoopRechecksDeadlineAfterBackwardClockStep(t *testing.T) {
+	loc := mustLoadLocation(t, "America/New_York")
+	sched, err := NewDaily([]string{"06:30"}, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 30s before 06:30; during the final wait the wall clock steps back 1 hour to 05:30.
+	now := time.Date(2026, 5, 10, 6, 29, 30, 0, loc)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var ranAt time.Time
+	step := 0
+	waitFn := func(_ context.Context, d time.Duration) bool {
+		step++
+		switch step {
+		case 1:
+			// Clock steps backward 1h during final 30s wait -> must NOT fire at 05:30!
+			now = time.Date(2026, 5, 10, 5, 30, 0, 0, loc)
+			return true
+		case 2:
+			// Subsequent capped/uncapped wait reaches 06:30:00.
+			now = time.Date(2026, 5, 10, 6, 30, 0, 0, loc)
+			return true
+		default:
+			cancel()
+			return false
+		}
+	}
+
+	sched.runWithClock(
+		ctx,
+		false,
+		func(_ context.Context) {
+			ranAt = now
+		},
+		nil,
+		func() time.Time { return now },
+		waitFn,
+		time.Minute,
+	)
+
+	wantRun := time.Date(2026, 5, 10, 6, 30, 0, 0, loc)
+	if !ranAt.Equal(wantRun) {
+		t.Fatalf("expected run at %v after backward clock step, got %v", wantRun, ranAt)
+	}
+}
+
+func TestRunLoopIntervalFixedPeriodCadenceAndOverdue(t *testing.T) {
+	loc := time.UTC
+	sched, err := NewInterval(6*time.Hour, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 5, 10, 0, 0, 0, 0, loc)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var scheduled []time.Time
+	runIdx := 0
+	waitFn := func(_ context.Context, d time.Duration) bool {
+		if runIdx >= 2 {
+			cancel()
+			return false
+		}
+		now = now.Add(d)
+		return true
+	}
+
+	sched.runWithClock(
+		ctx,
+		false,
+		func(_ context.Context) {
+			runIdx++
+			if runIdx == 1 {
+				// First scheduled run at 06:00 takes 1h (finishes at 07:00).
+				// Fixed-period cadence must still schedule next tick at 12:00 (not 13:00).
+				now = now.Add(1 * time.Hour)
+			} else if runIdx == 2 {
+				// Second run at 12:00 takes 13h (finishes at 01:00 next day, past 18:00 and 00:00).
+				// Overdue ticks must be skipped while preserving the 6h cadence -> 06:00 next day.
+				now = now.Add(13 * time.Hour)
+			}
+		},
+		func(next time.Time) {
+			scheduled = append(scheduled, next)
+		},
+		func() time.Time { return now },
+		waitFn,
+		0,
+	)
+
+	wantScheduled := []time.Time{
+		time.Date(2026, 5, 10, 6, 0, 0, 0, loc),
+		time.Date(2026, 5, 10, 12, 0, 0, 0, loc),
+		time.Date(2026, 5, 11, 6, 0, 0, 0, loc),
+	}
+	if len(scheduled) != len(wantScheduled) {
+		t.Fatalf("expected %d scheduled timestamps, got %d: %v", len(wantScheduled), len(scheduled), scheduled)
 	}
 	for i := range wantScheduled {
 		if !scheduled[i].Equal(wantScheduled[i]) {
@@ -433,5 +603,27 @@ func TestFromConfigRejectsPunctuationRunAt(t *testing.T) {
 	}
 	if _, err := FromConfig(cfg); err == nil {
 		t.Error("expected FromConfig to reject punctuation-only OPENLEDE_RUN_AT")
+	}
+
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"scalar", "schedule:\n  run_at: \",,\"\n"},
+		{"sequence", "schedule:\n  run_at:\n    - \",,\"\n"},
+	} {
+		t.Setenv("OPENLEDE_RUN_AT", "")
+		p := filepath.Join(dir, tc.name+".yaml")
+		if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := FromConfig(cfg); err == nil {
+			t.Errorf("expected FromConfig to reject punctuation-only YAML %s run_at", tc.name)
+		}
 	}
 }

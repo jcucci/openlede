@@ -123,6 +123,28 @@ func TestRunAtYAMLListAndStringAndEnvOverride(t *testing.T) {
 		t.Fatalf("expected env override [07:15 19:45], got %v", cfg.Schedule.RunAt)
 	}
 
+	// Punctuation-only YAML scalar and sequence values must remain non-empty for validation.
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"scalar", "schedule:\n  run_at: \",,\"\n"},
+		{"sequence", "schedule:\n  run_at:\n    - \",,\"\n"},
+	} {
+		p := filepath.Join(dir, "bad-"+tc.name+".yaml")
+		if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENLEDE_RUN_AT", "")
+		cfg, err = Load(p)
+		if err != nil {
+			t.Fatalf("Load(%s) failed: %v", tc.name, err)
+		}
+		if len(cfg.Schedule.RunAt) == 0 {
+			t.Fatalf("expected punctuation-only YAML %s run_at to remain non-empty for validation", tc.name)
+		}
+	}
+
 	// Punctuation-only OPENLEDE_RUN_AT must not silently clear run_at to empty.
 	t.Setenv("OPENLEDE_RUN_AT", " , , ")
 	cfg, err = Load(listPath)
