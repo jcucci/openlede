@@ -2,11 +2,13 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jcucci/openlede/internal/store"
 )
@@ -80,5 +82,103 @@ func TestWebSecurityCSRFAndForms(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for invalid parent_id, got %d", rec.Code)
+	}
+}
+
+func TestWebStatusBarAndHealthSchedule(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// Before scheduler state is recorded, status bar is omitted.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if strings.Contains(rec.Body.String(), "status-bar") {
+		t.Error("expected status-bar omitted when no scheduler state exists")
+	}
+
+	// Record a daily schedule in America/New_York and verify status bar + /healthz.
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextRun := time.Date(2026, 3, 8, 6, 30, 0, 0, loc)
+	currentTime := time.Date(2026, 3, 8, 6, 0, 0, 0, loc)
+	srv.nowFunc = func() time.Time { return currentTime }
+
+	if err := st.SetSchedulerState(ctx, store.SchedulerState{
+		Mode:      "daily",
+		Spec:      "06:30, 18:00",
+		Timezone:  "America/New_York",
+		NextRunAt: nextRun,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	body := rec.Body.String()
+	wantText := "Next edition: Sun, Mar 8, 06:30 EDT (daily at 06:30, 18:00)"
+	if !strings.Contains(body, wantText) {
+		t.Errorf("expected status bar to contain %q, got body snippet:\n%s", wantText, body)
+	}
+
+	// Recently past NextRunAt (e.g. during an active ingest pass) shows "in progress".
+	currentTime = nextRun.Add(2 * time.Minute)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	wantInProgress := "Edition refresh in progress (daily at 06:30, 18:00)"
+	if !strings.Contains(rec.Body.String(), wantInProgress) {
+		t.Errorf("expected status bar to contain %q when recently past nextRun", wantInProgress)
+	}
+
+	// Stale NextRunAt (e.g. daemon stopped/crashed hours ago) hides the status bar.
+	currentTime = nextRun.Add(2 * time.Hour)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if strings.Contains(rec.Body.String(), "status-bar") {
+		t.Error("expected status-bar omitted when scheduler state is stale")
+	}
+
+	// Reset clock before verifying /healthz and interval formatting.
+	currentTime = time.Date(2026, 3, 8, 6, 0, 0, 0, loc)
+
+	// Verify /healthz exposes next_run_at and schedule metadata.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var health map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if health["status"] != "ok" || health["schedule_mode"] != "daily" || health["schedule_spec"] != "06:30, 18:00" {
+		t.Errorf("unexpected /healthz payload: %+v", health)
+	}
+	if health["next_run_at"] != nextRun.Format(time.RFC3339) {
+		t.Errorf("unexpected next_run_at: got %v want %s", health["next_run_at"], nextRun.Format(time.RFC3339))
+	}
+
+	// Interval mode status bar formatting.
+	if err := st.SetSchedulerState(ctx, store.SchedulerState{
+		Mode:      "interval",
+		Spec:      "6h",
+		Timezone:  "UTC",
+		NextRunAt: time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sources", nil))
+	wantInterval := "Next edition: Sun, Mar 8, 12:00 UTC (every 6h)"
+	if !strings.Contains(rec.Body.String(), wantInterval) {
+		t.Errorf("expected /sources status bar to contain %q", wantInterval)
 	}
 }

@@ -34,16 +34,16 @@ OpenLede ships with a zero-host-file Portainer stack in [deploy/portainer/stack.
 
 ```bash
 cp config.example.yaml config.yaml
-TZ=America/New_York docker compose up -d --build
+TZ=America/New_York OPENLEDE_RUN_AT=06:30 docker compose up -d --build
 ```
 
-*(Bind to `127.0.0.1` instead of LAN by setting `OPENLEDE_BIND=127.0.0.1`.)*
+*(Bind to `127.0.0.1` instead of LAN by setting `OPENLEDE_BIND=127.0.0.1`. Set `OPENLEDE_RUN_AT` or `schedule.run_at` to one or more `HH:MM` local times like `06:30,18:00` for wall-clock daily scheduling, or leave unset to poll on `schedule.interval`.)*
 
 #### Via Portainer Stack
 
 1. In Portainer, open **Stacks → Add stack**.
 2. Point to this repository with Compose path `deploy/portainer/stack.yml` (or paste its contents).
-3. Optionally set environment variables in Portainer (`TZ`, `OPENLEDE_PORT`, `OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_API_KEY`).
+3. Optionally set environment variables in Portainer (`TZ`, `OPENLEDE_RUN_AT`, `OPENLEDE_PORT`, `OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_API_KEY`).
 4. Deploy — starter feeds and interests are seeded once on first boot, and you can add/manage sources and interests directly in the Web UI at `/sources` and `/interests`.
 
 ### 2. Local Linux Binary (Quick Dev / Desktop Testing)

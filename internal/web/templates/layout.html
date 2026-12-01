@@ -24,6 +24,12 @@
       </form>
       {{end}}
     </nav>
+    {{if .ScheduleStatus}}
+    <div class="status-bar" aria-live="polite">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>{{.ScheduleStatus}}</span>
+    </div>
+    {{end}}
   </header>
 {{end}}
 

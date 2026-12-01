@@ -3,7 +3,7 @@
 # Deploy directly in Portainer (Stacks -> Add stack -> Git repository or Web editor):
 # - Seeds starter free/open feeds & interests into the named volume on first boot.
 # - Manage sources & hierarchical interests anytime from the Web UI (/sources, /interests).
-# - Configure timezone (TZ) and optional AI provider via Portainer Stack environment variables.
+# - Configure timezone (TZ), daily schedule (OPENLEDE_RUN_AT), and optional AI provider via Portainer Stack environment variables.
 #
 # Access at: http://<docker-host>:8080
 
@@ -17,6 +17,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       OPENLEDE_DB: /data/openlede.db
+      OPENLEDE_RUN_AT: ${OPENLEDE_RUN_AT:-}
       OPENLEDE_AI_PROVIDER: ${OPENLEDE_AI_PROVIDER:-extractive}
       OPENLEDE_AI_ENDPOINT: ${OPENLEDE_AI_ENDPOINT:-}
       OPENLEDE_AI_MODEL: ${OPENLEDE_AI_MODEL:-}

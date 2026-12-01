@@ -96,6 +96,25 @@ nav.main-nav a.active {
 
 .nav-spacer { flex: 1; }
 
+.status-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.75rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--badge-open-fg);
+  flex-shrink: 0;
+}
+
 .btn {
   display: inline-block;
   padding: 0.42rem 0.85rem;

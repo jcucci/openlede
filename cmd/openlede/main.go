@@ -13,9 +13,11 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/pipeline"
+	"github.com/jcucci/openlede/internal/schedule"
 	"github.com/jcucci/openlede/internal/store"
 	"github.com/jcucci/openlede/internal/web"
 )
@@ -154,11 +156,16 @@ func cmdDaemon(args []string) error {
 	}
 	defer st.Close()
 
+	sched, err := schedule.FromConfig(cfg)
+	if err != nil {
+		return err
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	pipe := pipeline.New(cfg, st)
-	runLoop(ctx, pipe, cfg.ScheduleDuration(), cfg.Schedule.RunImmediately)
+	runLoop(ctx, st, pipe, sched, cfg.Schedule.RunImmediately)
 	return nil
 }
 
@@ -207,15 +214,23 @@ func cmdRun(args []string) error {
 		addr = *addrFlag
 	}
 
+	sched, err := schedule.FromConfig(cfg)
+	if err != nil {
+		return err
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Persist initial schedule before starting the HTTP server so the first page load shows it.
+	persistSchedulerState(ctx, st, sched, sched.Next(time.Now()))
 
 	pipe := pipeline.New(cfg, st)
 	var bgWG sync.WaitGroup
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		runLoop(ctx, pipe, cfg.ScheduleDuration(), cfg.Schedule.RunImmediately)
+		runLoop(ctx, st, pipe, sched, cfg.Schedule.RunImmediately)
 	}()
 
 	srv, err := web.NewServer(cfg.Server.Title, st, pipe, ctx, &bgWG)
@@ -297,15 +312,32 @@ func cmdSource(args []string) error {
 	}
 }
 
-func runLoop(ctx context.Context, pipe *pipeline.Pipeline, interval time.Duration, runImmediately bool) {
-	run := func() {
-		stats, err := pipe.RunOnce(ctx)
+func persistSchedulerState(ctx context.Context, st *store.Store, sched *schedule.Schedule, next time.Time) {
+	if err := st.SetSchedulerState(ctx, store.SchedulerState{
+		Mode:      string(sched.Mode()),
+		Spec:      sched.Spec(),
+		Timezone:  sched.Timezone(),
+		NextRunAt: next,
+	}); err != nil && ctx.Err() == nil {
+		log.Printf("warning: failed to persist scheduler state: %v", err)
+	}
+}
+
+func runLoop(ctx context.Context, st *store.Store, pipe *pipeline.Pipeline, sched *schedule.Schedule, runImmediately bool) {
+	defer func() {
+		clearCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = st.ClearSchedulerState(clearCtx)
+	}()
+
+	run := func(runCtx context.Context) {
+		stats, err := pipe.RunOnce(runCtx)
 		if errors.Is(err, pipeline.ErrAlreadyRunning) {
 			log.Printf("scheduled ingest skipped: another run is already in progress")
 			return
 		}
 		if err != nil {
-			if ctx.Err() == nil {
+			if runCtx.Err() == nil {
 				log.Printf("scheduled ingest failed: %v", err)
 			}
 			return
@@ -314,21 +346,20 @@ func runLoop(ctx context.Context, pipe *pipeline.Pipeline, interval time.Duratio
 			stats.EditionDate, stats.StoriesBuilt, stats.ArticlesIngest, stats.PaywalledSkip, stats.Duration.Round(time.Millisecond))
 	}
 
-	if runImmediately {
-		run()
+	first := true
+	onScheduled := func(next time.Time) {
+		persistSchedulerState(ctx, st, sched, next)
+		wait := max(time.Until(next).Round(time.Second), 0)
+		if first {
+			first = false
+			log.Printf("scheduler started (%s); next run at %s (in %s)",
+				sched.Description(), next.Format("2006-01-02 15:04:05 MST"), wait)
+			return
+		}
+		log.Printf("next scheduled run at %s (in %s)", next.Format("2006-01-02 15:04:05 MST"), wait)
 	}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	log.Printf("scheduler running every %s", interval)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			run()
-		}
-	}
+	sched.Run(ctx, runImmediately, run, onScheduled)
 }
 
 func serveHTTP(ctx context.Context, addr string, handler http.Handler) error {

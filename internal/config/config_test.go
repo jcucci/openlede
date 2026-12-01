@@ -73,3 +73,85 @@ func TestSlugifyUnicode(t *testing.T) {
 		t.Errorf("unexpected unicode slug: %q", got)
 	}
 }
+
+func TestRunAtYAMLListAndStringAndEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+
+	// YAML sequence form.
+	listPath := filepath.Join(dir, "list.yaml")
+	if err := os.WriteFile(listPath, []byte("schedule:\n  run_at:\n    - \"06:30\"\n    - \"18:00\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(listPath)
+	if err != nil {
+		t.Fatalf("Load(list.yaml) failed: %v", err)
+	}
+	if len(cfg.Schedule.RunAt) != 2 || cfg.Schedule.RunAt[0] != "06:30" || cfg.Schedule.RunAt[1] != "18:00" {
+		t.Fatalf("expected [06:30 18:00], got %v", cfg.Schedule.RunAt)
+	}
+
+	// YAML comma-separated string form.
+	strPath := filepath.Join(dir, "str.yaml")
+	if err := os.WriteFile(strPath, []byte("schedule:\n  run_at: \"06:30, 18:00\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(strPath)
+	if err != nil {
+		t.Fatalf("Load(str.yaml) failed: %v", err)
+	}
+	if len(cfg.Schedule.RunAt) != 2 || cfg.Schedule.RunAt[0] != "06:30" || cfg.Schedule.RunAt[1] != "18:00" {
+		t.Fatalf("expected [06:30 18:00], got %v", cfg.Schedule.RunAt)
+	}
+
+	// Empty OPENLEDE_RUN_AT must not clobber YAML config.
+	t.Setenv("OPENLEDE_RUN_AT", "")
+	cfg, err = Load(listPath)
+	if err != nil {
+		t.Fatalf("Load with empty env failed: %v", err)
+	}
+	if len(cfg.Schedule.RunAt) != 2 {
+		t.Fatalf("expected YAML run_at preserved on empty OPENLEDE_RUN_AT, got %v", cfg.Schedule.RunAt)
+	}
+
+	// Non-empty OPENLEDE_RUN_AT overrides YAML config.
+	t.Setenv("OPENLEDE_RUN_AT", "07:15, 19:45")
+	cfg, err = Load(listPath)
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_RUN_AT failed: %v", err)
+	}
+	if len(cfg.Schedule.RunAt) != 2 || cfg.Schedule.RunAt[0] != "07:15" || cfg.Schedule.RunAt[1] != "19:45" {
+		t.Fatalf("expected env override [07:15 19:45], got %v", cfg.Schedule.RunAt)
+	}
+
+	// Punctuation-only YAML scalar and sequence values must remain non-empty for validation.
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"scalar", "schedule:\n  run_at: \",,\"\n"},
+		{"sequence", "schedule:\n  run_at:\n    - \",,\"\n"},
+	} {
+		p := filepath.Join(dir, "bad-"+tc.name+".yaml")
+		if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENLEDE_RUN_AT", "")
+		cfg, err = Load(p)
+		if err != nil {
+			t.Fatalf("Load(%s) failed: %v", tc.name, err)
+		}
+		if len(cfg.Schedule.RunAt) == 0 {
+			t.Fatalf("expected punctuation-only YAML %s run_at to remain non-empty for validation", tc.name)
+		}
+	}
+
+	// Punctuation-only OPENLEDE_RUN_AT must not silently clear run_at to empty.
+	t.Setenv("OPENLEDE_RUN_AT", " , , ")
+	cfg, err = Load(listPath)
+	if err != nil {
+		t.Fatalf("Load with punctuation OPENLEDE_RUN_AT failed: %v", err)
+	}
+	if len(cfg.Schedule.RunAt) == 0 {
+		t.Fatalf("expected punctuation-only OPENLEDE_RUN_AT to remain non-empty for validation, got empty")
+	}
+}
