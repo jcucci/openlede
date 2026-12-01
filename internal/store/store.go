@@ -69,16 +69,29 @@ type Article struct {
 }
 
 type Story struct {
-	ID              int64
-	EditionDate     string
-	PrimaryTopic    string
-	Title           string
-	BriefSummary    string
-	DetailedSummary string
-	Score           float64
-	Provider        string
-	Articles        []Article
-	CreatedAt       time.Time
+	ID                  int64
+	EditionDate         string
+	PrimaryTopic        string
+	Title               string
+	BriefSummary        string
+	DetailedSummary     string
+	Score               float64
+	Provider            string
+	IsUpdate            bool
+	PreviousEditionDate string
+	ClusterSignature    string
+	Articles            []Article
+	CreatedAt           time.Time
+}
+
+// PriorStoryRef holds metadata and cluster signature for a story published in a prior edition.
+type PriorStoryRef struct {
+	ID               int64
+	EditionDate      string
+	PrimaryTopic     string
+	Title            string
+	BriefSummary     string
+	ClusterSignature string
 }
 
 type Edition struct {
@@ -213,6 +226,9 @@ CREATE TABLE IF NOT EXISTS stories (
 	detailed_summary TEXT NOT NULL,
 	score REAL NOT NULL DEFAULT 0,
 	provider TEXT NOT NULL DEFAULT 'extractive',
+	is_update INTEGER NOT NULL DEFAULT 0,
+	previous_edition_date TEXT NOT NULL DEFAULT '',
+	cluster_signature TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_stories_edition ON stories(edition_date, score DESC);
@@ -222,16 +238,81 @@ CREATE TABLE IF NOT EXISTS story_articles (
 	article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
 	PRIMARY KEY (story_id, article_id)
 );
+CREATE INDEX IF NOT EXISTS idx_story_articles_article ON story_articles(article_id);
 
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
 `
-	_, err := s.db.ExecContext(ctx, schema)
-	if err != nil {
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
 	}
+	return s.ensureStoryColumns(ctx)
+}
+
+func (s *Store) ensureStoryColumns(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for migration: %w", err)
+	}
+	defer conn.Close()
+
+	// Use BEGIN IMMEDIATE so concurrent containers (e.g. aggregator + web) serialize
+	// schema inspection and ALTER TABLE under busy_timeout instead of racing.
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin migration transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(stories)`)
+	if err != nil {
+		return fmt.Errorf("inspect stories table: %w", err)
+	}
+	existing := make(map[string]struct{})
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan stories table_info: %w", err)
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	migrations := []struct {
+		column string
+		ddl    string
+	}{
+		{"is_update", `ALTER TABLE stories ADD COLUMN is_update INTEGER NOT NULL DEFAULT 0`},
+		{"previous_edition_date", `ALTER TABLE stories ADD COLUMN previous_edition_date TEXT NOT NULL DEFAULT ''`},
+		{"cluster_signature", `ALTER TABLE stories ADD COLUMN cluster_signature TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, m := range migrations {
+		if _, ok := existing[m.column]; ok {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
+			return fmt.Errorf("add stories.%s: %w", m.column, err)
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit migration transaction: %w", err)
+	}
+	committed = true
 	return nil
 }
 
@@ -746,9 +827,12 @@ ON CONFLICT(edition_date) DO UPDATE SET
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, st := range ed.Stories {
 		res, err := tx.ExecContext(ctx, `
-INSERT INTO stories (edition_date, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary, st.Score, st.Provider, now,
+INSERT INTO stories (
+	edition_date, primary_topic, title, brief_summary, detailed_summary,
+	score, provider, is_update, previous_edition_date, cluster_signature, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
+			st.Score, st.Provider, boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, now,
 		)
 		if err != nil {
 			return err
@@ -816,7 +900,8 @@ FROM editions WHERE edition_date = ?`, date).Scan(&ed.Date, &gen, &ed.StoryCount
 	ed.GeneratedAt, _ = time.Parse(time.RFC3339, gen)
 
 	rows, err := tx.QueryContext(ctx, `
-SELECT id, edition_date, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at
+SELECT id, edition_date, primary_topic, title, brief_summary, detailed_summary,
+       score, provider, is_update, previous_edition_date, cluster_signature, created_at
 FROM stories
 WHERE edition_date = ?
 ORDER BY score DESC, id ASC`, date)
@@ -826,11 +911,16 @@ ORDER BY score DESC, id ASC`, date)
 
 	for rows.Next() {
 		var st Story
+		var isUpdate int
 		var created string
-		if err := rows.Scan(&st.ID, &st.EditionDate, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary, &st.Score, &st.Provider, &created); err != nil {
+		if err := rows.Scan(
+			&st.ID, &st.EditionDate, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
+			&st.Score, &st.Provider, &isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &created,
+		); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		st.IsUpdate = isUpdate != 0
 		st.CreatedAt, _ = time.Parse(time.RFC3339, created)
 		ed.Stories = append(ed.Stories, st)
 	}
@@ -870,16 +960,22 @@ func (s *Store) GetStory(ctx context.Context, id int64) (*Story, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	var st Story
+	var isUpdate int
 	var created string
 	err = tx.QueryRowContext(ctx, `
-SELECT id, edition_date, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at
-FROM stories WHERE id = ?`, id).Scan(&st.ID, &st.EditionDate, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary, &st.Score, &st.Provider, &created)
+SELECT id, edition_date, primary_topic, title, brief_summary, detailed_summary,
+       score, provider, is_update, previous_edition_date, cluster_signature, created_at
+FROM stories WHERE id = ?`, id).Scan(
+		&st.ID, &st.EditionDate, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
+		&st.Score, &st.Provider, &isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &created,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	st.IsUpdate = isUpdate != 0
 	st.CreatedAt, _ = time.Parse(time.RFC3339, created)
 	arts, err := listArticlesForStoryTx(ctx, tx, st.ID)
 	if err != nil {
@@ -887,6 +983,83 @@ FROM stories WHERE id = ?`, id).Scan(&st.ID, &st.EditionDate, &st.PrimaryTopic, 
 	}
 	st.Articles = arts
 	return &st, nil
+}
+
+// ListPriorPublishedArticleRefs returns article IDs and non-empty content hashes already
+// published in editions strictly earlier than beforeEditionDate (YYYY-MM-DD). When
+// sinceEditionDate and/or publishedSince are provided, the query is bounded to recent
+// prior editions or recently published articles to avoid unbounded full-history scans.
+func (s *Store) ListPriorPublishedArticleRefs(ctx context.Context, sinceEditionDate string, publishedSince time.Time, beforeEditionDate string) (map[int64]struct{}, map[string]struct{}, error) {
+	query := `
+SELECT DISTINCT a.id, a.content_hash
+FROM story_articles sa
+JOIN stories s ON s.id = sa.story_id
+JOIN articles a ON a.id = sa.article_id
+WHERE s.edition_date < ?`
+	args := []any{beforeEditionDate}
+	switch {
+	case sinceEditionDate != "" && !publishedSince.IsZero():
+		query += ` AND (s.edition_date >= ? OR a.published_at >= ?)`
+		args = append(args, sinceEditionDate, publishedSince.UTC().Format(time.RFC3339))
+	case sinceEditionDate != "":
+		query += ` AND s.edition_date >= ?`
+		args = append(args, sinceEditionDate)
+	case !publishedSince.IsZero():
+		query += ` AND a.published_at >= ?`
+		args = append(args, publishedSince.UTC().Format(time.RFC3339))
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	ids := make(map[int64]struct{})
+	hashes := make(map[string]struct{})
+	for rows.Next() {
+		var id int64
+		var hash string
+		if err := rows.Scan(&id, &hash); err != nil {
+			return nil, nil, err
+		}
+		ids[id] = struct{}{}
+		if hash != "" {
+			hashes[hash] = struct{}{}
+		}
+	}
+	return ids, hashes, rows.Err()
+}
+
+// ListPriorStories returns stories published in editions strictly earlier than beforeEditionDate
+// and on or after sinceEditionDate (when non-empty), ordered newest edition first.
+func (s *Store) ListPriorStories(ctx context.Context, sinceEditionDate, beforeEditionDate string) ([]PriorStoryRef, error) {
+	query := `
+SELECT id, edition_date, primary_topic, title, brief_summary, cluster_signature
+FROM stories
+WHERE edition_date < ?`
+	args := []any{beforeEditionDate}
+	if sinceEditionDate != "" {
+		query += ` AND edition_date >= ?`
+		args = append(args, sinceEditionDate)
+	}
+	query += ` ORDER BY edition_date DESC, score DESC, id ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PriorStoryRef
+	for rows.Next() {
+		var ref PriorStoryRef
+		if err := rows.Scan(&ref.ID, &ref.EditionDate, &ref.PrimaryTopic, &ref.Title, &ref.BriefSummary, &ref.ClusterSignature); err != nil {
+			return nil, err
+		}
+		out = append(out, ref)
+	}
+	return out, rows.Err()
 }
 
 func listArticlesForStoryTx(ctx context.Context, tx *sql.Tx, storyID int64) ([]Article, error) {

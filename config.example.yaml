@@ -59,6 +59,10 @@ edition:
   min_relevance_score: 1.0
   dedup_similarity: 0.38
   include_general_match: false
+  # Days of prior editions to compare story signatures against for cross-day deduplication.
+  cross_day_lookback_days: 7
+  # Minimum new corroborating articles needed for a previously covered story to resurface as an Update.
+  min_update_articles: 2
 
 # Hierarchical interests: general -> specific.
 # Deeper matches automatically earn a specificity boost.

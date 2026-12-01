@@ -22,14 +22,17 @@ var ErrAlreadyRunning = errors.New("ingestion run already in progress")
 
 // RunStats reports what happened during an ingestion and edition generation pass.
 type RunStats struct {
-	EditionDate    string
-	SourcesFetched int
-	SourcesFailed  int
-	ArticlesIngest int
-	PaywalledSkip  int
-	FetchErrorSkip int
-	StoriesBuilt   int
-	Duration       time.Duration
+	EditionDate          string
+	SourcesFetched       int
+	SourcesFailed        int
+	ArticlesIngest       int
+	PaywalledSkip        int
+	FetchErrorSkip       int
+	PriorArticlesSkipped int
+	PriorStoriesSkipped  int
+	UpdateStoriesBuilt   int
+	StoriesBuilt         int
+	Duration             time.Duration
 }
 
 // Pipeline coordinates fetching, paywall/license filtering, topic matching, dedup, and summarization.
@@ -39,8 +42,16 @@ type Pipeline struct {
 	Fetcher    *ingest.Fetcher
 	Detector   *paywall.Detector
 	Summarizer summarize.Summarizer
+	Now        func() time.Time // optional clock override; defaults to time.Now
 
 	mu sync.Mutex
+}
+
+func (p *Pipeline) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
 }
 
 func New(cfg *config.Config, st *store.Store) *Pipeline {
@@ -60,8 +71,9 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 	}
 	defer p.mu.Unlock()
 
-	start := time.Now()
-	editionDate := start.Format("2006-01-02")
+	wallStart := time.Now()
+	now := p.now()
+	editionDate := now.Format("2006-01-02")
 	stats := RunStats{EditionDate: editionDate}
 
 	sources, err := p.Store.ListSources(ctx, true)
@@ -78,7 +90,7 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 		concurrency = 1
 	}
 
-	cutoff := time.Now().UTC().Add(-time.Duration(p.Cfg.Ingest.MaxArticleAgeHours) * time.Hour)
+	cutoff := now.UTC().Add(-time.Duration(p.Cfg.Ingest.MaxArticleAgeHours) * time.Hour)
 
 	type fetchResult struct {
 		source store.Source
@@ -125,7 +137,7 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 			continue
 		}
 		stats.SourcesFetched++
-		_ = p.Store.MarkSourceFetched(ctx, res.source.ID, time.Now().UTC())
+		_ = p.Store.MarkSourceFetched(ctx, res.source.ID, now.UTC())
 		for _, item := range res.items {
 			if !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
 				continue
@@ -208,14 +220,43 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 		}
 	}
 
-	// Step 5: deduplicate, cluster, and summarize top stories.
-	clusters := dedup.ClusterArticles(eligible, p.Cfg.Edition.DedupSimilarity)
+	// Step 5: cross-day deduplicate, cluster, and summarize top stories.
+	lookbackDays := p.Cfg.Edition.CrossDayLookbackDays
+	if lookbackDays <= 0 {
+		lookbackDays = 7
+	}
+	if ageDays := (p.Cfg.Ingest.MaxArticleAgeHours+23)/24 + 1; ageDays > lookbackDays {
+		lookbackDays = ageDays
+	}
+	sinceDate := now.AddDate(0, 0, -lookbackDays).Format("2006-01-02")
+	priorArticleIDs, priorContentHashes, err := p.Store.ListPriorPublishedArticleRefs(ctx, sinceDate, cutoff, editionDate)
+	if err != nil {
+		return stats, fmt.Errorf("list prior published articles: %w", err)
+	}
+	priorStories, err := p.Store.ListPriorStories(ctx, sinceDate, editionDate)
+	if err != nil {
+		return stats, fmt.Errorf("list prior stories: %w", err)
+	}
+
+	dedupRes := dedup.ClusterArticlesCrossDay(eligible, dedup.PriorHistory{
+		ArticleIDs:    priorArticleIDs,
+		ContentHashes: priorContentHashes,
+		Stories:       priorStories,
+	}, dedup.CrossDayOptions{
+		SimilarityThreshold: p.Cfg.Edition.DedupSimilarity,
+		MinUpdateArticles:   p.Cfg.Edition.MinUpdateArticles,
+	})
+	stats.PriorArticlesSkipped = dedupRes.SkippedPriorArticles
+	stats.PriorStoriesSkipped = dedupRes.SkippedPriorStories
+
+	clusters := dedupRes.Clusters
 	if len(clusters) > p.Cfg.Edition.MaxStoriesPerDay {
 		clusters = clusters[:p.Cfg.Edition.MaxStoriesPerDay]
 	}
 
 	stories := make([]store.Story, 0, len(clusters))
 	articleTotal := 0
+	updatesBuilt := 0
 	for _, cl := range clusters {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
@@ -229,24 +270,37 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 			continue
 		}
 		stories = append(stories, store.Story{
-			EditionDate:     editionDate,
-			PrimaryTopic:    cl.PrimaryTopic,
-			Title:           sum.Title,
-			BriefSummary:    sum.Brief,
-			DetailedSummary: sum.Detailed,
-			Score:           cl.Score,
-			Provider:        sum.Provider,
-			Articles:        cl.Articles,
+			EditionDate:         editionDate,
+			PrimaryTopic:        cl.PrimaryTopic,
+			Title:               sum.Title,
+			BriefSummary:        sum.Brief,
+			DetailedSummary:     sum.Detailed,
+			Score:               cl.Score,
+			Provider:            sum.Provider,
+			IsUpdate:            cl.IsUpdate,
+			PreviousEditionDate: cl.PreviousEditionDate,
+			ClusterSignature:    cl.Signature,
+			Articles:            cl.Articles,
 		})
 		articleTotal += len(cl.Articles)
+		if cl.IsUpdate {
+			updatesBuilt++
+		}
+	}
+
+	introNote := fmt.Sprintf("Curated %d deduplicated stories from %d open, non-paywalled articles.", len(stories), articleTotal)
+	if updatesBuilt == 1 {
+		introNote = fmt.Sprintf("Curated %d deduplicated stories (1 developing update) from %d open, non-paywalled articles.", len(stories), articleTotal)
+	} else if updatesBuilt > 1 {
+		introNote = fmt.Sprintf("Curated %d deduplicated stories (%d developing updates) from %d open, non-paywalled articles.", len(stories), updatesBuilt, articleTotal)
 	}
 
 	edition := store.Edition{
 		Date:         editionDate,
-		GeneratedAt:  time.Now().UTC(),
+		GeneratedAt:  now.UTC(),
 		StoryCount:   len(stories),
 		ArticleCount: articleTotal,
-		IntroNote:    fmt.Sprintf("Curated %d deduplicated stories from %d open, non-paywalled articles.", len(stories), articleTotal),
+		IntroNote:    introNote,
 		Stories:      stories,
 	}
 	if err := p.Store.SaveEdition(ctx, edition); err != nil {
@@ -254,12 +308,13 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 	}
 
 	// Prune old unreferenced articles (> 30 days) to keep SQLite compact.
-	if _, err := p.Store.PruneOldArticles(ctx, time.Now().UTC().Add(-30*24*time.Hour)); err != nil {
+	if _, err := p.Store.PruneOldArticles(ctx, now.UTC().Add(-30*24*time.Hour)); err != nil {
 		log.Printf("prune old articles: %v", err)
 	}
 
+	stats.UpdateStoriesBuilt = updatesBuilt
 	stats.StoriesBuilt = len(stories)
-	stats.Duration = time.Since(start)
+	stats.Duration = time.Since(wallStart)
 	return stats, nil
 }
 

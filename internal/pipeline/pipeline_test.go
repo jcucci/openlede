@@ -178,3 +178,255 @@ func TestPipelineAndWebEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestPipelineCrossDayDeduplication(t *testing.T) {
+	ctx := context.Background()
+	day1 := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	day3 := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+
+	type feedEntry struct {
+		title string
+		path  string
+		desc  string
+		pub   time.Time
+		body  string
+	}
+
+	var feed1Items, feed2Items []feedEntry
+	var srv *httptest.Server
+
+	renderFeed := func(title string, items []feedEntry) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, `<?xml version="1.0"?><rss version="2.0"><channel><title>%s</title>`, title)
+		for _, it := range items {
+			fmt.Fprintf(&b, `<item><title>%s</title><link>%s%s</link><description>%s</description><pubDate>%s</pubDate></item>`,
+				it.title, srv.URL, it.path, it.desc, it.pub.Format(time.RFC1123Z))
+		}
+		b.WriteString(`</channel></rss>`)
+		return b.String()
+	}
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed1.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, renderFeed("Feed One", feed1Items))
+			return
+		case "/feed2.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, renderFeed("Feed Two", feed2Items))
+			return
+		}
+		for _, list := range [][]feedEntry{feed1Items, feed2Items} {
+			for _, it := range list {
+				if r.URL.Path == it.path {
+					fmt.Fprintf(w, `<html><body><article><p>%s</p></article></body></html>`, it.body)
+					return
+				}
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Ingest.MaxArticleAgeHours = 48
+	cfg.Sources = []config.SourceConfig{
+		{Name: "Feed One", URL: srv.URL + "/feed1.xml"},
+		{Name: "Feed Two", URL: srv.URL + "/feed2.xml"},
+	}
+	cfg.Interests = []config.InterestConfig{
+		{
+			Name:     "Sports",
+			Keywords: []string{"rugby", "all blacks", "eden park"},
+			Weight:   1.5,
+		},
+		{
+			Name:     "Technology",
+			Keywords: []string{"linux", "kernel", "sqlite", "wayland"},
+			Weight:   1.5,
+		},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	currentTime := day1
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return currentTime }
+
+	// --- Day 1: Story A (2 articles) + Story B (1 article) ---
+	storyA1 := feedEntry{
+		title: "All Blacks defeat Ireland at Eden Park in rugby thriller",
+		path:  "/d1-ab-1",
+		desc:  "New Zealand All Blacks held off Ireland 24-21 at Eden Park.",
+		pub:   day1.Add(-2 * time.Hour),
+		body:  "New Zealand All Blacks edged Ireland 24-21 at Eden Park in a dramatic rugby union match.",
+	}
+	storyA2 := feedEntry{
+		title: "All Blacks beat Ireland at Eden Park in dramatic rugby test",
+		path:  "/d1-ab-2",
+		desc:  "All Blacks edged Ireland 24-21 at Eden Park with a late penalty.",
+		pub:   day1.Add(-1 * time.Hour),
+		body:  "The All Blacks claimed a 24-21 rugby victory over Ireland at Eden Park in Auckland.",
+	}
+	storyB1 := feedEntry{
+		title: "Linux 6.19 kernel improves Wayland frame pacing",
+		path:  "/d1-linux-1",
+		desc:  "New DRM scheduling patches cut desktop Linux display latency.",
+		pub:   day1.Add(-90 * time.Minute),
+		body:  "Linux 6.19 kernel introduces DRM scheduling improvements that reduce Wayland frame pacing jitter.",
+	}
+	feed1Items = []feedEntry{storyA1, storyB1}
+	feed2Items = []feedEntry{storyA2}
+
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Day 1 RunOnce: %v", err)
+	}
+	if stats1.EditionDate != "2026-11-30" || stats1.StoriesBuilt != 2 {
+		t.Fatalf("Day 1 expected 2 stories for 2026-11-30, got %+v", stats1)
+	}
+
+	// Same-day refresh (+6h) must NOT suppress Day 1's own stories.
+	currentTime = day1.Add(6 * time.Hour)
+	stats1Refresh, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Day 1 refresh RunOnce: %v", err)
+	}
+	if stats1Refresh.StoriesBuilt != 2 || stats1Refresh.PriorArticlesSkipped != 0 {
+		t.Fatalf("same-day refresh should retain both stories without prior skips, got %+v", stats1Refresh)
+	}
+
+	// --- Day 2 (morning): Day 1 articles still within 48h + 1 straggler on Story B + 1 brand-new Story C ---
+	currentTime = day2
+	storyBStraggler := feedEntry{
+		title: "Linux 6.19 kernel improves Wayland frame pacing on desktops",
+		path:  "/d2-linux-straggler",
+		desc:  "DRM scheduling patches in Linux 6.19 cut desktop Wayland display latency.",
+		pub:   day2.Add(-2 * time.Hour),
+		body:  "Linux 6.19 kernel DRM scheduling patches cut Wayland frame pacing latency on desktop systems.",
+	}
+	storyC := feedEntry{
+		title: "SQLite adds faster WAL checkpoint concurrency mode",
+		path:  "/d2-sqlite-new",
+		desc:  "New SQLite release reduces lock contention during WAL checkpoints.",
+		pub:   day2.Add(-1 * time.Hour),
+		body:  "A fresh SQLite release improves WAL checkpoint concurrency for self-hosted web applications.",
+	}
+	feed1Items = []feedEntry{storyA1, storyB1, storyC}
+	feed2Items = []feedEntry{storyA2, storyBStraggler}
+
+	stats2a, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Day 2 morning RunOnce: %v", err)
+	}
+	if stats2a.EditionDate != "2026-12-01" {
+		t.Fatalf("expected edition 2026-12-01, got %q", stats2a.EditionDate)
+	}
+	if stats2a.StoriesBuilt != 1 {
+		t.Fatalf("expected only brand-new Story C on Day 2 morning, got %d stories (%+v)", stats2a.StoriesBuilt, stats2a)
+	}
+	if stats2a.PriorArticlesSkipped != 3 || stats2a.PriorStoriesSkipped != 1 {
+		t.Errorf("expected 3 prior articles and 1 straggler story skipped, got %+v", stats2a)
+	}
+
+	ed2a, err := st.GetEdition(ctx, "2026-12-01")
+	if err != nil || ed2a == nil || len(ed2a.Stories) != 1 {
+		t.Fatalf("GetEdition(2026-12-01) unexpected: %+v err=%v", ed2a, err)
+	}
+	if !strings.Contains(ed2a.Stories[0].Title, "SQLite") || ed2a.Stories[0].IsUpdate {
+		t.Errorf("expected non-update SQLite story, got %+v", ed2a.Stories[0])
+	}
+
+	// --- Day 2 (afternoon): 2 new corroborating follow-up articles arrive for Story A -> surfaces as Update ---
+	currentTime = day2.Add(4 * time.Hour)
+	storyAFollowUp1 := feedEntry{
+		title: "All Blacks beat Ireland at Eden Park: injury update before rematch",
+		path:  "/d2-ab-fu1",
+		desc:  "All Blacks coaching staff confirm injury news after edging Ireland 24-21 at Eden Park.",
+		pub:   day2.Add(2 * time.Hour),
+		body:  "New Zealand All Blacks confirmed two players face fitness tests following the 24-21 rugby win over Ireland at Eden Park.",
+	}
+	storyAFollowUp2 := feedEntry{
+		title: "All Blacks defeat Ireland at Eden Park: World Rugby citing review",
+		path:  "/d2-ab-fu2",
+		desc:  "World Rugby opens review after All Blacks 24-21 rugby thriller against Ireland at Eden Park.",
+		pub:   day2.Add(3 * time.Hour),
+		body:  "World Rugby disciplinary panel will review a late tackle from the All Blacks 24-21 victory over Ireland at Eden Park.",
+	}
+	feed1Items = []feedEntry{storyA1, storyB1, storyC, storyAFollowUp1}
+	feed2Items = []feedEntry{storyA2, storyBStraggler, storyAFollowUp2}
+
+	stats2b, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Day 2 afternoon RunOnce: %v", err)
+	}
+	if stats2b.StoriesBuilt != 2 || stats2b.UpdateStoriesBuilt != 1 {
+		t.Fatalf("expected 2 stories (1 new + 1 update) on Day 2 afternoon, got %+v", stats2b)
+	}
+
+	ed2b, err := st.GetEdition(ctx, "2026-12-01")
+	if err != nil || ed2b == nil || len(ed2b.Stories) != 2 {
+		t.Fatalf("GetEdition(2026-12-01) after follow-ups unexpected: %+v err=%v", ed2b, err)
+	}
+
+	var updateStory *store.Story
+	for i := range ed2b.Stories {
+		if ed2b.Stories[i].IsUpdate {
+			updateStory = &ed2b.Stories[i]
+		}
+	}
+	if updateStory == nil {
+		t.Fatalf("expected an Update story in Day 2 edition, got %+v", ed2b.Stories)
+	}
+	if updateStory.PreviousEditionDate != "2026-11-30" {
+		t.Errorf("expected PreviousEditionDate=2026-11-30, got %q", updateStory.PreviousEditionDate)
+	}
+	if len(updateStory.Articles) != 2 {
+		t.Fatalf("expected exactly 2 new follow-up articles in Update story, got %d", len(updateStory.Articles))
+	}
+	for _, art := range updateStory.Articles {
+		if strings.HasSuffix(art.CanonicalURL, "/d1-ab-1") || strings.HasSuffix(art.CanonicalURL, "/d1-ab-2") {
+			t.Errorf("Day 1 article %s reappeared in Day 2 Update story", art.CanonicalURL)
+		}
+	}
+
+	// Verify Web UI renders the Update badge on / and follow-up edition link on /stories/{id}.
+	webSrv, err := web.NewServer(cfg.Server.Title, st, pipe, ctx, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	handler := webSrv.Handler()
+
+	recHome := httptest.NewRecorder()
+	handler.ServeHTTP(recHome, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recHome.Code != http.StatusOK || !strings.Contains(recHome.Body.String(), `class="pill update-badge">Update</span>`) {
+		t.Errorf("expected Update badge rendered on /, code=%d", recHome.Code)
+	}
+
+	recStory := httptest.NewRecorder()
+	handler.ServeHTTP(recStory, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d", updateStory.ID), nil))
+	if recStory.Code != http.StatusOK || !strings.Contains(recStory.Body.String(), `/editions/2026-11-30`) {
+		t.Errorf("expected follow-up link to 2026-11-30 on story detail page, code=%d", recStory.Code)
+	}
+
+	// --- Day 3: No new articles -> Day 2's stories (including the Update) must NOT reappear ---
+	currentTime = day3
+	stats3, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Day 3 RunOnce: %v", err)
+	}
+	if stats3.StoriesBuilt != 0 {
+		t.Fatalf("expected 0 stories on Day 3 when no new articles arrived, got %+v", stats3)
+	}
+}
