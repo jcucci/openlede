@@ -11,6 +11,7 @@
 #   OPENLEDE_BIND=0.0.0.0   (set to 127.0.0.1 for local-only access)
 #   OPENLEDE_PORT=8080
 #   TZ=America/New_York
+#   OPENLEDE_RUN_AT=06:30   (wall-clock daily schedule in TZ; comma-separated e.g. 06:30,18:00)
 
 services:
   aggregator:
@@ -22,6 +23,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       OPENLEDE_DB: /data/openlede.db
+      OPENLEDE_RUN_AT: ${OPENLEDE_RUN_AT:-}
       # Uncomment to use Ollama (local or LAN host) or a cloud API:
       # OPENLEDE_AI_PROVIDER: ollama
       # OPENLEDE_AI_ENDPOINT: http://host.docker.internal:11434

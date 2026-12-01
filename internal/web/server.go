@@ -33,6 +33,7 @@ type Server struct {
 	baseCtx   context.Context
 	bgWG      *sync.WaitGroup
 	templates map[string]*template.Template
+	nowFunc   func() time.Time
 }
 
 // NewServer builds the HTTP server handler. Pass lifecycleCtx and bgWG so manual
@@ -69,6 +70,7 @@ func NewServer(siteTitle string, st *store.Store, pipe *pipeline.Pipeline, lifec
 		baseCtx:   lifecycleCtx,
 		bgWG:      bgWG,
 		templates: tmpls,
+		nowFunc:   time.Now,
 	}, nil
 }
 
@@ -115,11 +117,68 @@ var statusMessages = map[string]string{
 }
 
 type baseView struct {
-	SiteTitle string
-	PageTitle string
-	ActiveNav string
-	CanIngest bool
-	Flash     string
+	SiteTitle      string
+	PageTitle      string
+	ActiveNav      string
+	CanIngest      bool
+	Flash          string
+	ScheduleStatus string
+}
+
+const (
+	scheduleInProgressGrace = 15 * time.Minute
+	healthDBTimeout         = 250 * time.Millisecond
+)
+
+func (s *Server) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+func (s *Server) buildBaseView(ctx context.Context, pageTitle, activeNav, flash string) baseView {
+	var schedStatus string
+	if state, err := s.Store.GetSchedulerState(ctx); err == nil {
+		schedStatus = formatScheduleStatus(state, s.now())
+	}
+	return baseView{
+		SiteTitle:      s.SiteTitle,
+		PageTitle:      pageTitle,
+		ActiveNav:      activeNav,
+		CanIngest:      s.Pipeline != nil,
+		Flash:          flash,
+		ScheduleStatus: schedStatus,
+	}
+}
+
+func formatScheduleStatus(state *store.SchedulerState, now time.Time) string {
+	if state == nil || state.NextRunAt.IsZero() {
+		return ""
+	}
+	suffix := scheduleSpecSuffix(state)
+	if !now.After(state.NextRunAt) {
+		return fmt.Sprintf("Next edition: %s%s", state.NextRunAt.Format("Mon, Jan 2, 15:04 MST"), suffix)
+	}
+	if now.Sub(state.NextRunAt) <= scheduleInProgressGrace {
+		return fmt.Sprintf("Edition refresh in progress%s", suffix)
+	}
+	// Stale state from a stopped or crashed scheduler; hide rather than display a past run as upcoming.
+	return ""
+}
+
+func scheduleSpecSuffix(state *store.SchedulerState) string {
+	switch state.Mode {
+	case "daily":
+		if state.Spec != "" {
+			return fmt.Sprintf(" (daily at %s)", state.Spec)
+		}
+	case "interval":
+		if state.Spec != "" {
+			return fmt.Sprintf(" (every %s)", state.Spec)
+		}
+	}
+	return ""
 }
 
 type topicGroup struct {
@@ -129,7 +188,15 @@ type topicGroup struct {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+	payload := map[string]any{"status": "ok"}
+	healthCtx, cancel := context.WithTimeout(r.Context(), healthDBTimeout)
+	defer cancel()
+	if state, err := s.Store.GetSchedulerState(healthCtx); err == nil && state != nil && !state.NextRunAt.IsZero() {
+		payload["next_run_at"] = state.NextRunAt.Format(time.RFC3339)
+		payload["schedule_mode"] = state.Mode
+		payload["schedule_spec"] = state.Spec
+	}
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func (s *Server) handleLatestEdition(w http.ResponseWriter, r *http.Request) {
@@ -187,13 +254,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		Editions []store.Edition
 		Groups   []topicGroup
 	}{
-		baseView: baseView{
-			SiteTitle: s.SiteTitle,
-			PageTitle: title,
-			ActiveNav: "edition",
-			CanIngest: s.Pipeline != nil,
-			Flash:     statusMessages[r.URL.Query().Get("status")],
-		},
+		baseView: s.buildBaseView(r.Context(), title, "edition", statusMessages[r.URL.Query().Get("status")]),
 		Edition:  ed,
 		Editions: editions,
 		Groups:   groups,
@@ -233,12 +294,7 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		Story      *store.Story
 		Paragraphs []string
 	}{
-		baseView: baseView{
-			SiteTitle: s.SiteTitle,
-			PageTitle: st.Title,
-			ActiveNav: "edition",
-			CanIngest: s.Pipeline != nil,
-		},
+		baseView:   s.buildBaseView(r.Context(), st.Title, "edition", ""),
 		Story:      st,
 		Paragraphs: paras,
 	}
@@ -255,13 +311,8 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 		baseView
 		Sources []store.Source
 	}{
-		baseView: baseView{
-			SiteTitle: s.SiteTitle,
-			PageTitle: "Sources",
-			ActiveNav: "sources",
-			CanIngest: s.Pipeline != nil,
-		},
-		Sources: sources,
+		baseView: s.buildBaseView(r.Context(), "Sources", "sources", ""),
+		Sources:  sources,
 	}
 	s.render(w, "sources.html", data)
 }
@@ -334,12 +385,7 @@ func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
 		baseView
 		Interests []store.Interest
 	}{
-		baseView: baseView{
-			SiteTitle: s.SiteTitle,
-			PageTitle: "Interests",
-			ActiveNav: "interests",
-			CanIngest: s.Pipeline != nil,
-		},
+		baseView:  s.buildBaseView(r.Context(), "Interests", "interests", ""),
 		Interests: interests,
 	}
 	s.render(w, "interests.html", data)

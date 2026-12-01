@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -87,6 +88,16 @@ type Edition struct {
 	ArticleCount int
 	IntroNote    string
 	Stories      []Story
+}
+
+// SchedulerState captures the active background scheduler configuration and next run timestamp
+// so both single-process and split-container deployments can expose it in the Web UI.
+type SchedulerState struct {
+	Mode      string    `json:"mode"`
+	Spec      string    `json:"spec"`
+	Timezone  string    `json:"timezone"`
+	NextRunAt time.Time `json:"next_run_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Open opens (or creates) the SQLite database at path, applies pragmas in deterministic order, and runs migrations.
@@ -241,6 +252,66 @@ func (s *Store) SeedFromConfig(ctx context.Context, cfg *config.Config) error {
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('config_seeded', '1')`)
 	return err
+}
+
+const metaKeySchedulerState = "scheduler_state"
+
+var locationCache sync.Map // map[string]*time.Location
+
+func loadLocationCached(name string) (*time.Location, error) {
+	if cached, ok := locationCache.Load(name); ok {
+		return cached.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	locationCache.Store(name, loc)
+	return loc, nil
+}
+
+// SetSchedulerState persists the latest scheduler status into the shared SQLite meta table.
+func (s *Store) SetSchedulerState(ctx context.Context, state SchedulerState) error {
+	if state.UpdatedAt.IsZero() {
+		state.UpdatedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("marshal scheduler state: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
+		metaKeySchedulerState, string(raw),
+	)
+	return err
+}
+
+// ClearSchedulerState removes the persisted scheduler status (called on graceful shutdown).
+func (s *Store) ClearSchedulerState(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, metaKeySchedulerState)
+	return err
+}
+
+// GetSchedulerState returns the last recorded scheduler status, or (nil, nil) if none is stored.
+func (s *Store) GetSchedulerState(ctx context.Context) (*SchedulerState, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeySchedulerState).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var state SchedulerState
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		return nil, fmt.Errorf("unmarshal scheduler state: %w", err)
+	}
+	if state.Timezone != "" && !state.NextRunAt.IsZero() {
+		if loc, err := loadLocationCached(state.Timezone); err == nil {
+			state.NextRunAt = state.NextRunAt.In(loc)
+		}
+	}
+	return &state, nil
 }
 
 // SyncFromConfig upserts all sources and interests defined in cfg into SQLite.

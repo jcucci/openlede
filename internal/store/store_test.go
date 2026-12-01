@@ -166,3 +166,56 @@ func TestUpsertPreservesOpenCopyAndDeleteCleansOrphans(t *testing.T) {
 		t.Errorf("expected orphaned stories removed on source delete, got %d stories (count=%d)", len(ed.Stories), ed.StoryCount)
 	}
 }
+
+func TestSchedulerStateRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Empty initially.
+	got, err := st.GetSchedulerState(ctx)
+	if err != nil || got != nil {
+		t.Fatalf("expected (nil, nil) initially, got (%+v, %v)", got, err)
+	}
+
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextRun := time.Date(2026, 3, 8, 6, 30, 0, 0, loc)
+	want := SchedulerState{
+		Mode:      "daily",
+		Spec:      "06:30, 18:00",
+		Timezone:  "America/New_York",
+		NextRunAt: nextRun,
+	}
+	if err := st.SetSchedulerState(ctx, want); err != nil {
+		t.Fatalf("SetSchedulerState failed: %v", err)
+	}
+
+	got, err = st.GetSchedulerState(ctx)
+	if err != nil || got == nil {
+		t.Fatalf("GetSchedulerState failed: state=%+v err=%v", got, err)
+	}
+	if got.Mode != want.Mode || got.Spec != want.Spec || got.Timezone != want.Timezone {
+		t.Errorf("unexpected state metadata: %+v", got)
+	}
+	if !got.NextRunAt.Equal(nextRun) {
+		t.Errorf("NextRunAt = %v, want %v", got.NextRunAt, nextRun)
+	}
+	if got.NextRunAt.Location().String() != "America/New_York" {
+		t.Errorf("expected NextRunAt location America/New_York, got %q", got.NextRunAt.Location().String())
+	}
+
+	// Clearing removes persisted scheduler state cleanly.
+	if err := st.ClearSchedulerState(ctx); err != nil {
+		t.Fatalf("ClearSchedulerState failed: %v", err)
+	}
+	got, err = st.GetSchedulerState(ctx)
+	if err != nil || got != nil {
+		t.Fatalf("expected (nil, nil) after ClearSchedulerState, got (%+v, %v)", got, err)
+	}
+}

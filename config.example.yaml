@@ -11,6 +11,10 @@ storage:
   sqlite_path: "data/openlede.db"
 
 schedule:
+  # Optional wall-clock daily schedule in 24-hour HH:MM local time (honors TZ env var).
+  # Accepts either a list (["06:30", "18:00"]) or a comma-separated string ("06:30,18:00"),
+  # and can also be overridden via OPENLEDE_RUN_AT. Takes precedence over interval when set.
+  # run_at: ["06:30"]
   interval: "6h"
   run_immediately: true
 

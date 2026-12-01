@@ -33,8 +33,59 @@ type StorageConfig struct {
 	SQLitePath string `yaml:"sqlite_path"`
 }
 
+// StringList supports YAML values written either as a sequence (["06:30", "18:00"])
+// or as a single comma-separated string ("06:30,18:00").
+type StringList []string
+
+func (s *StringList) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case 0:
+		*s = nil
+		return nil
+	case yaml.ScalarNode:
+		if value.Tag == "!!null" {
+			*s = nil
+			return nil
+		}
+		var raw string
+		if err := value.Decode(&raw); err != nil {
+			return err
+		}
+		*s = parseCSVList(raw)
+		return nil
+	case yaml.SequenceNode:
+		var items []string
+		if err := value.Decode(&items); err != nil {
+			return err
+		}
+		var out []string
+		for _, item := range items {
+			out = append(out, parseCSVList(item)...)
+		}
+		*s = out
+		return nil
+	default:
+		return fmt.Errorf("expected string or list of strings, got YAML kind %d", value.Kind)
+	}
+}
+
+func parseCSVList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
 type ScheduleConfig struct {
-	// Interval between ingestion runs in daemon/run mode (e.g. "6h", "24h").
+	// RunAt schedules daily wall-clock runs in HH:MM 24-hour local time (honoring TZ).
+	// Accepts either a YAML list (["06:30", "18:00"]) or comma-separated string ("06:30,18:00").
+	// When non-empty, RunAt takes precedence over Interval.
+	RunAt StringList `yaml:"run_at"`
+	// Interval between ingestion runs in daemon/run mode when RunAt is unset (e.g. "6h", "24h").
 	Interval string `yaml:"interval"`
 	// RunImmediately triggers an ingestion pass right when daemon/run starts.
 	RunImmediately bool `yaml:"run_immediately"`
@@ -196,6 +247,15 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("OPENLEDE_DB"); v != "" {
 		cfg.Storage.SQLitePath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_RUN_AT")); v != "" {
+		if parsed := parseCSVList(v); len(parsed) > 0 {
+			cfg.Schedule.RunAt = parsed
+		} else {
+			// Retain raw non-empty value so schedule.FromConfig reports a clear validation error
+			// instead of silently clearing YAML run_at and falling back to interval mode.
+			cfg.Schedule.RunAt = StringList{v}
+		}
 	}
 	if v := os.Getenv("OPENLEDE_AI_PROVIDER"); v != "" {
 		cfg.Summarizer.Provider = v
