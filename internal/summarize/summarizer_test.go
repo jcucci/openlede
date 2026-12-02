@@ -98,3 +98,83 @@ func TestExtractiveHandlesAbbreviations(t *testing.T) {
 		t.Errorf("abbreviations should not break sentence splitting: %q", res.Brief)
 	}
 }
+
+func TestTargetProviderUnwrapsFallback(t *testing.T) {
+	if got := TargetProvider(nil); got != "" {
+		t.Errorf("TargetProvider(nil) = %q, want empty", got)
+	}
+	ext := &ExtractiveSummarizer{}
+	if got := TargetProvider(ext); got != "extractive" {
+		t.Errorf("TargetProvider(extractive) = %q, want extractive", got)
+	}
+	ol := &OllamaSummarizer{Model: "qwen2.5"}
+	if got := TargetProvider(ol); got != "ollama:qwen2.5" {
+		t.Errorf("TargetProvider(ollama) = %q, want ollama:qwen2.5", got)
+	}
+	fb := &FallbackSummarizer{Primary: ol, Fallback: ext}
+	if got := TargetProvider(fb); got != "ollama:qwen2.5" {
+		t.Errorf("TargetProvider(fallback) = %q, want ollama:qwen2.5", got)
+	}
+}
+
+func TestSummaryInputHashStabilityAndInvalidation(t *testing.T) {
+	art1 := store.Article{
+		CanonicalURL: "https://a.example/1",
+		SourceName:   "Feed A",
+		Title:        "Linux 6.19 released",
+		ContentHash:  "hash-1",
+		Excerpt:      "Linux 6.19 ships with scheduler improvements.",
+		FullText:     "",
+	}
+	art2 := store.Article{
+		CanonicalURL: "https://b.example/2",
+		SourceName:   "Feed B",
+		Title:        "Linux 6.19 kernel highlights",
+		ContentHash:  "hash-2",
+		Excerpt:      "Desktop frame pacing improved in 6.19.",
+		FullText:     "Full open-licensed article text.",
+	}
+
+	base := SummaryInputHash("Technology", []store.Article{art1, art2})
+	reordered := SummaryInputHash("Technology", []store.Article{art2, art1})
+	if base == "" {
+		t.Fatal("expected non-empty SummaryInputHash")
+	}
+	if base != reordered {
+		t.Errorf("expected SummaryInputHash invariant to article order: %q vs %q", base, reordered)
+	}
+
+	cases := []struct {
+		name     string
+		topic    string
+		articles []store.Article
+	}{
+		{"topic changed", "Technology > Linux", []store.Article{art1, art2}},
+		{"article removed", "Technology", []store.Article{art1}},
+		{"title changed", "Technology", []store.Article{{
+			CanonicalURL: art1.CanonicalURL, SourceName: art1.SourceName, Title: "Linux 6.19.1 released",
+			ContentHash: art1.ContentHash, Excerpt: art1.Excerpt, FullText: art1.FullText,
+		}, art2}},
+		{"excerpt changed", "Technology", []store.Article{{
+			CanonicalURL: art1.CanonicalURL, SourceName: art1.SourceName, Title: art1.Title,
+			ContentHash: art1.ContentHash, Excerpt: "Updated excerpt.", FullText: art1.FullText,
+		}, art2}},
+		{"full text changed", "Technology", []store.Article{art1, {
+			CanonicalURL: art2.CanonicalURL, SourceName: art2.SourceName, Title: art2.Title,
+			ContentHash: art2.ContentHash, Excerpt: art2.Excerpt, FullText: "Expanded open text.",
+		}}},
+		{"content hash changed", "Technology", []store.Article{{
+			CanonicalURL: art1.CanonicalURL, SourceName: art1.SourceName, Title: art1.Title,
+			ContentHash: "hash-1-revised", Excerpt: art1.Excerpt, FullText: art1.FullText,
+		}, art2}},
+		{"source name changed", "Technology", []store.Article{{
+			CanonicalURL: art1.CanonicalURL, SourceName: "Feed A Renamed", Title: art1.Title,
+			ContentHash: art1.ContentHash, Excerpt: art1.Excerpt, FullText: art1.FullText,
+		}, art2}},
+	}
+	for _, tc := range cases {
+		if got := SummaryInputHash(tc.topic, tc.articles); got == base {
+			t.Errorf("case %q: expected SummaryInputHash to change, still %q", tc.name, got)
+		}
+	}
+}

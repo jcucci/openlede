@@ -139,8 +139,8 @@ func cmdIngest(args []string) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("edition %s ready: %d stories from %d articles (%d sources ok, %d failed, %d paywalled skipped, %d fetch errors) in %s",
-		stats.EditionDate, stats.StoriesBuilt, stats.ArticlesIngest,
+	log.Printf("edition %s ready: %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped, %d fetch errors) in %s",
+		stats.EditionDate, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest,
 		stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.FetchErrorSkip, stats.Duration.Round(time.Millisecond))
 	return nil
 }
@@ -342,8 +342,8 @@ func runLoop(ctx context.Context, st *store.Store, pipe *pipeline.Pipeline, sche
 			}
 			return
 		}
-		log.Printf("edition %s updated: %d stories from %d articles (%d paywalled skipped) in %s",
-			stats.EditionDate, stats.StoriesBuilt, stats.ArticlesIngest, stats.PaywalledSkip, stats.Duration.Round(time.Millisecond))
+		log.Printf("edition %s updated: %d stories (%d summaries cached) from %d articles (%d paywalled skipped) in %s",
+			stats.EditionDate, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest, stats.PaywalledSkip, stats.Duration.Round(time.Millisecond))
 	}
 
 	first := true

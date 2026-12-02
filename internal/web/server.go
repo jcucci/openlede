@@ -468,8 +468,8 @@ func (s *Server) handleRunIngest(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		log.Printf("manual ingest complete: %d stories from %d articles (%d paywalled skipped) in %s",
-			stats.StoriesBuilt, stats.ArticlesIngest, stats.PaywalledSkip, stats.Duration.Round(10*time.Millisecond))
+		log.Printf("manual ingest complete: %d stories (%d summaries cached) from %d articles (%d paywalled skipped) in %s",
+			stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest, stats.PaywalledSkip, stats.Duration.Round(10*time.Millisecond))
 	}()
 
 	// Wait briefly to see if Pipeline immediately rejected with ErrAlreadyRunning.

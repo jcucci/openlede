@@ -386,3 +386,39 @@ func TestClusterArticlesCrossDay(t *testing.T) {
 		}
 	})
 }
+
+func TestClusterKeyDeterministicRegardlessOfInputOrder(t *testing.T) {
+	now := time.Now().UTC()
+	a1 := store.Article{
+		ID:             1,
+		CanonicalURL:   "https://a.example/all-blacks",
+		Title:          "All Blacks defeat Ireland at Eden Park in rugby thriller",
+		Excerpt:        "New Zealand All Blacks held off Ireland 24-21 in Auckland.",
+		ContentHash:    "hash-1",
+		MatchedTopics:  []string{"Sports"},
+		RelevanceScore: 5.0,
+		PublishedAt:    now,
+	}
+	a2 := store.Article{
+		ID:             2,
+		CanonicalURL:   "https://b.example/all-blacks",
+		Title:          "All Blacks beat Ireland at Eden Park in dramatic rugby test",
+		Excerpt:        "All Blacks edged Ireland 24-21 at Eden Park with a late penalty.",
+		ContentHash:    "hash-2",
+		MatchedTopics:  []string{"Sports"},
+		RelevanceScore: 5.0,
+		PublishedAt:    now,
+	}
+
+	c1 := ClusterArticles([]store.Article{a1, a2}, 0.38)
+	c2 := ClusterArticles([]store.Article{a2, a1}, 0.38)
+	if len(c1) != 1 || len(c2) != 1 {
+		t.Fatalf("expected 1 cluster in both orders, got %d and %d", len(c1), len(c2))
+	}
+	if c1[0].Key == "" {
+		t.Fatal("expected non-empty Cluster.Key")
+	}
+	if c1[0].Key != c2[0].Key {
+		t.Errorf("expected identical Cluster.Key across input orderings, got %q vs %q", c1[0].Key, c2[0].Key)
+	}
+}

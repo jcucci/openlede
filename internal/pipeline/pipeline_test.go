@@ -2,6 +2,7 @@ package pipeline_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/pipeline"
 	"github.com/jcucci/openlede/internal/store"
+	"github.com/jcucci/openlede/internal/summarize"
 	"github.com/jcucci/openlede/internal/web"
 )
 
@@ -588,4 +590,324 @@ func TestPipelineDisplacedStoryAndRevisedHashDeduplication(t *testing.T) {
 		ed2, _ := st.GetEdition(ctx, "2026-12-01")
 		t.Fatalf("expected displaced Story A and mirrors of revised Story B to be deduplicated (0 stories), got %+v ed=%+v", stats2, ed2)
 	}
+}
+
+type countingSummarizer struct {
+	provider string
+	calls    int
+	fail     bool
+}
+
+func (c *countingSummarizer) Name() string { return c.provider }
+
+func (c *countingSummarizer) Summarize(_ context.Context, _ string, articles []store.Article) (summarize.Summary, error) {
+	c.calls++
+	if c.fail {
+		return summarize.Summary{}, errors.New("simulated llm outage")
+	}
+	lead := articles[0]
+	return summarize.Summary{
+		Title:    fmt.Sprintf("[%s #%d] %s", c.provider, c.calls, lead.Title),
+		Brief:    fmt.Sprintf("Brief from %s (%d sources)", c.provider, len(articles)),
+		Detailed: fmt.Sprintf("Detailed summary from %s covering %d sources.", c.provider, len(articles)),
+		Provider: c.provider,
+	}, nil
+}
+
+func TestPipelinePermalinkStabilityAndSummaryCache(t *testing.T) {
+	ctx := context.Background()
+	baseDay := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+
+	type feedEntry struct {
+		title string
+		path  string
+		desc  string
+		pub   time.Time
+		body  string
+	}
+
+	var feed1Items, feed2Items []feedEntry
+	var srv *httptest.Server
+
+	renderFeed := func(title string, items []feedEntry) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, `<?xml version="1.0"?><rss version="2.0"><channel><title>%s</title>`, title)
+		for _, it := range items {
+			fmt.Fprintf(&b, `<item><title>%s</title><link>%s%s</link><description>%s</description><pubDate>%s</pubDate></item>`,
+				it.title, srv.URL, it.path, it.desc, it.pub.Format(time.RFC1123Z))
+		}
+		b.WriteString(`</channel></rss>`)
+		return b.String()
+	}
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed1.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, renderFeed("Feed One", feed1Items))
+			return
+		case "/feed2.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, renderFeed("Feed Two", feed2Items))
+			return
+		}
+		for _, list := range [][]feedEntry{feed1Items, feed2Items} {
+			for _, it := range list {
+				if r.URL.Path == it.path {
+					fmt.Fprintf(w, `<html><body><article><p>%s</p></article></body></html>`, it.body)
+					return
+				}
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{
+		{Name: "Feed One", URL: srv.URL + "/feed1.xml"},
+		{Name: "Feed Two", URL: srv.URL + "/feed2.xml"},
+	}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Sports", Keywords: []string{"rugby", "all blacks", "eden park"}, Weight: 2.0},
+		{Name: "Technology", Keywords: []string{"linux", "kernel", "wayland"}, Weight: 1.5},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	currentTime := baseDay
+	stubLLM := &countingSummarizer{provider: "fake:model-a"}
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return currentTime }
+	pipe.Summarizer = stubLLM
+
+	webSrv, err := web.NewServer(cfg.Server.Title, st, pipe, ctx, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	handler := webSrv.Handler()
+
+	assertStory200 := func(storyID int64) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d", storyID), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /stories/%d returned %d, want 200", storyID, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	findStoryByTopic := func(ed *store.Edition, topic string) store.Story {
+		t.Helper()
+		for _, s := range ed.Stories {
+			if s.PrimaryTopic == topic {
+				return s
+			}
+		}
+		t.Fatalf("story with topic %q not found in edition %+v", topic, ed.Stories)
+		return store.Story{}
+	}
+
+	// --- Run 1: build 2 stories with 2 LLM calls ---
+	rugby1 := feedEntry{
+		title: "All Blacks defeat Ireland at Eden Park in rugby thriller",
+		path:  "/rugby-1",
+		desc:  "New Zealand All Blacks held off Ireland 24-21 at Eden Park.",
+		pub:   baseDay.Add(-2 * time.Hour),
+		body:  "New Zealand All Blacks edged Ireland 24-21 at Eden Park in a tense rugby test.",
+	}
+	linux1 := feedEntry{
+		title: "Linux 6.19 kernel improves Wayland frame pacing",
+		path:  "/linux-1",
+		desc:  "DRM scheduling patches cut Wayland desktop latency.",
+		pub:   baseDay.Add(-90 * time.Minute),
+		body:  "Linux 6.19 kernel introduces DRM scheduling improvements for Wayland desktops.",
+	}
+	feed1Items = []feedEntry{rugby1, linux1}
+	feed2Items = nil
+
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 1: %v", err)
+	}
+	if stats1.StoriesBuilt != 2 || stats1.SummariesReused != 0 || stubLLM.calls != 2 {
+		t.Fatalf("Run 1 unexpected stats=%+v calls=%d", stats1, stubLLM.calls)
+	}
+
+	ed1, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed1 == nil || len(ed1.Stories) != 2 {
+		t.Fatalf("GetEdition after Run 1 failed: ed=%+v err=%v", ed1, err)
+	}
+	rugbyStory1 := findStoryByTopic(ed1, "Sports")
+	linuxStory1 := findStoryByTopic(ed1, "Technology")
+	rugbyID := rugbyStory1.ID
+	linuxID := linuxStory1.ID
+	assertStory200(rugbyID)
+	assertStory200(linuxID)
+
+	// --- Run 2: unchanged same-day refresh -> 100% cache hit, 0 LLM calls, identical permalinks ---
+	currentTime = baseDay.Add(2 * time.Hour)
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 2: %v", err)
+	}
+	if stats2.StoriesBuilt != 2 || stats2.SummariesReused != 2 || stubLLM.calls != 2 {
+		t.Fatalf("Run 2 expected 2 cached summaries and 0 new LLM calls, got stats=%+v calls=%d", stats2, stubLLM.calls)
+	}
+	ed2, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed2 == nil {
+		t.Fatalf("GetEdition after Run 2 failed: %v", err)
+	}
+	rugbyStory2 := findStoryByTopic(ed2, "Sports")
+	linuxStory2 := findStoryByTopic(ed2, "Technology")
+	if rugbyStory2.ID != rugbyID || linuxStory2.ID != linuxID {
+		t.Fatalf("Run 2 broke permalinks: rugby %d->%d, linux %d->%d", rugbyID, rugbyStory2.ID, linuxID, linuxStory2.ID)
+	}
+	if rugbyStory2.Title != rugbyStory1.Title || linuxStory2.Title != linuxStory1.Title {
+		t.Errorf("Run 2 expected cached titles reused, got %q / %q", rugbyStory2.Title, linuxStory2.Title)
+	}
+	assertStory200(rugbyID)
+	assertStory200(linuxID)
+
+	// --- Run 3: corroborating article joins Sports cluster -> Sports re-summarizes (keeping ID), Technology hits cache ---
+	currentTime = baseDay.Add(4 * time.Hour)
+	rugby2 := feedEntry{
+		title: "All Blacks beat Ireland at Eden Park in dramatic rugby test",
+		path:  "/rugby-2",
+		desc:  "All Blacks edged Ireland 24-21 at Eden Park with a late penalty.",
+		pub:   baseDay.Add(3 * time.Hour),
+		body:  "The All Blacks claimed a 24-21 rugby victory over Ireland at Eden Park in Auckland.",
+	}
+	feed2Items = []feedEntry{rugby2}
+
+	stats3, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 3: %v", err)
+	}
+	if stats3.StoriesBuilt != 2 || stats3.SummariesReused != 1 || stubLLM.calls != 3 {
+		t.Fatalf("Run 3 expected 1 cache hit and 1 new LLM call (total 3), got stats=%+v calls=%d", stats3, stubLLM.calls)
+	}
+	ed3, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed3 == nil {
+		t.Fatalf("GetEdition after Run 3 failed: %v", err)
+	}
+	rugbyStory3 := findStoryByTopic(ed3, "Sports")
+	linuxStory3 := findStoryByTopic(ed3, "Technology")
+	if rugbyStory3.ID != rugbyID || linuxStory3.ID != linuxID {
+		t.Fatalf("Run 3 broke permalinks on growing cluster: rugby %d->%d, linux %d->%d", rugbyID, rugbyStory3.ID, linuxID, linuxStory3.ID)
+	}
+	if len(rugbyStory3.Articles) != 2 || !strings.Contains(rugbyStory3.BriefSummary, "2 sources") {
+		t.Errorf("Run 3 expected Sports story re-summarized with 2 sources, got articles=%d brief=%q", len(rugbyStory3.Articles), rugbyStory3.BriefSummary)
+	}
+	assertStory200(rugbyID)
+	assertStory200(linuxID)
+
+	// --- Run 4: Technology article content revised -> Technology invalidates, Sports hits cache, IDs preserved ---
+	currentTime = baseDay.Add(5 * time.Hour)
+	linux1Revised := linux1
+	linux1Revised.body += " Benchmarks show a 30% reduction in p99 frame latency on AMD and Intel GPUs."
+	feed1Items = []feedEntry{rugby1, linux1Revised}
+
+	stats4, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 4: %v", err)
+	}
+	if stats4.StoriesBuilt != 2 || stats4.SummariesReused != 1 || stubLLM.calls != 4 {
+		t.Fatalf("Run 4 expected 1 cache hit and 1 re-summary (total 4), got stats=%+v calls=%d", stats4, stubLLM.calls)
+	}
+	ed4, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed4 == nil {
+		t.Fatalf("GetEdition after Run 4 failed: %v", err)
+	}
+	if findStoryByTopic(ed4, "Sports").ID != rugbyID || findStoryByTopic(ed4, "Technology").ID != linuxID {
+		t.Fatalf("Run 4 broke permalinks on article revision")
+	}
+
+	// --- Run 5: provider/model switch -> both clusters invalidate & re-summarize, IDs preserved ---
+	currentTime = baseDay.Add(6 * time.Hour)
+	modelB := &countingSummarizer{provider: "fake:model-b"}
+	pipe.Summarizer = modelB
+
+	stats5, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 5: %v", err)
+	}
+	if stats5.StoriesBuilt != 2 || stats5.SummariesReused != 0 || modelB.calls != 2 {
+		t.Fatalf("Run 5 expected 0 cache hits and 2 model-b calls, got stats=%+v calls=%d", stats5, modelB.calls)
+	}
+	ed5, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed5 == nil {
+		t.Fatalf("GetEdition after Run 5 failed: %v", err)
+	}
+	if findStoryByTopic(ed5, "Sports").ID != rugbyID || findStoryByTopic(ed5, "Technology").ID != linuxID {
+		t.Fatalf("Run 5 broke permalinks on model switch")
+	}
+	if findStoryByTopic(ed5, "Sports").Provider != "fake:model-b" {
+		t.Errorf("expected provider updated to fake:model-b, got %q", findStoryByTopic(ed5, "Sports").Provider)
+	}
+
+	// --- Run 6: FallbackSummarizer outage -> falls back to extractive; next refresh upgrades when LLM recovers ---
+	currentTime = baseDay.Add(7 * time.Hour)
+	primaryC := &countingSummarizer{provider: "fake:model-c", fail: true}
+	pipe.Summarizer = &summarize.FallbackSummarizer{
+		Primary:  primaryC,
+		Fallback: &summarize.ExtractiveSummarizer{},
+	}
+
+	stats6a, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 6a: %v", err)
+	}
+	if stats6a.StoriesBuilt != 2 || stats6a.SummariesReused != 0 || primaryC.calls != 2 {
+		t.Fatalf("Run 6a expected 2 primary attempts before fallback, got stats=%+v calls=%d", stats6a, primaryC.calls)
+	}
+	ed6a, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed6a == nil {
+		t.Fatalf("GetEdition after Run 6a failed: %v", err)
+	}
+	if findStoryByTopic(ed6a, "Sports").Provider != "extractive" {
+		t.Fatalf("Run 6a expected extractive fallback saved, got %q", findStoryByTopic(ed6a, "Sports").Provider)
+	}
+
+	// Primary recovers -> must NOT stay stuck on cached extractive fallback; upgrades in place with same IDs.
+	currentTime = baseDay.Add(8 * time.Hour)
+	primaryC.fail = false
+	stats6b, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 6b: %v", err)
+	}
+	if stats6b.StoriesBuilt != 2 || stats6b.SummariesReused != 0 || primaryC.calls != 4 {
+		t.Fatalf("Run 6b expected fallback summaries upgraded via primary (total 4 attempts), got stats=%+v calls=%d", stats6b, primaryC.calls)
+	}
+	ed6b, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed6b == nil {
+		t.Fatalf("GetEdition after Run 6b failed: %v", err)
+	}
+	if findStoryByTopic(ed6b, "Sports").ID != rugbyID || findStoryByTopic(ed6b, "Technology").ID != linuxID {
+		t.Fatalf("Run 6b broke permalinks during fallback recovery")
+	}
+	if findStoryByTopic(ed6b, "Sports").Provider != "fake:model-c" {
+		t.Errorf("Run 6b expected provider upgraded to fake:model-c, got %q", findStoryByTopic(ed6b, "Sports").Provider)
+	}
+
+	// Subsequent unchanged refresh -> now hits cache under FallbackSummarizer with 0 new primary calls!
+	currentTime = baseDay.Add(9 * time.Hour)
+	stats6c, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 6c: %v", err)
+	}
+	if stats6c.StoriesBuilt != 2 || stats6c.SummariesReused != 2 || primaryC.calls != 4 {
+		t.Fatalf("Run 6c expected 2 cache hits and 0 new primary calls, got stats=%+v calls=%d", stats6c, primaryC.calls)
+	}
+	assertStory200(rugbyID)
+	assertStory200(linuxID)
 }
