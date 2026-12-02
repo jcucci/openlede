@@ -130,10 +130,12 @@ type SummarizerConfig struct {
 }
 
 type EditionConfig struct {
-	MaxStoriesPerDay    int     `yaml:"max_stories_per_day"`
-	MinRelevanceScore   float64 `yaml:"min_relevance_score"`
-	DedupSimilarity     float64 `yaml:"dedup_similarity"`
-	IncludeGeneralMatch bool    `yaml:"include_general_match"`
+	MaxStoriesPerDay     int     `yaml:"max_stories_per_day"`
+	MinRelevanceScore    float64 `yaml:"min_relevance_score"`
+	DedupSimilarity      float64 `yaml:"dedup_similarity"`
+	IncludeGeneralMatch  bool    `yaml:"include_general_match"`
+	CrossDayLookbackDays int     `yaml:"cross_day_lookback_days"`
+	MinUpdateArticles    int     `yaml:"min_update_articles"`
 }
 
 type SourceConfig struct {
@@ -215,10 +217,12 @@ func Default() *Config {
 			TimeoutSeconds:  45,
 		},
 		Edition: EditionConfig{
-			MaxStoriesPerDay:    25,
-			MinRelevanceScore:   1.0,
-			DedupSimilarity:     0.38,
-			IncludeGeneralMatch: false,
+			MaxStoriesPerDay:     25,
+			MinRelevanceScore:    1.0,
+			DedupSimilarity:      0.38,
+			IncludeGeneralMatch:  false,
+			CrossDayLookbackDays: 7,
+			MinUpdateArticles:    2,
 		},
 	}
 }
@@ -307,6 +311,12 @@ func normalizeConfig(cfg *Config) {
 	}
 	if cfg.Edition.DedupSimilarity <= 0 || cfg.Edition.DedupSimilarity > 1 {
 		cfg.Edition.DedupSimilarity = 0.38
+	}
+	if cfg.Edition.CrossDayLookbackDays <= 0 {
+		cfg.Edition.CrossDayLookbackDays = 7
+	}
+	if cfg.Edition.MinUpdateArticles <= 0 {
+		cfg.Edition.MinUpdateArticles = 2
 	}
 	for i := range cfg.Interests {
 		normalizeInterest(&cfg.Interests[i], 1.0)

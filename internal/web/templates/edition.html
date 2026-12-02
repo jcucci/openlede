@@ -25,7 +25,7 @@
     <h2 class="topic-heading">{{.Topic}}</h2>
     {{range .Stories}}
     <article class="story-card">
-      <h3 class="story-title"><a href="/stories/{{.ID}}">{{.Title}}</a></h3>
+      <h3 class="story-title">{{if .IsUpdate}}<span class="pill update-badge">Update</span> {{end}}<a href="/stories/{{.ID}}">{{.Title}}</a></h3>
       <p class="story-brief">{{.BriefSummary}}</p>
       <div class="story-meta">
         <a href="/stories/{{.ID}}"><strong>Detailed summary &amp; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>

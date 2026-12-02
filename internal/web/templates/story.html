@@ -4,9 +4,9 @@
 
 <article class="card">
   <div class="topic-heading">{{.Story.PrimaryTopic}}</div>
-  <h1 class="story-title" style="font-size:1.75rem;">{{.Story.Title}}</h1>
+  <h1 class="story-title" style="font-size:1.75rem;">{{if .Story.IsUpdate}}<span class="pill update-badge">Update</span> {{end}}{{.Story.Title}}</h1>
   <p class="muted" style="font-size:0.85rem;">
-    Edition {{.Story.EditionDate}} · Summarized via <code>{{.Story.Provider}}</code> · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}
+    Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} · Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} · Summarized via <code>{{.Story.Provider}}</code> · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}
   </p>
 
   <div class="detail-body">

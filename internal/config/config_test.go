@@ -155,3 +155,27 @@ func TestRunAtYAMLListAndStringAndEnvOverride(t *testing.T) {
 		t.Fatalf("expected punctuation-only OPENLEDE_RUN_AT to remain non-empty for validation, got empty")
 	}
 }
+
+func TestCrossDayEditionConfigDefaultsAndNormalization(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	yaml := `
+edition:
+  cross_day_lookback_days: 0
+  min_update_articles: -1
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Edition.CrossDayLookbackDays != 7 {
+		t.Errorf("expected default cross_day_lookback_days=7, got %d", cfg.Edition.CrossDayLookbackDays)
+	}
+	if cfg.Edition.MinUpdateArticles != 2 {
+		t.Errorf("expected default min_update_articles=2, got %d", cfg.Edition.MinUpdateArticles)
+	}
+}
