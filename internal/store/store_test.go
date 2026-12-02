@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -422,5 +423,152 @@ VALUES ('2026-11-28', 'Sports', 'Legacy Story', 'Legacy brief', 'Legacy detail',
 	}
 	if ed.Stories[0].IsUpdate || ed.Stories[0].ClusterSignature != "" {
 		t.Errorf("expected default values on migrated legacy story, got %+v", ed.Stories[0])
+	}
+	// Verify legacy story was backfilled into published_stories for cross-day lookups.
+	priors, err := st.ListPriorStories(context.Background(), "", "2026-11-29")
+	if err != nil {
+		t.Fatalf("ListPriorStories after legacy migration failed: %v", err)
+	}
+	if len(priors) != 1 || priors[0].Title != "Legacy Story" {
+		t.Errorf("expected backfilled legacy story in published_stories, got %+v", priors)
+	}
+}
+
+func TestDurablePublicationHistoryAcrossReplacementsAndEdits(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, Source{Name: "Wire", URL: "https://wire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	day1 := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	artA, err := st.UpsertArticle(ctx, Article{
+		SourceID: srcID, CanonicalURL: "https://wire.example/a", OriginalURL: "https://wire.example/a",
+		Title: "Story A", PublishedAt: day1, PaywallStatus: "free", ContentHash: "hash-a-pub", RelevanceScore: 3.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	artB, err := st.UpsertArticle(ctx, Article{
+		SourceID: srcID, CanonicalURL: "https://wire.example/b", OriginalURL: "https://wire.example/b",
+		Title: "Story B", PublishedAt: day1.Add(time.Hour), PaywallStatus: "free", ContentHash: "hash-b-pub", RelevanceScore: 6.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Morning refresh on Day 1 publishes Story A.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-11-30", GeneratedAt: day1, StoryCount: 1, ArticleCount: 1,
+		Stories: []Story{{
+			PrimaryTopic:     "Sports",
+			Title:            "Story A",
+			BriefSummary:     "Story A brief",
+			DetailedSummary:  "Story A detail",
+			Score:            3.0,
+			Provider:         "extractive",
+			ClusterSignature: `{"articles":[{"t":["story","a"],"b":["story","a"]}]}`,
+			Articles:         []Article{{ID: artA, ContentHash: "hash-a-pub"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Afternoon refresh on Day 1 displaces Story A with higher-scoring Story B.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-11-30", GeneratedAt: day1.Add(6 * time.Hour), StoryCount: 1, ArticleCount: 1,
+		Stories: []Story{{
+			PrimaryTopic:     "Technology",
+			Title:            "Story B",
+			BriefSummary:     "Story B brief",
+			DetailedSummary:  "Story B detail",
+			Score:            6.0,
+			Provider:         "extractive",
+			ClusterSignature: `{"articles":[{"t":["story","b"],"b":["story","b"]}]}`,
+			Articles:         []Article{{ID: artB, ContentHash: "hash-b-pub"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Day 2 origin edit overwriting Article A's mutable content_hash before prior lookup.
+	if _, err := st.UpsertArticle(ctx, Article{
+		SourceID: srcID, CanonicalURL: "https://wire.example/a", OriginalURL: "https://wire.example/a",
+		Title: "Story A (revised)", PublishedAt: day1, PaywallStatus: "free", ContentHash: "hash-a-edited", RelevanceScore: 3.0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// On Day 2, durable history must still remember displaced Story A AND its publication-time hash.
+	ids, hashes, err := st.ListPriorPublishedArticleRefs(ctx, "2026-11-23", day1.Add(-24*time.Hour), "2026-12-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ids[artA]; !ok {
+		t.Error("expected displaced artA preserved in prior published article IDs")
+	}
+	if _, ok := ids[artB]; !ok {
+		t.Error("expected artB in prior published article IDs")
+	}
+	if _, ok := hashes["hash-a-pub"]; !ok {
+		t.Error("expected publication-time hash-a-pub preserved despite later UpsertArticle edit")
+	}
+	if _, ok := hashes["hash-b-pub"]; !ok {
+		t.Error("expected hash-b-pub in prior published hashes")
+	}
+
+	priors, err := st.ListPriorStories(ctx, "2026-11-23", "2026-12-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(priors) != 2 {
+		t.Fatalf("expected both displaced Story A and Story B retained in published_stories, got %+v", priors)
+	}
+}
+
+func TestPriorPublishedArticleRefsQueryPlanUsesBoundedIndexes(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cutoff := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	query, args := buildPriorPublishedArticleRefsQuery("2026-11-23", cutoff, "2026-12-01")
+
+	rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN failed: %v", err)
+	}
+	defer rows.Close()
+
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := strings.Join(details, "\n")
+	if strings.Contains(plan, "SCAN ") {
+		t.Errorf("expected bounded index SEARCH on all branches without full table SCAN, got:\n%s", plan)
+	}
+	for _, idx := range []string{"idx_published_articles_date", "idx_articles_published", "idx_published_articles_article"} {
+		if !strings.Contains(plan, idx) {
+			t.Errorf("expected query plan to use %s, got:\n%s", idx, plan)
+		}
 	}
 }

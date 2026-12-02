@@ -240,6 +240,27 @@ CREATE TABLE IF NOT EXISTS story_articles (
 );
 CREATE INDEX IF NOT EXISTS idx_story_articles_article ON story_articles(article_id);
 
+CREATE TABLE IF NOT EXISTS published_articles (
+	edition_date TEXT NOT NULL,
+	article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+	content_hash TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (edition_date, article_id, content_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_published_articles_date ON published_articles(edition_date, article_id, content_hash);
+CREATE INDEX IF NOT EXISTS idx_published_articles_article ON published_articles(article_id, edition_date, content_hash);
+
+CREATE TABLE IF NOT EXISTS published_stories (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	edition_date TEXT NOT NULL,
+	primary_topic TEXT NOT NULL,
+	title TEXT NOT NULL,
+	brief_summary TEXT NOT NULL,
+	cluster_signature TEXT NOT NULL DEFAULT '',
+	score REAL NOT NULL DEFAULT 0,
+	UNIQUE(edition_date, title, cluster_signature)
+);
+CREATE INDEX IF NOT EXISTS idx_published_stories_edition ON published_stories(edition_date DESC, score DESC);
+
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -259,7 +280,7 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 	defer conn.Close()
 
 	// Use BEGIN IMMEDIATE so concurrent containers (e.g. aggregator + web) serialize
-	// schema inspection and ALTER TABLE under busy_timeout instead of racing.
+	// schema inspection, ALTER TABLE, and legacy history backfill under busy_timeout.
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return fmt.Errorf("begin migration transaction: %w", err)
 	}
@@ -306,6 +327,31 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 		}
 		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
 			return fmt.Errorf("add stories.%s: %w", m.column, err)
+		}
+	}
+
+	var backfilled string
+	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'pub_history_backfilled'`).Scan(&backfilled)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check pub_history_backfilled: %w", err)
+	}
+	if backfilled != "1" {
+		if _, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO published_articles (edition_date, article_id, content_hash)
+SELECT s.edition_date, sa.article_id, a.content_hash
+FROM story_articles sa
+JOIN stories s ON s.id = sa.story_id
+JOIN articles a ON a.id = sa.article_id`); err != nil {
+			return fmt.Errorf("backfill published_articles: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO published_stories (edition_date, primary_topic, title, brief_summary, cluster_signature, score)
+SELECT edition_date, primary_topic, title, brief_summary, cluster_signature, score
+FROM stories`); err != nil {
+			return fmt.Errorf("backfill published_stories: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('pub_history_backfilled', '1')`); err != nil {
+			return fmt.Errorf("mark pub_history_backfilled: %w", err)
 		}
 	}
 
@@ -841,8 +887,30 @@ INSERT INTO stories (
 		if err != nil {
 			return err
 		}
+		// Record durable story signature history so same-day replacements never forget displaced stories.
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO published_stories (edition_date, primary_topic, title, brief_summary, cluster_signature, score)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(edition_date, title, cluster_signature) DO UPDATE SET
+	primary_topic = excluded.primary_topic,
+	brief_summary = excluded.brief_summary,
+	score = MAX(published_stories.score, excluded.score)`,
+			ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.ClusterSignature, st.Score,
+		); err != nil {
+			return err
+		}
 		for _, art := range st.Articles {
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO story_articles (story_id, article_id) VALUES (?, ?)`, storyID, art.ID); err != nil {
+				return err
+			}
+			// Snapshot publication-time content_hash alongside durable article publication history.
+			if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO published_articles (edition_date, article_id, content_hash)
+SELECT ?, a.id, COALESCE(NULLIF(?, ''), a.content_hash)
+FROM articles a
+WHERE a.id = ?`,
+				ed.Date, art.ContentHash, art.ID,
+			); err != nil {
 				return err
 			}
 		}
@@ -985,29 +1053,12 @@ FROM stories WHERE id = ?`, id).Scan(
 	return &st, nil
 }
 
-// ListPriorPublishedArticleRefs returns article IDs and non-empty content hashes already
-// published in editions strictly earlier than beforeEditionDate (YYYY-MM-DD). When
-// sinceEditionDate and/or publishedSince are provided, the query is bounded to recent
-// prior editions or recently published articles to avoid unbounded full-history scans.
+// ListPriorPublishedArticleRefs returns article IDs and non-empty publication-time content hashes
+// already published in editions strictly earlier than beforeEditionDate (YYYY-MM-DD). When
+// sinceEditionDate and/or publishedSince are provided, each branch is driven from its bounded
+// date index via UNION so query cost scales with the lookback window rather than full history.
 func (s *Store) ListPriorPublishedArticleRefs(ctx context.Context, sinceEditionDate string, publishedSince time.Time, beforeEditionDate string) (map[int64]struct{}, map[string]struct{}, error) {
-	query := `
-SELECT DISTINCT a.id, a.content_hash
-FROM story_articles sa
-JOIN stories s ON s.id = sa.story_id
-JOIN articles a ON a.id = sa.article_id
-WHERE s.edition_date < ?`
-	args := []any{beforeEditionDate}
-	switch {
-	case sinceEditionDate != "" && !publishedSince.IsZero():
-		query += ` AND (s.edition_date >= ? OR a.published_at >= ?)`
-		args = append(args, sinceEditionDate, publishedSince.UTC().Format(time.RFC3339))
-	case sinceEditionDate != "":
-		query += ` AND s.edition_date >= ?`
-		args = append(args, sinceEditionDate)
-	case !publishedSince.IsZero():
-		query += ` AND a.published_at >= ?`
-		args = append(args, publishedSince.UTC().Format(time.RFC3339))
-	}
+	query, args := buildPriorPublishedArticleRefsQuery(sinceEditionDate, publishedSince, beforeEditionDate)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1031,12 +1082,50 @@ WHERE s.edition_date < ?`
 	return ids, hashes, rows.Err()
 }
 
-// ListPriorStories returns stories published in editions strictly earlier than beforeEditionDate
-// and on or after sinceEditionDate (when non-empty), ordered newest edition first.
+func buildPriorPublishedArticleRefsQuery(sinceEditionDate string, publishedSince time.Time, beforeEditionDate string) (string, []any) {
+	switch {
+	case sinceEditionDate != "" && !publishedSince.IsZero():
+		// Split into two index-driven branches:
+		// 1) Covering range scan on idx_published_articles_date (edition_date)
+		// 2) Range scan on idx_articles_published (published_at) CROSS JOIN covering index on published_articles(article_id, edition_date)
+		return `
+SELECT pa.article_id, pa.content_hash
+FROM published_articles pa
+WHERE pa.edition_date >= ? AND pa.edition_date < ?
+UNION
+SELECT pa.article_id, pa.content_hash
+FROM articles a
+CROSS JOIN published_articles pa ON pa.article_id = a.id
+WHERE a.published_at >= ? AND pa.edition_date < ?`,
+			[]any{sinceEditionDate, beforeEditionDate, publishedSince.UTC().Format(time.RFC3339), beforeEditionDate}
+	case sinceEditionDate != "":
+		return `
+SELECT DISTINCT pa.article_id, pa.content_hash
+FROM published_articles pa
+WHERE pa.edition_date >= ? AND pa.edition_date < ?`,
+			[]any{sinceEditionDate, beforeEditionDate}
+	case !publishedSince.IsZero():
+		return `
+SELECT DISTINCT pa.article_id, pa.content_hash
+FROM articles a
+CROSS JOIN published_articles pa ON pa.article_id = a.id
+WHERE a.published_at >= ? AND pa.edition_date < ?`,
+			[]any{publishedSince.UTC().Format(time.RFC3339), beforeEditionDate}
+	default:
+		return `
+SELECT DISTINCT pa.article_id, pa.content_hash
+FROM published_articles pa
+WHERE pa.edition_date < ?`,
+			[]any{beforeEditionDate}
+	}
+}
+
+// ListPriorStories returns durable story signatures published in editions strictly earlier than
+// beforeEditionDate and on or after sinceEditionDate (when non-empty), ordered newest edition first.
 func (s *Store) ListPriorStories(ctx context.Context, sinceEditionDate, beforeEditionDate string) ([]PriorStoryRef, error) {
 	query := `
 SELECT id, edition_date, primary_topic, title, brief_summary, cluster_signature
-FROM stories
+FROM published_stories
 WHERE edition_date < ?`
 	args := []any{beforeEditionDate}
 	if sinceEditionDate != "" {

@@ -430,3 +430,162 @@ func TestPipelineCrossDayDeduplication(t *testing.T) {
 		t.Fatalf("expected 0 stories on Day 3 when no new articles arrived, got %+v", stats3)
 	}
 }
+
+func TestPipelineDisplacedStoryAndRevisedHashDeduplication(t *testing.T) {
+	ctx := context.Background()
+	day1 := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+
+	type feedEntry struct {
+		title string
+		path  string
+		desc  string
+		pub   time.Time
+		body  string
+	}
+
+	var feed1Items, feed2Items []feedEntry
+	var srv *httptest.Server
+
+	renderFeed := func(title string, items []feedEntry) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, `<?xml version="1.0"?><rss version="2.0"><channel><title>%s</title>`, title)
+		for _, it := range items {
+			fmt.Fprintf(&b, `<item><title>%s</title><link>%s%s</link><description>%s</description><pubDate>%s</pubDate></item>`,
+				it.title, srv.URL, it.path, it.desc, it.pub.Format(time.RFC1123Z))
+		}
+		b.WriteString(`</channel></rss>`)
+		return b.String()
+	}
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed1.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, renderFeed("Feed One", feed1Items))
+			return
+		case "/feed2.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, renderFeed("Feed Two", feed2Items))
+			return
+		}
+		for _, list := range [][]feedEntry{feed1Items, feed2Items} {
+			for _, it := range list {
+				if r.URL.Path == it.path {
+					fmt.Fprintf(w, `<html><body><article><p>%s</p></article></body></html>`, it.body)
+					return
+				}
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Ingest.MaxArticleAgeHours = 48
+	cfg.Edition.MaxStoriesPerDay = 1
+	cfg.Sources = []config.SourceConfig{
+		{Name: "Feed One", URL: srv.URL + "/feed1.xml"},
+		{Name: "Feed Two", URL: srv.URL + "/feed2.xml"},
+	}
+	cfg.Interests = []config.InterestConfig{
+		{
+			Name:     "Sports",
+			Keywords: []string{"rugby"},
+			Weight:   1.0,
+			Children: []config.InterestConfig{
+				{Name: "NZ All Blacks", Keywords: []string{"all blacks", "eden park"}, Weight: 3.0},
+			},
+		},
+		{
+			Name:     "Technology",
+			Keywords: []string{"linux", "kernel"},
+			Weight:   1.0,
+		},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	currentTime := day1
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return currentTime }
+
+	// Day 1 morning: Story A (lower score) occupies the single MaxStoriesPerDay=1 slot.
+	storyA := feedEntry{
+		title: "Linux 6.19 kernel improves desktop scheduler",
+		path:  "/d1-story-a",
+		desc:  "Linux kernel scheduler cuts latency.",
+		pub:   day1.Add(-2 * time.Hour),
+		body:  "Linux 6.19 kernel introduces scheduler refinements for interactive desktop workloads.",
+	}
+	feed1Items = []feedEntry{storyA}
+	feed2Items = nil
+
+	stats1a, err := pipe.RunOnce(ctx)
+	if err != nil || stats1a.StoriesBuilt != 1 {
+		t.Fatalf("Day 1 morning expected 1 story, got %+v err=%v", stats1a, err)
+	}
+
+	// Day 1 afternoon: Higher-scoring Story B (2 articles) displaces Story A in Day 1's snapshot.
+	currentTime = day1.Add(4 * time.Hour)
+	storyB1Orig := feedEntry{
+		title: "All Blacks defeat Ireland at Eden Park in rugby thriller",
+		path:  "/d1-story-b1",
+		desc:  "All Blacks edged Ireland 24-21 at Eden Park.",
+		pub:   day1.Add(2 * time.Hour),
+		body:  "New Zealand All Blacks defeated Ireland 24-21 at Eden Park in a tense rugby match.",
+	}
+	storyB2Orig := feedEntry{
+		title: "All Blacks beat Ireland at Eden Park in dramatic rugby test",
+		path:  "/d1-story-b2",
+		desc:  "All Blacks won 24-21 over Ireland at Eden Park.",
+		pub:   day1.Add(3 * time.Hour),
+		body:  "The All Blacks secured a 24-21 rugby win against Ireland at Eden Park in Auckland.",
+	}
+	feed1Items = []feedEntry{storyA, storyB1Orig}
+	feed2Items = []feedEntry{storyB2Orig}
+
+	stats1b, err := pipe.RunOnce(ctx)
+	if err != nil || stats1b.StoriesBuilt != 1 {
+		t.Fatalf("Day 1 afternoon expected 1 story (B displacing A), got %+v err=%v", stats1b, err)
+	}
+
+	// Day 2:
+	// 1) Displaced Story A is still in the 48h window -> must NOT reappear.
+	// 2) Story B's two original URLs are edited (changing articles.content_hash),
+	//    while two new mirror URLs republish Day 1's exact original Story B text ->
+	//    must NOT pass as 2 fresh articles and trigger a false Update!
+	currentTime = day2
+	storyB1Revised := storyB1Orig
+	storyB1Revised.body += " Updated with final attendance figures."
+	storyB2Revised := storyB2Orig
+	storyB2Revised.body += " Updated with post-match press conference notes."
+
+	storyB1Mirror := storyB1Orig
+	storyB1Mirror.path = "/d2-mirror-b1"
+	storyB1Mirror.pub = day2.Add(-1 * time.Hour)
+	storyB2Mirror := storyB2Orig
+	storyB2Mirror.path = "/d2-mirror-b2"
+	storyB2Mirror.pub = day2.Add(-30 * time.Minute)
+
+	feed1Items = []feedEntry{storyA, storyB1Revised, storyB1Mirror}
+	feed2Items = []feedEntry{storyB2Revised, storyB2Mirror}
+
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Day 2 RunOnce: %v", err)
+	}
+	if stats2.StoriesBuilt != 0 {
+		ed2, _ := st.GetEdition(ctx, "2026-12-01")
+		t.Fatalf("expected displaced Story A and mirrors of revised Story B to be deduplicated (0 stories), got %+v ed=%+v", stats2, ed2)
+	}
+}
