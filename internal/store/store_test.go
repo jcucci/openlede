@@ -484,6 +484,18 @@ INSERT INTO story_articles (story_id, article_id) VALUES (2, 10);
 		t.Errorf("expected 2 backfilled legacy stories in published_stories, got %+v", priors)
 	}
 
+	// Verify legacy stories were backfilled into stories_fts (including linked source name).
+	ftsHits, err := st.SearchStories(context.Background(), SearchOptions{Query: "Legacy Wire"})
+	if err != nil {
+		t.Fatalf("SearchStories after legacy migration failed: %v", err)
+	}
+	if len(ftsHits) != 1 || ftsHits[0].Story.ID != 2 {
+		t.Errorf("expected backfilled story 2 matched by source 'Legacy Wire', got %+v", ftsHits)
+	}
+	if ftsHits[0].Story.ReadAt != nil || ftsHits[0].Story.Saved {
+		t.Errorf("expected default unread/unsaved state on legacy row, got %+v", ftsHits[0].Story)
+	}
+
 	// Verify re-saving the migrated linked story preserves its original ID (2).
 	if err := st.SaveEdition(context.Background(), Edition{
 		Date: "2026-11-28", GeneratedAt: time.Now().UTC(), StoryCount: 1, ArticleCount: 1,
@@ -996,5 +1008,364 @@ func TestSaveEditionGlobalOverlapMatchingPreservesAllPermalinks(t *testing.T) {
 	gotABC2, err := st.GetStory(ctx, idD)
 	if err != nil || gotABC2 == nil || gotABC2.ClusterKey != keyABC {
 		t.Errorf("expected idD (%d) preserved for {a,b,c}, got %+v err=%v", idD, gotABC2, err)
+	}
+}
+
+func TestStoryReadSavedStateAndPreservationOnRefresh(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, Source{Name: "RNZ", URL: "https://rnz.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC)
+	art1ID, err := st.UpsertArticle(ctx, Article{
+		SourceID: srcID, CanonicalURL: "https://rnz.example/1", OriginalURL: "https://rnz.example/1",
+		Title: "All Blacks squad named", PublishedAt: now, PaywallStatus: "free", ContentHash: "h1", RelevanceScore: 4.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	art2ID, err := st.UpsertArticle(ctx, Article{
+		SourceID: srcID, CanonicalURL: "https://rnz.example/2", OriginalURL: "https://rnz.example/2",
+		Title: "All Blacks training update", PublishedAt: now.Add(time.Hour), PaywallStatus: "free", ContentHash: "h2", RelevanceScore: 4.5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-03", GeneratedAt: now, StoryCount: 1, ArticleCount: 1,
+		Stories: []Story{{
+			PrimaryTopic:    "Sports > Rugby > NZ All Blacks",
+			Title:           "All Blacks squad named",
+			BriefSummary:    "Squad announced for autumn series.",
+			DetailedSummary: "Full squad details for the autumn series.",
+			Score:           4.0,
+			Provider:        "extractive",
+			Articles:        []Article{{ID: art1ID, CanonicalURL: "https://rnz.example/1"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-03")
+	if err != nil || ed == nil || len(ed.Stories) != 1 {
+		t.Fatalf("GetEdition failed: ed=%+v err=%v", ed, err)
+	}
+	storyID := ed.Stories[0].ID
+	if ed.Stories[0].ReadAt != nil || ed.Stories[0].Saved {
+		t.Fatalf("expected new story unread and unsaved, got %+v", ed.Stories[0])
+	}
+
+	// Non-existent story returns found=false.
+	if found, err := st.SetStoryRead(ctx, 999999, true); err != nil || found {
+		t.Fatalf("expected SetStoryRead(missing) -> (false, nil), got (%v, %v)", found, err)
+	}
+	if found, err := st.SetStorySaved(ctx, 999999, true); err != nil || found {
+		t.Fatalf("expected SetStorySaved(missing) -> (false, nil), got (%v, %v)", found, err)
+	}
+
+	// Mark read & saved.
+	if found, err := st.SetStoryRead(ctx, storyID, true); err != nil || !found {
+		t.Fatalf("SetStoryRead(true) failed: found=%v err=%v", found, err)
+	}
+	if found, err := st.SetStorySaved(ctx, storyID, true); err != nil || !found {
+		t.Fatalf("SetStorySaved(true) failed: found=%v err=%v", found, err)
+	}
+	got, err := st.GetStory(ctx, storyID)
+	if err != nil || got == nil || got.ReadAt == nil || !got.Saved {
+		t.Fatalf("expected story read and saved, got %+v err=%v", got, err)
+	}
+	firstReadAt := *got.ReadAt
+
+	// Refreshing same-day edition with a growing cluster must preserve read_at and saved.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-03", GeneratedAt: now.Add(2 * time.Hour), StoryCount: 1, ArticleCount: 2,
+		Stories: []Story{{
+			PrimaryTopic:    "Sports > Rugby > NZ All Blacks",
+			Title:           "All Blacks squad named and training begins",
+			BriefSummary:    "Updated brief after afternoon session.",
+			DetailedSummary: "Updated detailed summary.",
+			Score:           5.0,
+			Provider:        "extractive",
+			Articles: []Article{
+				{ID: art1ID, CanonicalURL: "https://rnz.example/1"},
+				{ID: art2ID, CanonicalURL: "https://rnz.example/2"},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshed, err := st.GetStory(ctx, storyID)
+	if err != nil || refreshed == nil {
+		t.Fatalf("GetStory after refresh failed: %v", err)
+	}
+	if refreshed.ReadAt == nil || !refreshed.ReadAt.Equal(firstReadAt) {
+		t.Errorf("expected read_at %v preserved across SaveEdition, got %v", firstReadAt, refreshed.ReadAt)
+	}
+	if !refreshed.Saved {
+		t.Error("expected saved=true preserved across SaveEdition")
+	}
+
+	// Mark unread and unsaved.
+	if found, err := st.SetStoryRead(ctx, storyID, false); err != nil || !found {
+		t.Fatalf("SetStoryRead(false) failed: found=%v err=%v", found, err)
+	}
+	if found, err := st.SetStorySaved(ctx, storyID, false); err != nil || !found {
+		t.Fatalf("SetStorySaved(false) failed: found=%v err=%v", found, err)
+	}
+	cleared, err := st.GetStory(ctx, storyID)
+	if err != nil || cleared == nil || cleared.ReadAt != nil || cleared.Saved {
+		t.Fatalf("expected story unread and unsaved, got %+v err=%v", cleared, err)
+	}
+}
+
+func TestSearchStoriesFTS5AcrossEditionsAndSync(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcRNZ, err := st.AddSource(ctx, Source{Name: "RNZ Sport", URL: "https://rnz.example/sport.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcArs, err := st.AddSource(ctx, Source{Name: "Ars Technica", URL: "https://ars.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcExtra, err := st.AddSource(ctx, Source{Name: "Wire Extra", URL: "https://wire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	day1 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+
+	insertArt := func(srcID int64, u, title string, pub time.Time) Article {
+		t.Helper()
+		id, err := st.UpsertArticle(ctx, Article{
+			SourceID: srcID, CanonicalURL: u, OriginalURL: u, Title: title,
+			PublishedAt: pub, PaywallStatus: "free", ContentHash: "hash:" + u, RelevanceScore: 4.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Article{ID: id, CanonicalURL: u}
+	}
+
+	artRugby := insertArt(srcRNZ, "https://rnz.example/rugby", "All Blacks win thriller", day1)
+	artRugbyCorrob := insertArt(srcExtra, "https://wire.example/rugby", "Rugby test recap", day1)
+	artTech := insertArt(srcArs, "https://ars.example/sqlite", "SQLite FTS5 deep dive", day2)
+	artCafe := insertArt(srcArs, "https://ars.example/cafe", "Robotics in a Parisian café", day2)
+	artDisplaced := insertArt(srcExtra, "https://wire.example/ephemeral", "Ephemeral Quasar News", day2)
+
+	// Archived edition (2026-12-01)
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-01", GeneratedAt: day1, StoryCount: 1, ArticleCount: 2,
+		Stories: []Story{{
+			PrimaryTopic:    "Sports > Rugby > NZ All Blacks",
+			Title:           "All Blacks win Eden Park thriller",
+			BriefSummary:    "New Zealand secured a late try against Ireland.",
+			DetailedSummary: "In front of a packed Auckland stadium, the forwards dominated the scrum.",
+			Score:           5.0,
+			Provider:        "extractive",
+			Articles:        []Article{artRugby, artRugbyCorrob},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Current edition (2026-12-02)
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: day2, StoryCount: 3, ArticleCount: 3,
+		Stories: []Story{
+			{
+				PrimaryTopic:    "Technology > Databases",
+				Title:           "SQLite FTS5 indexing benchmarks",
+				BriefSummary:    "Full-text search scales smoothly on embedded storage.",
+				DetailedSummary: "BM25 ranking and unicode61 tokenization handle millions of rows.",
+				Score:           4.5,
+				Provider:        "extractive",
+				Articles:        []Article{artTech},
+			},
+			{
+				PrimaryTopic:    "Sportsball",
+				Title:           "Robotics in a Parisian café",
+				BriefSummary:    "Automated espresso machines serve morning crowds.",
+				DetailedSummary: "A lightweight robotic arm pours lattes without spilling.",
+				Score:           3.5,
+				Provider:        "extractive",
+				Articles:        []Article{artCafe},
+			},
+			{
+				PrimaryTopic:    "Science",
+				Title:           "Ephemeral Quasar News",
+				BriefSummary:    "This story will be displaced on refresh.",
+				DetailedSummary: "Quasar observations from deep space.",
+				Score:           2.0,
+				Provider:        "extractive",
+				Articles:        []Article{artDisplaced},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Search by title across archived edition.
+	hits, err := st.SearchStories(ctx, SearchOptions{Query: "Eden Park"})
+	if err != nil || len(hits) != 1 || hits[0].Story.EditionDate != "2026-12-01" {
+		t.Fatalf("expected archived rugby story for 'Eden Park', got %+v err=%v", hits, err)
+	}
+	if !strings.Contains(hits[0].Snippet, FTSSnippetStart) || !strings.Contains(hits[0].Snippet, FTSSnippetEnd) {
+		t.Errorf("expected highlight markers in snippet, got %q", hits[0].Snippet)
+	}
+	if len(hits[0].Story.Articles) != 2 {
+		t.Errorf("expected 2 hydrated articles on search result, got %d", len(hits[0].Story.Articles))
+	}
+
+	// 2. Search by detailed_summary content (not present in title or brief).
+	hits, err = st.SearchStories(ctx, SearchOptions{Query: "unicode61"})
+	if err != nil || len(hits) != 1 || hits[0].Story.Title != "SQLite FTS5 indexing benchmarks" {
+		t.Fatalf("expected detailed_summary match for 'unicode61', got %+v err=%v", hits, err)
+	}
+
+	// 3. Search by source name.
+	hits, err = st.SearchStories(ctx, SearchOptions{Query: `"RNZ Sport"`})
+	if err != nil || len(hits) != 1 || hits[0].Story.Title != "All Blacks win Eden Park thriller" {
+		t.Fatalf("expected source_names match for '\"RNZ Sport\"', got %+v err=%v", hits, err)
+	}
+
+	// 4. Diacritic-insensitive matching ('cafe' matches 'café').
+	hits, err = st.SearchStories(ctx, SearchOptions{Query: "cafe"})
+	if err != nil || len(hits) != 1 || hits[0].Story.Title != "Robotics in a Parisian café" {
+		t.Fatalf("expected diacritic match for 'cafe', got %+v err=%v", hits, err)
+	}
+
+	// 5. Topic prefix filtering: 'Sports' matches 'Sports > Rugby > NZ All Blacks' but NOT 'Sportsball'
+	//    and stays case-sensitive ('sports' does not match 'Sports > ...').
+	hits, err = st.SearchStories(ctx, SearchOptions{Topic: "Sports"})
+	if err != nil || len(hits) != 1 || hits[0].Story.PrimaryTopic != "Sports > Rugby > NZ All Blacks" {
+		t.Fatalf("expected only Sports branch match (not Sportsball), got %+v err=%v", hits, err)
+	}
+	wrongCaseHits, err := st.SearchStories(ctx, SearchOptions{Topic: "sports"})
+	if err != nil || len(wrongCaseHits) != 0 {
+		t.Fatalf("expected case-sensitive topic branch filter, got %+v err=%v", wrongCaseHits, err)
+	}
+
+	// 5b. Short 1-2 char tokens match exact words instead of overly broad prefix wildcards
+	//     (e.g. 'Go' must not match 'good' or 'government', and 'ar' must not match 'arm').
+	if got := buildFTS5Query(`Go "all blacks" rugb`); got != `"Go" "all blacks" "rugb"*` {
+		t.Errorf("buildFTS5Query unexpected output: got %q", got)
+	}
+	shortMiss, err := st.SearchStories(ctx, SearchOptions{Query: "ar"})
+	if err != nil || len(shortMiss) != 0 {
+		t.Fatalf("expected 2-char token 'ar' not to prefix-match 'arm'/'Ars', got %+v err=%v", shortMiss, err)
+	}
+
+	// 6. SavedOnly filtering (both with empty query and combined with FTS query).
+	edTech, _ := st.GetEdition(ctx, "2026-12-02")
+	var techStoryID int64
+	for _, s := range edTech.Stories {
+		if s.Title == "SQLite FTS5 indexing benchmarks" {
+			techStoryID = s.ID
+		}
+	}
+	if _, err := st.SetStorySaved(ctx, techStoryID, true); err != nil {
+		t.Fatal(err)
+	}
+	savedOnly, err := st.SearchStories(ctx, SearchOptions{SavedOnly: true})
+	if err != nil || len(savedOnly) != 1 || savedOnly[0].Story.ID != techStoryID {
+		t.Fatalf("expected 1 saved story, got %+v err=%v", savedOnly, err)
+	}
+	savedQuery, err := st.SearchStories(ctx, SearchOptions{Query: "SQLite", SavedOnly: true})
+	if err != nil || len(savedQuery) != 1 || savedQuery[0].Story.ID != techStoryID {
+		t.Fatalf("expected 1 saved SQLite story, got %+v err=%v", savedQuery, err)
+	}
+	savedMiss, err := st.SearchStories(ctx, SearchOptions{Query: "Eden Park", SavedOnly: true})
+	if err != nil || len(savedMiss) != 0 {
+		t.Fatalf("expected 0 saved stories for 'Eden Park', got %+v err=%v", savedMiss, err)
+	}
+
+	// 7. Malformed / FTS5-operator-heavy queries must NEVER fail with SQL syntax errors.
+	trickyQueries := []string{
+		`C++`,
+		`"unclosed quote rugby`,
+		`foo-bar`,
+		`AND OR NOT NEAR`,
+		`http://example.com/a:b`,
+		`Sports > Rugby`,
+		`??? --- *** ""`,
+	}
+	for _, q := range trickyQueries {
+		if _, err := st.SearchStories(ctx, SearchOptions{Query: q}); err != nil {
+			t.Errorf("SearchStories(%q) returned unexpected error: %v", q, err)
+		}
+	}
+
+	// 8. Refreshing 2026-12-02 without 'Ephemeral Quasar News' must remove it from stories_fts.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: day2.Add(time.Hour), StoryCount: 2, ArticleCount: 2,
+		Stories: []Story{
+			{
+				PrimaryTopic:    "Technology > Databases",
+				Title:           "SQLite FTS5 indexing benchmarks",
+				BriefSummary:    "Full-text search scales smoothly on embedded storage.",
+				DetailedSummary: "BM25 ranking and unicode61 tokenization handle millions of rows.",
+				Score:           4.5,
+				Provider:        "extractive",
+				Articles:        []Article{artTech},
+			},
+			{
+				PrimaryTopic:    "Sportsball",
+				Title:           "Robotics in a Parisian café",
+				BriefSummary:    "Automated espresso machines serve morning crowds.",
+				DetailedSummary: "A lightweight robotic arm pours lattes without spilling.",
+				Score:           3.5,
+				Provider:        "extractive",
+				Articles:        []Article{artCafe},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	staleHits, err := st.SearchStories(ctx, SearchOptions{Query: "Quasar"})
+	if err != nil || len(staleHits) != 0 {
+		t.Fatalf("expected displaced story removed from stories_fts, got %+v err=%v", staleHits, err)
+	}
+
+	// 9. Deleting 'Wire Extra' removes its source name from the surviving rugby story's FTS entry,
+	//    while keeping 'RNZ Sport' searchable.
+	if err := st.DeleteSource(ctx, srcExtra); err != nil {
+		t.Fatal(err)
+	}
+	deletedSrcHits, err := st.SearchStories(ctx, SearchOptions{Query: `"Wire Extra"`})
+	if err != nil || len(deletedSrcHits) != 0 {
+		t.Fatalf("expected deleted source 'Wire Extra' removed from stories_fts, got %+v err=%v", deletedSrcHits, err)
+	}
+	keptSrcHits, err := st.SearchStories(ctx, SearchOptions{Query: `"RNZ Sport"`})
+	if err != nil || len(keptSrcHits) != 1 {
+		t.Fatalf("expected surviving source 'RNZ Sport' still searchable, got %+v err=%v", keptSrcHits, err)
+	}
+
+	// 10. Renaming a source via SyncFromConfig refreshes FTS source_names.
+	cfg := config.Default()
+	cfg.Sources = []config.SourceConfig{{Name: "Radio New Zealand", URL: "https://rnz.example/sport.xml"}}
+	cfg.Interests = nil
+	if err := st.SyncFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	renamedHits, err := st.SearchStories(ctx, SearchOptions{Query: `"Radio New Zealand"`})
+	if err != nil || len(renamedHits) != 1 {
+		t.Fatalf("expected renamed source searchable in stories_fts, got %+v err=%v", renamedHits, err)
 	}
 }

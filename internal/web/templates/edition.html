@@ -10,22 +10,48 @@
     <strong>Edition {{.Edition.Date}}</strong>
     <span class="muted"> · {{.Edition.IntroNote}}</span>
   </div>
-  {{if .Editions}}
+  {{if .EditionDates}}
   <div class="edition-dates">
-    {{range .Editions}}
-      <a class="pill{{if eq .Date $.Edition.Date}} active{{end}}" href="/editions/{{.Date}}">{{.Date}}</a>
+    {{range .EditionDates}}
+      <a class="pill{{if .Active}} active{{end}}" href="{{.URL}}">{{.Date}}</a>
     {{end}}
   </div>
   {{end}}
 </div>
+
+{{if .TopicPills}}
+<div class="filter-bar" aria-label="Filter edition">
+  <div class="filter-row">
+    <span class="filter-label">Topics</span>
+    <div class="pill-group">
+      {{range .TopicPills}}
+        <a class="pill{{if .Active}} active{{end}}" href="{{.URL}}">{{.Label}} <span class="pill-count">{{.Count}}</span></a>
+      {{end}}
+    </div>
+  </div>
+  <div class="filter-row">
+    <span class="filter-label">Status</span>
+    <div class="pill-group">
+      <a class="pill{{if eq .SelectedFilter ""}} active{{end}}" href="{{.AllFilterURL}}">All <span class="pill-count">{{.TopicMatchCount}}</span></a>
+      <a class="pill{{if eq .SelectedFilter "unread"}} active{{end}}" href="{{.UnreadFilterURL}}">Unread <span class="pill-count">{{.UnreadCount}}</span></a>
+      <a class="pill{{if eq .SelectedFilter "saved"}} active{{end}}" href="{{.SavedFilterURL}}">Saved <span class="pill-count">{{.SavedCount}}</span></a>
+    </div>
+  </div>
+</div>
+{{end}}
 
 {{if .Groups}}
   {{range .Groups}}
   <section class="topic-section">
     <h2 class="topic-heading">{{.Topic}}</h2>
     {{range .Stories}}
-    <article class="story-card">
-      <h3 class="story-title">{{if .IsUpdate}}<span class="pill update-badge">Update</span> {{end}}<a href="/stories/{{.ID}}">{{.Title}}</a></h3>
+    <article class="story-card{{if .ReadAt}} is-read{{end}}">
+      <h3 class="story-title">
+        {{- if .IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
+        {{- if .Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
+        {{- if .ReadAt}}<span class="pill read-badge">Read</span> {{end -}}
+        <a href="/stories/{{.ID}}">{{.Title}}</a>
+      </h3>
       <p class="story-brief">{{.BriefSummary}}</p>
       <div class="story-meta">
         <a href="/stories/{{.ID}}"><strong>Detailed summary &amp; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>
@@ -36,11 +62,31 @@
             <span class="pill open-copy">Open copy{{if .License}} ({{.License}}){{end}}</span>
           {{end}}
         {{end}}
+        <span class="story-actions">
+          <form class="inline-form" method="post" action="/stories/{{.ID}}/read">
+            <input type="hidden" name="read" value="{{if .ReadAt}}0{{else}}1{{end}}">
+            <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+            <button class="btn btn-sm" type="submit">{{if .ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
+          </form>
+          <form class="inline-form" method="post" action="/stories/{{.ID}}/save">
+            <input type="hidden" name="saved" value="{{if .Saved}}0{{else}}1{{end}}">
+            <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+            <button class="btn btn-sm{{if .Saved}} btn-saved{{end}}" type="submit">{{if .Saved}}Unsave{{else}}Save{{end}}</button>
+          </form>
+        </span>
       </div>
     </article>
     {{end}}
   </section>
   {{end}}
+{{else if or .SelectedTopic .SelectedFilter}}
+  <div class="empty">
+    <p>
+      No{{if eq .SelectedFilter "unread"}} unread{{else if eq .SelectedFilter "saved"}} saved{{end}} stories
+      {{if .SelectedTopic}}in <strong>{{.SelectedTopic}}</strong> {{end}}for {{.Edition.Date}}.
+    </p>
+    <p><a class="btn" href="{{.ClearFilterURL}}">Show all stories</a></p>
+  </div>
 {{else}}
   <div class="empty">
     <p>No stories matched your interests for {{.Edition.Date}}.</p>

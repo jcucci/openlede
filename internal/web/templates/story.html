@@ -3,11 +3,30 @@
 <p><a class="btn" href="/editions/{{.Story.EditionDate}}">&larr; Back to {{.Story.EditionDate}} Edition</a></p>
 
 <article class="card">
-  <div class="topic-heading">{{.Story.PrimaryTopic}}</div>
-  <h1 class="story-title" style="font-size:1.75rem;">{{if .Story.IsUpdate}}<span class="pill update-badge">Update</span> {{end}}{{.Story.Title}}</h1>
-  <p class="muted" style="font-size:0.85rem;">
-    Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} · Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} · Summarized via <code>{{.Story.Provider}}</code> · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}
-  </p>
+  <div class="topic-heading"><a class="topic-link" href="{{.TopicURL}}">{{if .Story.PrimaryTopic}}{{.Story.PrimaryTopic}}{{else}}General{{end}}</a></div>
+  <h1 class="story-title" style="font-size:1.75rem;">
+    {{- if .Story.IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
+    {{- if .Story.Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
+    {{- if .Story.ReadAt}}<span class="pill read-badge">Read</span> {{end -}}
+    {{.Story.Title}}
+  </h1>
+  <div class="story-detail-bar">
+    <p class="muted" style="font-size:0.85rem;margin:0;">
+      Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} · Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} · Summarized via <code>{{.Story.Provider}}</code> · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}{{if .Story.ReadAt}} · Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}
+    </p>
+    <div class="story-actions">
+      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read">
+        <input type="hidden" name="read" value="{{if .Story.ReadAt}}0{{else}}1{{end}}">
+        <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+        <button class="btn btn-sm" type="submit">{{if .Story.ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
+      </form>
+      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/save">
+        <input type="hidden" name="saved" value="{{if .Story.Saved}}0{{else}}1{{end}}">
+        <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+        <button class="btn btn-sm{{if .Story.Saved}} btn-saved{{end}}" type="submit">{{if .Story.Saved}}Unsave{{else}}Save{{end}}</button>
+      </form>
+    </div>
+  </div>
 
   <div class="detail-body">
     {{range .Paragraphs}}

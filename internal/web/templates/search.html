@@ -1,0 +1,102 @@
+{{template "header" .}}
+
+<section class="card">
+  <h2 class="topic-heading">Search Daily Editions</h2>
+  <form class="search-form" method="get" action="/search">
+    <div class="search-controls">
+      <div class="search-input-wrap">
+        <label for="search-q">Keywords or exact "phrase"</label>
+        <input id="search-q" name="q" type="search" value="{{.Query}}" placeholder="Search titles, summaries, or sources...">
+      </div>
+      <div>
+        <label for="search-topic">Topic branch</label>
+        <select id="search-topic" name="topic">
+          <option value="">All topics</option>
+          {{range .TopicOptions}}
+            <option value="{{.}}"{{if eq . $.Topic}} selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      </div>
+    </div>
+    <div class="search-footer">
+      <label class="checkbox-label">
+        <input type="checkbox" name="saved" value="1"{{if .SavedOnly}} checked{{end}}>
+        Saved stories only
+      </label>
+      <div class="search-buttons">
+        {{if .HasCriteria}}
+          <a class="btn" href="/search">Clear</a>
+        {{else}}
+          <a class="btn" href="/search?saved=1">View Saved</a>
+        {{end}}
+        <button class="btn btn-primary" type="submit">Search</button>
+      </div>
+    </div>
+  </form>
+</section>
+
+{{if .HasCriteria}}
+  <div class="search-summary muted">
+    {{len .Results}} {{if eq (len .Results) 1}}result{{else}}results{{end}}
+    {{- if .Query}} for <strong>{{.Query}}</strong>{{end -}}
+    {{- if .Topic}} in <strong>{{.Topic}}</strong>{{end -}}
+    {{- if .SavedOnly}} (saved only){{end -}}
+  </div>
+
+  {{if .Results}}
+    {{range .Results}}
+    <article class="story-card{{if .Story.ReadAt}} is-read{{end}}">
+      <div class="result-meta-top">
+        <a class="pill" href="/editions/{{.Story.EditionDate}}">{{.Story.EditionDate}}</a>
+        <a class="pill" href="{{.TopicURL}}">{{if .Story.PrimaryTopic}}{{.Story.PrimaryTopic}}{{else}}General{{end}}</a>
+      </div>
+      <h3 class="story-title">
+        {{- if .Story.IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
+        {{- if .Story.Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
+        {{- if .Story.ReadAt}}<span class="pill read-badge">Read</span> {{end -}}
+        <a href="/stories/{{.Story.ID}}">{{.Story.Title}}</a>
+      </h3>
+      <p class="story-brief">
+        {{- if .SnippetParts -}}
+          {{- range .SnippetParts -}}
+            {{- if .Match}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end -}}
+          {{- end -}}
+        {{- else -}}
+          {{.Story.BriefSummary}}
+        {{- end -}}
+      </p>
+      <div class="story-meta">
+        <a href="/stories/{{.Story.ID}}"><strong>Detailed summary &amp; {{len .Story.Articles}} {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>
+        {{range .Story.Articles}}
+          <span>·</span>
+          <a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.SourceName}}</a>
+        {{end}}
+        <span class="story-actions">
+          <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read">
+            <input type="hidden" name="read" value="{{if .Story.ReadAt}}0{{else}}1{{end}}">
+            <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+            <button class="btn btn-sm" type="submit">{{if .Story.ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
+          </form>
+          <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/save">
+            <input type="hidden" name="saved" value="{{if .Story.Saved}}0{{else}}1{{end}}">
+            <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+            <button class="btn btn-sm{{if .Story.Saved}} btn-saved{{end}}" type="submit">{{if .Story.Saved}}Unsave{{else}}Save{{end}}</button>
+          </form>
+        </span>
+      </div>
+    </article>
+    {{end}}
+  {{else}}
+    <div class="empty">
+      <p>No stories matched your search across current or archived editions.</p>
+      <p>Try fewer keywords, a broader topic branch, or clear the saved-only filter.</p>
+    </div>
+  {{end}}
+{{else}}
+  <div class="empty">
+    <p>Search across current and archived daily editions by story title, summary, or source name.</p>
+    <p class="muted" style="font-size:0.88rem;">Tip: Use quotes for exact phrases (e.g. <code>"all blacks"</code>), or click <strong>View Saved</strong> to browse your bookmarks.</p>
+  </div>
+{{end}}
+
+{{template "footer" .}}
