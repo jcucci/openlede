@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 
@@ -86,8 +87,32 @@ type Story struct {
 	IsUpdate            bool
 	PreviousEditionDate string
 	ClusterSignature    string
+	ReadAt              *time.Time
+	Saved               bool
 	Articles            []Article
 	CreatedAt           time.Time
+}
+
+// Sentinel markers used in SQLite FTS5 snippet() output so HTML templates can render
+// <mark> highlights with full contextual auto-escaping.
+const (
+	FTSSnippetStart = "\x1e"
+	FTSSnippetEnd   = "\x1f"
+)
+
+// SearchOptions configures full-text and saved/topic archive queries across editions.
+type SearchOptions struct {
+	Query     string
+	Topic     string
+	SavedOnly bool
+	Limit     int
+}
+
+// SearchResult pairs a matched story with its FTS5 relevance rank and match snippet.
+type SearchResult struct {
+	Story   Story
+	Snippet string
+	Rank    float64
 }
 
 // PriorStoryRef holds metadata and cluster signature for a story published in a prior edition.
@@ -237,6 +262,8 @@ CREATE TABLE IF NOT EXISTS stories (
 	is_update INTEGER NOT NULL DEFAULT 0,
 	previous_edition_date TEXT NOT NULL DEFAULT '',
 	cluster_signature TEXT NOT NULL DEFAULT '',
+	read_at TEXT,
+	saved INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_stories_edition ON stories(edition_date, score DESC);
@@ -330,6 +357,8 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 		{"cluster_signature", `ALTER TABLE stories ADD COLUMN cluster_signature TEXT NOT NULL DEFAULT ''`},
 		{"cluster_key", `ALTER TABLE stories ADD COLUMN cluster_key TEXT NOT NULL DEFAULT ''`},
 		{"summary_input_hash", `ALTER TABLE stories ADD COLUMN summary_input_hash TEXT NOT NULL DEFAULT ''`},
+		{"read_at", `ALTER TABLE stories ADD COLUMN read_at TEXT`},
+		{"saved", `ALTER TABLE stories ADD COLUMN saved INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, m := range migrations {
 		if _, ok := existing[m.column]; ok {
@@ -345,6 +374,16 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 	}
 	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_stories_edition_cluster ON stories(edition_date, cluster_key)`); err != nil {
 		return fmt.Errorf("create idx_stories_edition_cluster: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_stories_saved ON stories(saved, edition_date DESC, score DESC)`); err != nil {
+		return fmt.Errorf("create idx_stories_saved: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_stories_topic ON stories(primary_topic, edition_date DESC, score DESC)`); err != nil {
+		return fmt.Errorf("create idx_stories_topic: %w", err)
+	}
+
+	if err := ensureStoriesFTSTx(ctx, conn); err != nil {
+		return err
 	}
 
 	var backfilled string
@@ -376,6 +415,93 @@ FROM stories`); err != nil {
 		return fmt.Errorf("commit migration transaction: %w", err)
 	}
 	committed = true
+	return nil
+}
+
+func ensureStoriesFTSTx(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, `
+CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts USING fts5(
+	title,
+	brief_summary,
+	detailed_summary,
+	source_names,
+	primary_topic,
+	tokenize = 'unicode61 remove_diacritics 2'
+)`); err != nil {
+		return fmt.Errorf("create stories_fts: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+CREATE TRIGGER IF NOT EXISTS trg_stories_fts_delete
+AFTER DELETE ON stories
+BEGIN
+	DELETE FROM stories_fts WHERE rowid = old.id;
+END`); err != nil {
+		return fmt.Errorf("create trg_stories_fts_delete: %w", err)
+	}
+
+	var backfilled string
+	err := conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'stories_fts_backfilled'`).Scan(&backfilled)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check stories_fts_backfilled: %w", err)
+	}
+	if backfilled != "1" {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM stories_fts`); err != nil {
+			return fmt.Errorf("clear stories_fts for backfill: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO stories_fts (rowid, title, brief_summary, detailed_summary, source_names, primary_topic)
+SELECT s.id,
+       s.title,
+       s.brief_summary,
+       s.detailed_summary,
+       COALESCE((
+           SELECT GROUP_CONCAT(name, ' ')
+           FROM (
+               SELECT DISTINCT src.name
+               FROM story_articles sa
+               JOIN articles a ON a.id = sa.article_id
+               JOIN sources src ON src.id = a.source_id
+               WHERE sa.story_id = s.id
+               ORDER BY src.name ASC
+           )
+       ), ''),
+       s.primary_topic
+FROM stories s`); err != nil {
+			return fmt.Errorf("backfill stories_fts: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('stories_fts_backfilled', '1')`); err != nil {
+			return fmt.Errorf("mark stories_fts_backfilled: %w", err)
+		}
+	}
+	return nil
+}
+
+func upsertStoryFTSTx(ctx context.Context, tx *sql.Tx, storyID int64) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM stories_fts WHERE rowid = ?`, storyID); err != nil {
+		return fmt.Errorf("delete stories_fts row %d: %w", storyID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO stories_fts (rowid, title, brief_summary, detailed_summary, source_names, primary_topic)
+SELECT s.id,
+       s.title,
+       s.brief_summary,
+       s.detailed_summary,
+       COALESCE((
+           SELECT GROUP_CONCAT(name, ' ')
+           FROM (
+               SELECT DISTINCT src.name
+               FROM story_articles sa
+               JOIN articles a ON a.id = sa.article_id
+               JOIN sources src ON src.id = a.source_id
+               WHERE sa.story_id = s.id
+               ORDER BY src.name ASC
+           )
+       ), ''),
+       s.primary_topic
+FROM stories s
+WHERE s.id = ?`, storyID); err != nil {
+		return fmt.Errorf("upsert stories_fts row %d: %w", storyID, err)
+	}
 	return nil
 }
 
@@ -611,19 +737,10 @@ func (s *Store) SyncFromConfig(ctx context.Context, cfg *config.Config) error {
 		if kind == "" {
 			kind = "auto"
 		}
-		_, err := s.db.ExecContext(ctx, `
-INSERT INTO sources (name, url, kind, license, allow_full_copy, enabled, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(url) DO UPDATE SET
-	name = excluded.name,
-	kind = excluded.kind,
-	license = excluded.license,
-	allow_full_copy = excluded.allow_full_copy,
-	enabled = excluded.enabled`,
-			strings.TrimSpace(src.Name), strings.TrimSpace(src.URL), kind, strings.TrimSpace(src.License),
-			boolToInt(src.AllowFullCopy), boolToInt(enabled), time.Now().UTC().Format(time.RFC3339),
-		)
-		if err != nil {
+		trimmedName := strings.TrimSpace(src.Name)
+		trimmedURL := strings.TrimSpace(src.URL)
+
+		if err := s.upsertSourceAndReindexFTS(ctx, trimmedName, trimmedURL, kind, strings.TrimSpace(src.License), src.AllowFullCopy, enabled); err != nil {
 			return fmt.Errorf("sync source %q: %w", src.Name, err)
 		}
 	}
@@ -759,6 +876,29 @@ func (s *Store) DeleteSource(ctx context.Context, id int64) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	affectedRows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT sa.story_id
+FROM story_articles sa
+JOIN articles a ON a.id = sa.article_id
+WHERE a.source_id = ?`, id)
+	if err != nil {
+		return err
+	}
+	var affectedStoryIDs []int64
+	for affectedRows.Next() {
+		var sid int64
+		if err := affectedRows.Scan(&sid); err != nil {
+			affectedRows.Close()
+			return err
+		}
+		affectedStoryIDs = append(affectedStoryIDs, sid)
+	}
+	if err := affectedRows.Err(); err != nil {
+		affectedRows.Close()
+		return err
+	}
+	affectedRows.Close()
+
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sources WHERE id = ?`, id); err != nil {
 		return err
 	}
@@ -778,7 +918,86 @@ SET story_count = (SELECT COUNT(*) FROM stories WHERE stories.edition_date = edi
     )`); err != nil {
 		return err
 	}
+	for _, sid := range affectedStoryIDs {
+		if err := upsertStoryFTSTx(ctx, tx, sid); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+func (s *Store) upsertSourceAndReindexFTS(ctx context.Context, name, srcURL, kind, license string, allowFullCopy, enabled bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID int64
+	var existingName string
+	err = tx.QueryRowContext(ctx, `SELECT id, name FROM sources WHERE url = ?`, srcURL).Scan(&existingID, &existingName)
+	foundExisting := false
+	switch {
+	case err == nil:
+		foundExisting = true
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO sources (name, url, kind, license, allow_full_copy, enabled, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(url) DO UPDATE SET
+	name = excluded.name,
+	kind = excluded.kind,
+	license = excluded.license,
+	allow_full_copy = excluded.allow_full_copy,
+	enabled = excluded.enabled`,
+		name, srcURL, kind, license,
+		boolToInt(allowFullCopy), boolToInt(enabled), time.Now().UTC().Format(time.RFC3339),
+	); err != nil {
+		return err
+	}
+
+	if foundExisting && existingName != name {
+		if err := reindexStoriesForSourceTx(ctx, tx, existingID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func reindexStoriesForSourceTx(ctx context.Context, tx *sql.Tx, sourceID int64) error {
+	rows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT sa.story_id
+FROM story_articles sa
+JOIN articles a ON a.id = sa.article_id
+WHERE a.source_id = ?`, sourceID)
+	if err != nil {
+		return err
+	}
+	var storyIDs []int64
+	for rows.Next() {
+		var sid int64
+		if err := rows.Scan(&sid); err != nil {
+			rows.Close()
+			return err
+		}
+		storyIDs = append(storyIDs, sid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, sid := range storyIDs {
+		if err := upsertStoryFTSTx(ctx, tx, sid); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) MarkSourceFetched(ctx context.Context, id int64, when time.Time) error {
@@ -1119,6 +1338,9 @@ WHERE a.id = ?`,
 			); err != nil {
 				return err
 			}
+		}
+		if err := upsertStoryFTSTx(ctx, tx, storyID); err != nil {
+			return err
 		}
 	}
 
@@ -1529,7 +1751,7 @@ FROM editions WHERE edition_date = ?`, date).Scan(&ed.Date, &gen, &ed.StoryCount
 
 	rows, err := tx.QueryContext(ctx, `
 SELECT id, edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
-       score, provider, is_update, previous_edition_date, cluster_signature, created_at
+       score, provider, is_update, previous_edition_date, cluster_signature, read_at, saved, created_at
 FROM stories
 WHERE edition_date = ?
 ORDER BY score DESC, id ASC`, date)
@@ -1538,18 +1760,11 @@ ORDER BY score DESC, id ASC`, date)
 	}
 
 	for rows.Next() {
-		var st Story
-		var isUpdate int
-		var created string
-		if err := rows.Scan(
-			&st.ID, &st.EditionDate, &st.ClusterKey, &st.SummaryInputHash, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
-			&st.Score, &st.Provider, &isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &created,
-		); err != nil {
+		st, err := scanStory(rows)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
-		st.IsUpdate = isUpdate != 0
-		st.CreatedAt, _ = time.Parse(time.RFC3339, created)
 		ed.Stories = append(ed.Stories, st)
 	}
 	if err := rows.Err(); err != nil {
@@ -1587,30 +1802,289 @@ func (s *Store) GetStory(ctx context.Context, id int64) (*Story, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var st Story
-	var isUpdate int
-	var created string
-	err = tx.QueryRowContext(ctx, `
+	row := tx.QueryRowContext(ctx, `
 SELECT id, edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
-       score, provider, is_update, previous_edition_date, cluster_signature, created_at
-FROM stories WHERE id = ?`, id).Scan(
-		&st.ID, &st.EditionDate, &st.ClusterKey, &st.SummaryInputHash, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
-		&st.Score, &st.Provider, &isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &created,
-	)
+       score, provider, is_update, previous_edition_date, cluster_signature, read_at, saved, created_at
+FROM stories WHERE id = ?`, id)
+	st, err := scanStory(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	st.IsUpdate = isUpdate != 0
-	st.CreatedAt, _ = time.Parse(time.RFC3339, created)
 	arts, err := listArticlesForStoryTx(ctx, tx, st.ID)
 	if err != nil {
 		return nil, err
 	}
 	st.Articles = arts
 	return &st, nil
+}
+
+// SetStoryRead marks a story as read (recording read_at if unset) or unread (clearing read_at).
+// Returns false if no story with the given ID exists.
+func (s *Store) SetStoryRead(ctx context.Context, id int64, read bool) (bool, error) {
+	var (
+		res sql.Result
+		err error
+	)
+	if read {
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		res, err = s.db.ExecContext(ctx, `UPDATE stories SET read_at = COALESCE(read_at, ?) WHERE id = ?`, nowStr, id)
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE stories SET read_at = NULL WHERE id = ?`, id)
+	}
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+// SetStorySaved bookmarks or unbookmarks a story. Returns false if no story with the given ID exists.
+func (s *Store) SetStorySaved(ctx context.Context, id int64, saved bool) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE stories SET saved = ? WHERE id = ?`, boolToInt(saved), id)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+// SearchStories queries stories across current and archived daily editions using SQLite FTS5
+// when opts.Query is non-empty, or lists filtered (e.g. saved/topic) stories when opts.Query is empty.
+func (s *Store) SearchStories(ctx context.Context, opts SearchOptions) ([]SearchResult, error) {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rawQuery := strings.TrimSpace(opts.Query)
+	topic := strings.TrimSpace(opts.Topic)
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var results []SearchResult
+	if rawQuery != "" {
+		ftsQuery := buildFTS5Query(rawQuery)
+		if ftsQuery == "" {
+			return nil, nil
+		}
+		var sb strings.Builder
+		sb.WriteString(`
+SELECT s.id, s.edition_date, s.cluster_key, s.summary_input_hash, s.primary_topic,
+       s.title, s.brief_summary, s.detailed_summary, s.score, s.provider,
+       s.is_update, s.previous_edition_date, s.cluster_signature, s.read_at, s.saved, s.created_at,
+       bm25(stories_fts, 10.0, 5.0, 2.0, 3.0, 2.0) AS rank,
+       snippet(stories_fts, -1, ?, ?, '…', 28) AS match_snippet
+FROM stories_fts
+JOIN stories s ON s.id = stories_fts.rowid
+WHERE stories_fts MATCH ?`)
+		args := []any{FTSSnippetStart, FTSSnippetEnd, ftsQuery}
+		appendTopicAndSavedFilters(&sb, &args, topic, opts.SavedOnly)
+		sb.WriteString(` ORDER BY rank ASC, s.edition_date DESC, s.score DESC, s.id ASC LIMIT ?`)
+		args = append(args, limit)
+
+		rows, err := tx.QueryContext(ctx, sb.String(), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var res SearchResult
+			var isUpdate, saved int
+			var readAt sql.NullString
+			var created string
+			if err := rows.Scan(
+				&res.Story.ID, &res.Story.EditionDate, &res.Story.ClusterKey, &res.Story.SummaryInputHash, &res.Story.PrimaryTopic,
+				&res.Story.Title, &res.Story.BriefSummary, &res.Story.DetailedSummary, &res.Story.Score, &res.Story.Provider,
+				&isUpdate, &res.Story.PreviousEditionDate, &res.Story.ClusterSignature, &readAt, &saved, &created,
+				&res.Rank, &res.Snippet,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			hydrateStoryMeta(&res.Story, isUpdate, readAt, saved, created)
+			results = append(results, res)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	} else {
+		if !opts.SavedOnly && topic == "" {
+			return nil, nil
+		}
+		var sb strings.Builder
+		sb.WriteString(`
+SELECT s.id, s.edition_date, s.cluster_key, s.summary_input_hash, s.primary_topic,
+       s.title, s.brief_summary, s.detailed_summary, s.score, s.provider,
+       s.is_update, s.previous_edition_date, s.cluster_signature, s.read_at, s.saved, s.created_at
+FROM stories s
+WHERE 1 = 1`)
+		var args []any
+		appendTopicAndSavedFilters(&sb, &args, topic, opts.SavedOnly)
+		sb.WriteString(` ORDER BY s.edition_date DESC, s.score DESC, s.id ASC LIMIT ?`)
+		args = append(args, limit)
+
+		rows, err := tx.QueryContext(ctx, sb.String(), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			st, err := scanStory(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			results = append(results, SearchResult{Story: st})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
+	if len(results) > 0 {
+		storyIDs := make([]int64, len(results))
+		for i := range results {
+			storyIDs[i] = results[i].Story.ID
+		}
+		artsByStory, err := listArticlesForStoriesTx(ctx, tx, storyIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range results {
+			results[i].Story.Articles = artsByStory[results[i].Story.ID]
+		}
+	}
+	return results, nil
+}
+
+func appendTopicAndSavedFilters(sb *strings.Builder, args *[]any, topic string, savedOnly bool) {
+	if topic != "" {
+		low := topic + " > "
+		high := topic + " >!"
+		if topic == "General" {
+			sb.WriteString(` AND (s.primary_topic = '' OR s.primary_topic = ? OR (s.primary_topic >= ? AND s.primary_topic < ?))`)
+		} else {
+			sb.WriteString(` AND (s.primary_topic = ? OR (s.primary_topic >= ? AND s.primary_topic < ?))`)
+		}
+		*args = append(*args, topic, low, high)
+	}
+	if savedOnly {
+		sb.WriteString(` AND s.saved = 1`)
+	}
+}
+
+// buildFTS5Query safely converts arbitrary user search input into a valid FTS5 MATCH expression.
+// Balanced quoted segments become exact FTS5 phrases; unquoted words of 3+ characters become
+// prefix-matched tokens while 1-2 character tokens match exactly to avoid broad false positives.
+func buildFTS5Query(raw string) string {
+	const maxClauses = 20
+	var clauses []string
+
+	appendWords := func(segment string, asPhrase bool) {
+		words := splitAlnumWords(segment)
+		if len(words) == 0 {
+			return
+		}
+		if asPhrase {
+			if len(clauses) < maxClauses {
+				clauses = append(clauses, `"`+strings.Join(words, " ")+`"`)
+			}
+			return
+		}
+		for _, w := range words {
+			if len(clauses) >= maxClauses {
+				return
+			}
+			if len([]rune(w)) >= 3 {
+				clauses = append(clauses, `"`+w+`"*`)
+			} else {
+				clauses = append(clauses, `"`+w+`"`)
+			}
+		}
+	}
+
+	rest := strings.TrimSpace(raw)
+	for len(rest) > 0 && len(clauses) < maxClauses {
+		openIdx := strings.IndexByte(rest, '"')
+		if openIdx < 0 {
+			appendWords(rest, false)
+			break
+		}
+		if openIdx > 0 {
+			appendWords(rest[:openIdx], false)
+		}
+		afterOpen := rest[openIdx+1:]
+		closeIdx := strings.IndexByte(afterOpen, '"')
+		if closeIdx < 0 {
+			// Unclosed quote: fall back to safe token matching for remaining text.
+			appendWords(afterOpen, false)
+			break
+		}
+		appendWords(afterOpen[:closeIdx], true)
+		rest = afterOpen[closeIdx+1:]
+	}
+
+	return strings.Join(clauses, " ")
+}
+
+func splitAlnumWords(s string) []string {
+	var words []string
+	var cur strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else if cur.Len() > 0 {
+			words = append(words, cur.String())
+			cur.Reset()
+		}
+	}
+	if cur.Len() > 0 {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
+func scanStory(r scanner) (Story, error) {
+	var st Story
+	var isUpdate, saved int
+	var readAt sql.NullString
+	var created string
+	if err := r.Scan(
+		&st.ID, &st.EditionDate, &st.ClusterKey, &st.SummaryInputHash, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
+		&st.Score, &st.Provider, &isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &readAt, &saved, &created,
+	); err != nil {
+		return st, err
+	}
+	hydrateStoryMeta(&st, isUpdate, readAt, saved, created)
+	return st, nil
+}
+
+func hydrateStoryMeta(st *Story, isUpdate int, readAt sql.NullString, saved int, created string) {
+	st.IsUpdate = isUpdate != 0
+	st.Saved = saved != 0
+	if readAt.Valid && readAt.String != "" {
+		if t, err := time.Parse(time.RFC3339, readAt.String); err == nil {
+			st.ReadAt = &t
+		}
+	}
+	st.CreatedAt, _ = time.Parse(time.RFC3339, created)
 }
 
 // ListPriorPublishedArticleRefs returns article IDs and non-empty publication-time content hashes
@@ -1707,6 +2181,54 @@ WHERE edition_date < ?`
 			return nil, err
 		}
 		out = append(out, ref)
+	}
+	return out, rows.Err()
+}
+
+func listArticlesForStoriesTx(ctx context.Context, tx *sql.Tx, storyIDs []int64) (map[int64][]Article, error) {
+	out := make(map[int64][]Article, len(storyIDs))
+	if len(storyIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.Repeat("?,", len(storyIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, len(storyIDs))
+	for i, id := range storyIDs {
+		args[i] = id
+	}
+	query := fmt.Sprintf(`
+SELECT sa.story_id, a.id, a.source_id, src.name, a.canonical_url, a.original_url, a.title, a.author,
+       a.published_at, a.excerpt, a.full_text, a.license, a.allow_copy, a.paywall_status,
+       a.content_hash, a.matched_topics_json, a.relevance_score, a.created_at
+FROM story_articles sa
+JOIN articles a ON a.id = sa.article_id
+JOIN sources src ON src.id = a.source_id
+WHERE sa.story_id IN (%s)
+ORDER BY sa.story_id ASC, a.relevance_score DESC, a.published_at DESC`, placeholders)
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var storyID int64
+		var a Article
+		var pub, created, topicsJSON string
+		var allowCopy int
+		if err := rows.Scan(
+			&storyID, &a.ID, &a.SourceID, &a.SourceName, &a.CanonicalURL, &a.OriginalURL, &a.Title, &a.Author,
+			&pub, &a.Excerpt, &a.FullText, &a.License, &allowCopy, &a.PaywallStatus,
+			&a.ContentHash, &topicsJSON, &a.RelevanceScore, &created,
+		); err != nil {
+			return nil, err
+		}
+		a.AllowCopy = allowCopy != 0
+		a.PublishedAt, _ = time.Parse(time.RFC3339, pub)
+		a.CreatedAt, _ = time.Parse(time.RFC3339, created)
+		_ = json.Unmarshal([]byte(topicsJSON), &a.MatchedTopics)
+		out[storyID] = append(out[storyID], a)
 	}
 	return out, rows.Err()
 }

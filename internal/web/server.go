@@ -11,6 +11,8 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +56,7 @@ func NewServer(siteTitle string, st *store.Store, pipe *pipeline.Pipeline, lifec
 			return ingest.SanitizeOutboundURL(a.CanonicalURL)
 		},
 	}
-	pages := []string{"edition.html", "story.html", "sources.html", "interests.html"}
+	pages := []string{"edition.html", "story.html", "search.html", "sources.html", "interests.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		t, err := template.New(p).Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+p)
@@ -84,6 +86,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handleLatestEdition)
 	mux.HandleFunc("GET /editions/{date}", s.handleEditionByDate)
 	mux.HandleFunc("GET /stories/{id}", s.handleStory)
+	mux.HandleFunc("POST /stories/{id}/read", s.handleSetStoryRead)
+	mux.HandleFunc("POST /stories/{id}/save", s.handleSetStorySaved)
+	mux.HandleFunc("GET /search", s.handleSearch)
 
 	mux.HandleFunc("GET /sources", s.handleSourcesPage)
 	mux.HandleFunc("POST /sources", s.handleAddSource)
@@ -186,6 +191,31 @@ type topicGroup struct {
 	Stories []store.Story
 }
 
+type topicPill struct {
+	Path   string
+	Label  string
+	Count  int
+	Active bool
+	URL    string
+}
+
+type editionDateLink struct {
+	Date   string
+	Active bool
+	URL    string
+}
+
+type snippetPart struct {
+	Text  string
+	Match bool
+}
+
+type searchResultView struct {
+	Story        store.Story
+	SnippetParts []snippetPart
+	TopicURL     string
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	payload := map[string]any{"status": "ok"}
@@ -205,7 +235,7 @@ func (s *Server) handleLatestEdition(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "get latest edition", err)
 		return
 	}
-	s.renderEdition(w, r, ed)
+	s.renderEdition(w, r, ed, "/")
 }
 
 func (s *Server) handleEditionByDate(w http.ResponseWriter, r *http.Request) {
@@ -219,19 +249,52 @@ func (s *Server) handleEditionByDate(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.renderEdition(w, r, ed)
+	s.renderEdition(w, r, ed, "/editions/"+ed.Date)
 }
 
-func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store.Edition) {
+func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store.Edition, basePath string) {
 	editions, _ := s.Store.ListEditions(r.Context(), 14)
 
-	var groups []topicGroup
+	selectedTopic := strings.TrimSpace(r.URL.Query().Get("topic"))
+	selectedFilter := normalizeEditionFilter(r.URL.Query().Get("filter"))
+
+	var (
+		groups          []topicGroup
+		topicPills      []topicPill
+		dateLinks       []editionDateLink
+		topicMatchCount int
+		unreadCount     int
+		savedCount      int
+	)
+
+	for _, item := range editions {
+		dateLinks = append(dateLinks, editionDateLink{
+			Date:   item.Date,
+			Active: ed != nil && item.Date == ed.Date,
+			URL:    buildEditionURL("/editions/"+item.Date, selectedTopic, selectedFilter),
+		})
+	}
+
 	if ed != nil {
+		topicPills = buildTopicPills(ed.Stories, basePath, selectedTopic, selectedFilter)
 		idxByTopic := make(map[string]int)
 		for _, st := range ed.Stories {
-			topic := st.PrimaryTopic
-			if topic == "" {
-				topic = "General"
+			topic := normalizeTopic(st.PrimaryTopic)
+			if !topicMatchesBranch(topic, selectedTopic) {
+				continue
+			}
+			topicMatchCount++
+			if st.ReadAt == nil {
+				unreadCount++
+			}
+			if st.Saved {
+				savedCount++
+			}
+			if selectedFilter == "unread" && st.ReadAt != nil {
+				continue
+			}
+			if selectedFilter == "saved" && !st.Saved {
+				continue
 			}
 			idx, ok := idxByTopic[topic]
 			if !ok {
@@ -250,14 +313,36 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 
 	data := struct {
 		baseView
-		Edition  *store.Edition
-		Editions []store.Edition
-		Groups   []topicGroup
+		Edition         *store.Edition
+		EditionDates    []editionDateLink
+		Groups          []topicGroup
+		TopicPills      []topicPill
+		SelectedTopic   string
+		SelectedFilter  string
+		TopicMatchCount int
+		UnreadCount     int
+		SavedCount      int
+		AllFilterURL    string
+		UnreadFilterURL string
+		SavedFilterURL  string
+		ClearFilterURL  string
+		CurrentURL      string
 	}{
-		baseView: s.buildBaseView(r.Context(), title, "edition", statusMessages[r.URL.Query().Get("status")]),
-		Edition:  ed,
-		Editions: editions,
-		Groups:   groups,
+		baseView:        s.buildBaseView(r.Context(), title, "edition", statusMessages[r.URL.Query().Get("status")]),
+		Edition:         ed,
+		EditionDates:    dateLinks,
+		Groups:          groups,
+		TopicPills:      topicPills,
+		SelectedTopic:   selectedTopic,
+		SelectedFilter:  selectedFilter,
+		TopicMatchCount: topicMatchCount,
+		UnreadCount:     unreadCount,
+		SavedCount:      savedCount,
+		AllFilterURL:    buildEditionURL(basePath, selectedTopic, ""),
+		UnreadFilterURL: buildEditionURL(basePath, selectedTopic, "unread"),
+		SavedFilterURL:  buildEditionURL(basePath, selectedTopic, "saved"),
+		ClearFilterURL:  basePath,
+		CurrentURL:      buildEditionURL(basePath, selectedTopic, selectedFilter),
 	}
 	s.render(w, "edition.html", data)
 }
@@ -289,16 +374,151 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		paras = []string{st.BriefSummary}
 	}
 
+	storyURL := fmt.Sprintf("/stories/%d", st.ID)
 	data := struct {
 		baseView
 		Story      *store.Story
 		Paragraphs []string
+		CurrentURL string
+		TopicURL   string
 	}{
 		baseView:   s.buildBaseView(r.Context(), st.Title, "edition", ""),
 		Story:      st,
 		Paragraphs: paras,
+		CurrentURL: storyURL,
+		TopicURL:   buildEditionURL("/editions/"+st.EditionDate, normalizeTopic(st.PrimaryTopic), ""),
 	}
 	s.render(w, "story.html", data)
+}
+
+func (s *Server) handleSetStoryRead(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	read, ok := parseBoolFormValue(r.FormValue("read"))
+	if !ok {
+		http.Error(w, "read must be 0 or 1", http.StatusBadRequest)
+		return
+	}
+	found, err := s.Store.SetStoryRead(r.Context(), id, read)
+	if err != nil {
+		s.internalError(w, "set story read", err)
+		return
+	}
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	target := safeRedirectTarget(r.FormValue("return_to"), fmt.Sprintf("/stories/%d", id))
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+func (s *Server) handleSetStorySaved(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	saved, ok := parseBoolFormValue(r.FormValue("saved"))
+	if !ok {
+		http.Error(w, "saved must be 0 or 1", http.StatusBadRequest)
+		return
+	}
+	found, err := s.Store.SetStorySaved(r.Context(), id, saved)
+	if err != nil {
+		s.internalError(w, "set story saved", err)
+		return
+	}
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	target := safeRedirectTarget(r.FormValue("return_to"), fmt.Sprintf("/stories/%d", id))
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
+	savedOnly := r.URL.Query().Get("saved") == "1" || strings.EqualFold(r.URL.Query().Get("saved"), "true")
+	hasCriteria := query != "" || topic != "" || savedOnly
+
+	interests, _ := s.Store.ListInterestsFlat(r.Context(), false)
+	topicOptions := make([]string, 0, len(interests)+1)
+	seenTopic := make(map[string]struct{}, len(interests)+1)
+	for _, it := range interests {
+		if _, ok := seenTopic[it.Path]; !ok {
+			seenTopic[it.Path] = struct{}{}
+			topicOptions = append(topicOptions, it.Path)
+		}
+	}
+	if topic != "" {
+		if _, ok := seenTopic[topic]; !ok {
+			topicOptions = append(topicOptions, topic)
+		}
+	}
+
+	var results []searchResultView
+	if hasCriteria {
+		rawResults, err := s.Store.SearchStories(r.Context(), store.SearchOptions{
+			Query:     query,
+			Topic:     topic,
+			SavedOnly: savedOnly,
+			Limit:     50,
+		})
+		if err != nil {
+			s.internalError(w, "search stories", err)
+			return
+		}
+		results = make([]searchResultView, 0, len(rawResults))
+		for _, res := range rawResults {
+			results = append(results, searchResultView{
+				Story:        res.Story,
+				SnippetParts: splitSnippetParts(res.Snippet),
+				TopicURL:     buildEditionURL("/editions/"+res.Story.EditionDate, normalizeTopic(res.Story.PrimaryTopic), ""),
+			})
+		}
+	}
+
+	pageTitle := "Search Archive"
+	if query != "" {
+		pageTitle = fmt.Sprintf("Search: %s", query)
+	} else if savedOnly {
+		pageTitle = "Saved Stories"
+	}
+
+	data := struct {
+		baseView
+		Query        string
+		Topic        string
+		SavedOnly    bool
+		HasCriteria  bool
+		Results      []searchResultView
+		TopicOptions []string
+		CurrentURL   string
+	}{
+		baseView:     s.buildBaseView(r.Context(), pageTitle, "search", ""),
+		Query:        query,
+		Topic:        topic,
+		SavedOnly:    savedOnly,
+		HasCriteria:  hasCriteria,
+		Results:      results,
+		TopicOptions: topicOptions,
+		CurrentURL:   buildSearchURL(query, topic, savedOnly),
+	}
+	s.render(w, "search.html", data)
 }
 
 func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
@@ -508,4 +728,174 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+func normalizeTopic(topic string) string {
+	topic = strings.TrimSpace(topic)
+	if topic == "" {
+		return "General"
+	}
+	return topic
+}
+
+func normalizeEditionFilter(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "unread":
+		return "unread"
+	case "saved":
+		return "saved"
+	default:
+		return ""
+	}
+}
+
+func topicMatchesBranch(topic, branch string) bool {
+	if branch == "" {
+		return true
+	}
+	return topic == branch || strings.HasPrefix(topic, branch+" > ")
+}
+
+func buildTopicPills(stories []store.Story, basePath, selectedTopic, selectedFilter string) []topicPill {
+	if len(stories) == 0 {
+		return nil
+	}
+	counts := make(map[string]int)
+	for _, st := range stories {
+		topic := normalizeTopic(st.PrimaryTopic)
+		parts := strings.Split(topic, " > ")
+		prefix := ""
+		for i, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if i == 0 || prefix == "" {
+				prefix = part
+			} else {
+				prefix += " > " + part
+			}
+			counts[prefix]++
+		}
+	}
+
+	paths := make([]string, 0, len(counts))
+	for p := range counts {
+		paths = append(paths, p)
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		li := strings.ToLower(paths[i])
+		lj := strings.ToLower(paths[j])
+		if li != lj {
+			return li < lj
+		}
+		return paths[i] < paths[j]
+	})
+
+	pills := make([]topicPill, 0, 1+len(paths))
+	pills = append(pills, topicPill{
+		Path:   "",
+		Label:  "All",
+		Count:  len(stories),
+		Active: selectedTopic == "",
+		URL:    buildEditionURL(basePath, "", selectedFilter),
+	})
+	for _, p := range paths {
+		pills = append(pills, topicPill{
+			Path:   p,
+			Label:  p,
+			Count:  counts[p],
+			Active: selectedTopic == p,
+			URL:    buildEditionURL(basePath, p, selectedFilter),
+		})
+	}
+	return pills
+}
+
+func buildEditionURL(basePath, topic, filter string) string {
+	q := url.Values{}
+	if topic != "" {
+		q.Set("topic", topic)
+	}
+	if filter != "" {
+		q.Set("filter", filter)
+	}
+	if encoded := q.Encode(); encoded != "" {
+		return basePath + "?" + encoded
+	}
+	return basePath
+}
+
+func buildSearchURL(query, topic string, savedOnly bool) string {
+	q := url.Values{}
+	if query != "" {
+		q.Set("q", query)
+	}
+	if topic != "" {
+		q.Set("topic", topic)
+	}
+	if savedOnly {
+		q.Set("saved", "1")
+	}
+	if encoded := q.Encode(); encoded != "" {
+		return "/search?" + encoded
+	}
+	return "/search"
+}
+
+func parseBoolFormValue(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true":
+		return true, true
+	case "0", "false":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func safeRedirectTarget(raw, fallback string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, "/\\") {
+		return fallback
+	}
+	if strings.ContainsAny(raw, "\r\n\x00\\") {
+		return fallback
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" {
+		return fallback
+	}
+	return u.RequestURI()
+}
+
+func splitSnippetParts(raw string) []snippetPart {
+	if raw == "" {
+		return nil
+	}
+	var parts []snippetPart
+	rest := raw
+	for len(rest) > 0 {
+		start := strings.Index(rest, store.FTSSnippetStart)
+		if start < 0 {
+			parts = append(parts, snippetPart{Text: rest})
+			break
+		}
+		if start > 0 {
+			parts = append(parts, snippetPart{Text: rest[:start]})
+		}
+		rest = rest[start+len(store.FTSSnippetStart):]
+		end := strings.Index(rest, store.FTSSnippetEnd)
+		if end < 0 {
+			if rest != "" {
+				parts = append(parts, snippetPart{Text: rest, Match: true})
+			}
+			break
+		}
+		if end > 0 {
+			parts = append(parts, snippetPart{Text: rest[:end], Match: true})
+		}
+		rest = rest[end+len(store.FTSSnippetEnd):]
+	}
+	return parts
 }

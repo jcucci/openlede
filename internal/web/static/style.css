@@ -10,6 +10,12 @@
   --badge-open-fg: #1b5e36;
   --badge-update-bg: #fef3dc;
   --badge-update-fg: #8a5300;
+  --badge-saved-bg: #efe8fb;
+  --badge-saved-fg: #5b2e91;
+  --badge-read-bg: #eceae4;
+  --badge-read-fg: #5f5b52;
+  --mark-bg: #fff0a6;
+  --mark-fg: #1b1a17;
   --danger: #9f2d2d;
 }
 
@@ -26,6 +32,12 @@
     --badge-open-fg: #7fd4a1;
     --badge-update-bg: #382b14;
     --badge-update-fg: #f3c16c;
+    --badge-saved-bg: #2c2140;
+    --badge-saved-fg: #cbb2f5;
+    --badge-read-bg: #2a2a26;
+    --badge-read-fg: #a6a196;
+    --mark-bg: #5a4a12;
+    --mark-fg: #fff4c2;
     --danger: #e07070;
   }
 }
@@ -140,6 +152,20 @@ nav.main-nav a.active {
 }
 .btn-primary:hover { opacity: 0.9; color: #fff; }
 .btn-danger { color: var(--danger); }
+.btn-sm {
+  padding: 0.2rem 0.55rem;
+  font-size: 0.78rem;
+}
+.btn-saved {
+  border-color: var(--badge-saved-fg);
+  background: var(--badge-saved-bg);
+  color: var(--badge-saved-fg);
+}
+.btn-saved:hover {
+  border-color: var(--badge-saved-fg);
+  color: var(--badge-saved-fg);
+  opacity: 0.9;
+}
 
 .edition-bar {
   display: flex;
@@ -193,6 +219,67 @@ nav.main-nav a.active {
   vertical-align: middle;
 }
 
+.pill.saved-badge {
+  background: var(--badge-saved-bg);
+  color: var(--badge-saved-fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+
+.pill.read-badge {
+  background: var(--badge-read-bg);
+  color: var(--badge-read-fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+
+.pill-count {
+  opacity: 0.75;
+  font-size: 0.72rem;
+  margin-left: 0.15rem;
+}
+
+.filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.75rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 1.5rem;
+}
+
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.filter-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  min-width: 3.8rem;
+}
+
+.pill-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
 .topic-section {
   margin-bottom: 2.25rem;
 }
@@ -207,12 +294,25 @@ nav.main-nav a.active {
   margin: 0 0 1rem;
 }
 
+.topic-link {
+  color: inherit;
+  text-decoration: none;
+}
+.topic-link:hover { text-decoration: underline; }
+
 .story-card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 1.15rem 1.25rem;
   margin-bottom: 1rem;
+}
+
+.story-card.is-read {
+  opacity: 0.78;
+}
+.story-card.is-read:hover {
+  opacity: 1;
 }
 
 .story-title {
@@ -249,6 +349,76 @@ nav.main-nav a.active {
 }
 
 .story-meta a:hover { text-decoration: underline; }
+
+.story-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-left: auto;
+}
+
+.story-detail-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1.1rem;
+}
+
+.search-controls {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 0.85rem;
+}
+
+@media (max-width: 600px) {
+  .search-controls {
+    grid-template-columns: 1fr;
+  }
+}
+
+.search-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.85rem;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--text);
+  margin: 0;
+  cursor: pointer;
+}
+
+.search-buttons {
+  display: inline-flex;
+  gap: 0.5rem;
+}
+
+.search-summary {
+  font-size: 0.88rem;
+  margin: 0 0 0.9rem;
+}
+
+.result-meta-top {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+
+mark {
+  background: var(--mark-bg);
+  color: var(--mark-fg);
+  padding: 0 0.15rem;
+  border-radius: 3px;
+}
 
 .detail-body p {
   margin: 0 0 1rem;
@@ -300,6 +470,7 @@ label {
 }
 
 input[type="text"],
+input[type="search"],
 input[type="url"],
 input[type="number"],
 select {
