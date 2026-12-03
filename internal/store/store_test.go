@@ -357,6 +357,35 @@ func TestMigrateLegacyStoriesTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacySchema := `
+CREATE TABLE sources (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	url TEXT NOT NULL UNIQUE,
+	kind TEXT NOT NULL DEFAULT 'auto',
+	license TEXT NOT NULL DEFAULT '',
+	allow_full_copy INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_fetched_at TEXT,
+	created_at TEXT NOT NULL
+);
+CREATE TABLE articles (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+	canonical_url TEXT NOT NULL UNIQUE,
+	original_url TEXT NOT NULL,
+	title TEXT NOT NULL,
+	author TEXT NOT NULL DEFAULT '',
+	published_at TEXT NOT NULL,
+	excerpt TEXT NOT NULL DEFAULT '',
+	full_text TEXT NOT NULL DEFAULT '',
+	license TEXT NOT NULL DEFAULT '',
+	allow_copy INTEGER NOT NULL DEFAULT 0,
+	paywall_status TEXT NOT NULL DEFAULT 'free',
+	content_hash TEXT NOT NULL,
+	matched_topics_json TEXT NOT NULL DEFAULT '[]',
+	relevance_score REAL NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
 CREATE TABLE editions (
 	edition_date TEXT PRIMARY KEY,
 	generated_at TEXT NOT NULL,
@@ -375,10 +404,22 @@ CREATE TABLE stories (
 	provider TEXT NOT NULL DEFAULT 'extractive',
 	created_at TEXT NOT NULL
 );
+CREATE TABLE story_articles (
+	story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+	article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+	PRIMARY KEY (story_id, article_id)
+);
+INSERT INTO sources (id, name, url, created_at)
+VALUES (1, 'Legacy Wire', 'https://legacy.example/rss.xml', '2026-11-28T07:00:00Z');
+INSERT INTO articles (id, source_id, canonical_url, original_url, title, published_at, content_hash, created_at)
+VALUES (10, 1, 'https://legacy.example/linked-article', 'https://legacy.example/linked-article', 'Linked Legacy Article', '2026-11-28T07:30:00Z', 'legacyhash', '2026-11-28T07:30:00Z');
 INSERT INTO editions (edition_date, generated_at, story_count, article_count, intro_note)
-VALUES ('2026-11-28', '2026-11-28T08:00:00Z', 1, 1, 'legacy');
-INSERT INTO stories (edition_date, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at)
-VALUES ('2026-11-28', 'Sports', 'Legacy Story', 'Legacy brief', 'Legacy detail', 3.0, 'extractive', '2026-11-28T08:00:00Z');
+VALUES ('2026-11-28', '2026-11-28T08:00:00Z', 2, 1, 'legacy');
+INSERT INTO stories (id, edition_date, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at)
+VALUES
+	(1, '2026-11-28', 'Sports', 'Legacy Story', 'Legacy brief', 'Legacy detail', 4.0, 'extractive', '2026-11-28T08:00:00Z'),
+	(2, '2026-11-28', 'Technology', 'Linked Legacy Story', 'Linked brief', 'Linked detail', 3.0, 'extractive', '2026-11-28T08:00:00Z');
+INSERT INTO story_articles (story_id, article_id) VALUES (2, 10);
 `
 	if _, err := rawDB.Exec(legacySchema); err != nil {
 		rawDB.Close()
@@ -418,19 +459,54 @@ VALUES ('2026-11-28', 'Sports', 'Legacy Story', 'Legacy brief', 'Legacy detail',
 	defer st.Close()
 
 	ed, err := st.GetEdition(context.Background(), "2026-11-28")
-	if err != nil || ed == nil || len(ed.Stories) != 1 {
-		t.Fatalf("expected migrated legacy edition readable, got ed=%+v err=%v", ed, err)
+	if err != nil || ed == nil || len(ed.Stories) != 2 {
+		t.Fatalf("expected 2 migrated legacy stories readable, got ed=%+v err=%v", ed, err)
 	}
 	if ed.Stories[0].IsUpdate || ed.Stories[0].ClusterSignature != "" {
 		t.Errorf("expected default values on migrated legacy story, got %+v", ed.Stories[0])
 	}
-	// Verify legacy story was backfilled into published_stories for cross-day lookups.
+	if ed.Stories[0].ClusterKey != "legacy:1" {
+		t.Errorf("expected unlinked legacy story cluster_key=legacy:1, got %q", ed.Stories[0].ClusterKey)
+	}
+	wantLinkedKey := ClusterKeyFromURLs([]string{"https://legacy.example/linked-article"})
+	if ed.Stories[1].ClusterKey != wantLinkedKey {
+		t.Errorf("expected linked legacy story cluster_key=%q, got %q", wantLinkedKey, ed.Stories[1].ClusterKey)
+	}
+	if ed.Stories[1].SummaryInputHash != "" {
+		t.Errorf("expected empty summary_input_hash on legacy row, got %q", ed.Stories[1].SummaryInputHash)
+	}
+	// Verify legacy stories were backfilled into published_stories for cross-day lookups.
 	priors, err := st.ListPriorStories(context.Background(), "", "2026-11-29")
 	if err != nil {
 		t.Fatalf("ListPriorStories after legacy migration failed: %v", err)
 	}
-	if len(priors) != 1 || priors[0].Title != "Legacy Story" {
-		t.Errorf("expected backfilled legacy story in published_stories, got %+v", priors)
+	if len(priors) != 2 {
+		t.Errorf("expected 2 backfilled legacy stories in published_stories, got %+v", priors)
+	}
+
+	// Verify re-saving the migrated linked story preserves its original ID (2).
+	if err := st.SaveEdition(context.Background(), Edition{
+		Date: "2026-11-28", GeneratedAt: time.Now().UTC(), StoryCount: 1, ArticleCount: 1,
+		Stories: []Story{{
+			ClusterKey:       wantLinkedKey,
+			SummaryInputHash: "hash-after-upgrade",
+			PrimaryTopic:     "Technology",
+			Title:            "Linked Legacy Story Refreshed",
+			BriefSummary:     "Refreshed brief",
+			DetailedSummary:  "Refreshed detail",
+			Score:            4.5,
+			Provider:         "extractive",
+			Articles:         []Article{{ID: 10, CanonicalURL: "https://legacy.example/linked-article"}},
+		}},
+	}); err != nil {
+		t.Fatalf("SaveEdition after migration failed: %v", err)
+	}
+	refreshed, err := st.GetEdition(context.Background(), "2026-11-28")
+	if err != nil || refreshed == nil || len(refreshed.Stories) != 1 {
+		t.Fatalf("expected 1 story after refresh, got %+v err=%v", refreshed, err)
+	}
+	if refreshed.Stories[0].ID != 2 {
+		t.Errorf("expected migrated story ID 2 preserved on refresh, got %d", refreshed.Stories[0].ID)
 	}
 }
 
@@ -570,5 +646,355 @@ func TestPriorPublishedArticleRefsQueryPlanUsesBoundedIndexes(t *testing.T) {
 		if !strings.Contains(plan, idx) {
 			t.Errorf("expected query plan to use %s, got:\n%s", idx, plan)
 		}
+	}
+}
+
+func TestSaveEditionPreservesPermalinksAndUpdatesInPlace(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, Source{Name: "Wire", URL: "https://wire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	insertArt := func(slug, title, hash string) Article {
+		t.Helper()
+		u := "https://wire.example/" + slug
+		id, err := st.UpsertArticle(ctx, Article{
+			SourceID:       srcID,
+			CanonicalURL:   u,
+			OriginalURL:    u,
+			Title:          title,
+			PublishedAt:    now,
+			PaywallStatus:  "free",
+			ContentHash:    hash,
+			RelevanceScore: 4.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Article{ID: id, CanonicalURL: u, OriginalURL: u, Title: title, ContentHash: hash}
+	}
+
+	artA1 := insertArt("a1", "Story A initial", "hash-a1")
+	artA2 := insertArt("a2", "Story A corroboration", "hash-a2")
+	artB1 := insertArt("b1", "Story B initial", "hash-b1")
+	artC1 := insertArt("c1", "Story C new", "hash-c1")
+
+	keyA1 := ClusterKeyFromArticles([]Article{artA1})
+	keyA12 := ClusterKeyFromArticles([]Article{artA1, artA2})
+	keyB1 := ClusterKeyFromArticles([]Article{artB1})
+	keyC1 := ClusterKeyFromArticles([]Article{artC1})
+
+	// Pass 1: initial edition with Story A and Story B.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now, StoryCount: 2, ArticleCount: 2,
+		Stories: []Story{
+			{
+				ClusterKey:       keyA1,
+				SummaryInputHash: "in-a1",
+				PrimaryTopic:     "Sports",
+				Title:            "Story A v1",
+				BriefSummary:     "Brief A v1",
+				DetailedSummary:  "Detail A v1",
+				Score:            5.0,
+				Provider:         "ollama:llama3.2",
+				Articles:         []Article{artA1},
+			},
+			{
+				ClusterKey:       keyB1,
+				SummaryInputHash: "in-b1",
+				PrimaryTopic:     "Tech",
+				Title:            "Story B v1",
+				BriefSummary:     "Brief B v1",
+				DetailedSummary:  "Detail B v1",
+				Score:            4.0,
+				Provider:         "ollama:llama3.2",
+				Articles:         []Article{artB1},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition pass 1: %v", err)
+	}
+
+	ed1, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed1 == nil || len(ed1.Stories) != 2 {
+		t.Fatalf("GetEdition pass 1 failed: ed=%+v err=%v", ed1, err)
+	}
+	idA := ed1.Stories[0].ID
+	createdA := ed1.Stories[0].CreatedAt
+	idB := ed1.Stories[1].ID
+
+	// Pass 2: unchanged stories must keep exact IDs and CreatedAt.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now.Add(time.Hour), StoryCount: 2, ArticleCount: 2,
+		Stories: []Story{
+			{
+				ClusterKey:       keyA1,
+				SummaryInputHash: "in-a1",
+				PrimaryTopic:     "Sports",
+				Title:            "Story A v1",
+				BriefSummary:     "Brief A v1",
+				DetailedSummary:  "Detail A v1",
+				Score:            5.0,
+				Provider:         "ollama:llama3.2",
+				Articles:         []Article{artA1},
+			},
+			{
+				ClusterKey:       keyB1,
+				SummaryInputHash: "in-b1",
+				PrimaryTopic:     "Tech",
+				Title:            "Story B v1",
+				BriefSummary:     "Brief B v1",
+				DetailedSummary:  "Detail B v1",
+				Score:            4.0,
+				Provider:         "ollama:llama3.2",
+				Articles:         []Article{artB1},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition pass 2: %v", err)
+	}
+
+	gotA, err := st.GetStory(ctx, idA)
+	if err != nil || gotA == nil || gotA.ID != idA || !gotA.CreatedAt.Equal(createdA) {
+		t.Fatalf("expected Story A ID=%d and CreatedAt preserved, got %+v err=%v", idA, gotA, err)
+	}
+	if gotA.ClusterKey != keyA1 || gotA.SummaryInputHash != "in-a1" {
+		t.Errorf("expected cluster_key & summary_input_hash round-tripped, got key=%q hash=%q", gotA.ClusterKey, gotA.SummaryInputHash)
+	}
+	gotB, err := st.GetStory(ctx, idB)
+	if err != nil || gotB == nil || gotB.ID != idB {
+		t.Fatalf("expected Story B ID=%d preserved, got %+v err=%v", idB, gotB, err)
+	}
+
+	// Pass 3: Story A grows to [artA1, artA2], Story B is displaced, Story C is added.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now.Add(2 * time.Hour), StoryCount: 2, ArticleCount: 3,
+		Stories: []Story{
+			{
+				ClusterKey:       keyA12,
+				SummaryInputHash: "in-a12",
+				PrimaryTopic:     "Sports",
+				Title:            "Story A v2",
+				BriefSummary:     "Brief A v2",
+				DetailedSummary:  "Detail A v2",
+				Score:            6.0,
+				Provider:         "ollama:llama3.2",
+				Articles:         []Article{artA1, artA2},
+			},
+			{
+				ClusterKey:       keyC1,
+				SummaryInputHash: "in-c1",
+				PrimaryTopic:     "Science",
+				Title:            "Story C v1",
+				BriefSummary:     "Brief C v1",
+				DetailedSummary:  "Detail C v1",
+				Score:            4.5,
+				Provider:         "ollama:llama3.2",
+				Articles:         []Article{artC1},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition pass 3: %v", err)
+	}
+
+	gotA3, err := st.GetStory(ctx, idA)
+	if err != nil || gotA3 == nil {
+		t.Fatalf("expected growing Story A to preserve permalink ID=%d, got err=%v", idA, err)
+	}
+	if gotA3.ClusterKey != keyA12 || gotA3.SummaryInputHash != "in-a12" || gotA3.Title != "Story A v2" || len(gotA3.Articles) != 2 {
+		t.Errorf("expected growing Story A updated in place, got %+v", gotA3)
+	}
+	if goneB, err := st.GetStory(ctx, idB); err != nil || goneB != nil {
+		t.Errorf("expected displaced Story B (id=%d) removed from stories, got %+v err=%v", idB, goneB, err)
+	}
+
+	ed3, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed3 == nil || len(ed3.Stories) != 2 {
+		t.Fatalf("GetEdition pass 3 unexpected: %+v err=%v", ed3, err)
+	}
+	if ed3.Stories[1].ID == idA || ed3.Stories[1].ID == idB || ed3.Stories[1].ClusterKey != keyC1 {
+		t.Errorf("expected Story C to receive a distinct new ID, got %+v", ed3.Stories[1])
+	}
+
+	// Durable cross-day history must still retain displaced Story B and its article.
+	priorIDs, _, err := st.ListPriorPublishedArticleRefs(ctx, "2026-12-01", now.Add(-time.Hour), "2026-12-03")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := priorIDs[artB1.ID]; !ok {
+		t.Errorf("expected displaced artB1 preserved in published_articles")
+	}
+}
+
+func TestSaveEditionGlobalOverlapMatchingPreservesAllPermalinks(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, Source{Name: "Wire", URL: "https://wire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	insertArt := func(slug string) Article {
+		t.Helper()
+		u := "https://wire.example/" + slug
+		id, err := st.UpsertArticle(ctx, Article{
+			SourceID:       srcID,
+			CanonicalURL:   u,
+			OriginalURL:    u,
+			Title:          "Article " + slug,
+			PublishedAt:    now,
+			PaywallStatus:  "free",
+			ContentHash:    "hash-" + slug,
+			RelevanceScore: 4.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Article{ID: id, CanonicalURL: u, OriginalURL: u, Title: "Article " + slug, ContentHash: "hash-" + slug}
+	}
+
+	a := insertArt("a")
+	b := insertArt("b")
+	c := insertArt("c")
+	d := insertArt("d")
+
+	// Initial edition: ID 1 has {a,b,c}, ID 2 has {d}.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now, StoryCount: 2, ArticleCount: 4,
+		Stories: []Story{
+			{
+				ClusterKey:      ClusterKeyFromArticles([]Article{a, b, c}),
+				PrimaryTopic:    "Sports",
+				Title:           "Cluster ABC",
+				BriefSummary:    "Brief ABC",
+				DetailedSummary: "Detail ABC",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []Article{a, b, c},
+			},
+			{
+				ClusterKey:      ClusterKeyFromArticles([]Article{d}),
+				PrimaryTopic:    "Tech",
+				Title:           "Cluster D",
+				BriefSummary:    "Brief D",
+				DetailedSummary: "Detail D",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []Article{d},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition initial: %v", err)
+	}
+
+	ed1, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed1 == nil || len(ed1.Stories) != 2 {
+		t.Fatalf("GetEdition initial unexpected: %+v err=%v", ed1, err)
+	}
+	idABC := ed1.Stories[0].ID
+	idD := ed1.Stories[1].ID
+
+	// Reshuffled incoming clusters: {a,d} first, then {b,c}.
+	// Global matching must assign {a,d}->idD and {b,c}->idABC, preserving both IDs with total overlap 3.
+	keyAD := ClusterKeyFromArticles([]Article{a, d})
+	keyBC := ClusterKeyFromArticles([]Article{b, c})
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now.Add(time.Hour), StoryCount: 2, ArticleCount: 4,
+		Stories: []Story{
+			{
+				ClusterKey:      keyAD,
+				PrimaryTopic:    "Tech",
+				Title:           "Cluster AD",
+				BriefSummary:    "Brief AD",
+				DetailedSummary: "Detail AD",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []Article{a, d},
+			},
+			{
+				ClusterKey:      keyBC,
+				PrimaryTopic:    "Sports",
+				Title:           "Cluster BC",
+				BriefSummary:    "Brief BC",
+				DetailedSummary: "Detail BC",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []Article{b, c},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition reshuffled: %v", err)
+	}
+
+	gotABC, err := st.GetStory(ctx, idABC)
+	if err != nil || gotABC == nil {
+		t.Fatalf("expected idABC (%d) preserved, got err=%v", idABC, err)
+	}
+	if gotABC.ClusterKey != keyBC {
+		t.Errorf("expected idABC (%d) matched to {b,c} (%q), got %q", idABC, keyBC, gotABC.ClusterKey)
+	}
+
+	gotD, err := st.GetStory(ctx, idD)
+	if err != nil || gotD == nil {
+		t.Fatalf("expected idD (%d) preserved, got err=%v", idD, err)
+	}
+	if gotD.ClusterKey != keyAD {
+		t.Errorf("expected idD (%d) matched to {a,d} (%q), got %q", idD, keyAD, gotD.ClusterKey)
+	}
+
+	// Verify cardinality takes precedence over a single higher-weight greedy edge:
+	// Existing: idABC={b,c}, idD={a,d}. Incoming: {a,b,c} (overlap 2 with idABC, 1 with idD) and {b} (overlap 1 with idABC only).
+	// Augmenting path must assign {a,b,c}->idD and {b}->idABC so both surviving IDs are preserved.
+	keyABC := ClusterKeyFromArticles([]Article{a, b, c})
+	keyB := ClusterKeyFromArticles([]Article{b})
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now.Add(2 * time.Hour), StoryCount: 2, ArticleCount: 3,
+		Stories: []Story{
+			{
+				ClusterKey:      keyABC,
+				PrimaryTopic:    "Tech",
+				Title:           "Cluster ABC2",
+				BriefSummary:    "Brief ABC2",
+				DetailedSummary: "Detail ABC2",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []Article{a, b, c},
+			},
+			{
+				ClusterKey:      keyB,
+				PrimaryTopic:    "Sports",
+				Title:           "Cluster B",
+				BriefSummary:    "Brief B",
+				DetailedSummary: "Detail B",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []Article{b},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition cardinality precedence: %v", err)
+	}
+
+	gotB, err := st.GetStory(ctx, idABC)
+	if err != nil || gotB == nil || gotB.ClusterKey != keyB {
+		t.Errorf("expected idABC (%d) preserved for {b}, got %+v err=%v", idABC, gotB, err)
+	}
+	gotABC2, err := st.GetStory(ctx, idD)
+	if err != nil || gotABC2 == nil || gotABC2.ClusterKey != keyABC {
+		t.Errorf("expected idD (%d) preserved for {a,b,c}, got %+v err=%v", idD, gotABC2, err)
 	}
 }

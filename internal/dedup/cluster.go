@@ -13,6 +13,7 @@ const maxSignatureArticles = 5
 
 // Cluster groups multiple articles covering the same underlying news story.
 type Cluster struct {
+	Key                 string
 	PrimaryTopic        string
 	Score               float64
 	Articles            []store.Article
@@ -434,6 +435,7 @@ func buildClusterFromTokenized(items []tokenizedArticle, isUpdate bool, prevEdit
 		corroborationBonus = 1.0
 	}
 	return Cluster{
+		Key:                 store.ClusterKeyFromArticles(articles),
 		PrimaryTopic:        primaryTopic,
 		Score:               maxScore + corroborationBonus,
 		Articles:            articles,

@@ -2,13 +2,17 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +75,8 @@ type Article struct {
 type Story struct {
 	ID                  int64
 	EditionDate         string
+	ClusterKey          string
+	SummaryInputHash    string
 	PrimaryTopic        string
 	Title               string
 	BriefSummary        string
@@ -220,6 +226,8 @@ CREATE TABLE IF NOT EXISTS editions (
 CREATE TABLE IF NOT EXISTS stories (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	edition_date TEXT NOT NULL REFERENCES editions(edition_date) ON DELETE CASCADE,
+	cluster_key TEXT NOT NULL DEFAULT '',
+	summary_input_hash TEXT NOT NULL DEFAULT '',
 	primary_topic TEXT NOT NULL,
 	title TEXT NOT NULL,
 	brief_summary TEXT NOT NULL,
@@ -320,6 +328,8 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 		{"is_update", `ALTER TABLE stories ADD COLUMN is_update INTEGER NOT NULL DEFAULT 0`},
 		{"previous_edition_date", `ALTER TABLE stories ADD COLUMN previous_edition_date TEXT NOT NULL DEFAULT ''`},
 		{"cluster_signature", `ALTER TABLE stories ADD COLUMN cluster_signature TEXT NOT NULL DEFAULT ''`},
+		{"cluster_key", `ALTER TABLE stories ADD COLUMN cluster_key TEXT NOT NULL DEFAULT ''`},
+		{"summary_input_hash", `ALTER TABLE stories ADD COLUMN summary_input_hash TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, m := range migrations {
 		if _, ok := existing[m.column]; ok {
@@ -328,6 +338,13 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
 			return fmt.Errorf("add stories.%s: %w", m.column, err)
 		}
+	}
+
+	if err := backfillStoryClusterKeys(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_stories_edition_cluster ON stories(edition_date, cluster_key)`); err != nil {
+		return fmt.Errorf("create idx_stories_edition_cluster: %w", err)
 	}
 
 	var backfilled string
@@ -360,6 +377,145 @@ FROM stories`); err != nil {
 	}
 	committed = true
 	return nil
+}
+
+func backfillStoryClusterKeys(ctx context.Context, conn *sql.Conn) error {
+	type pendingStory struct {
+		id          int64
+		editionDate string
+	}
+
+	pendingRows, err := conn.QueryContext(ctx, `SELECT id, edition_date FROM stories WHERE cluster_key = '' ORDER BY id ASC`)
+	if err != nil {
+		return fmt.Errorf("query stories missing cluster_key: %w", err)
+	}
+	var pending []pendingStory
+	for pendingRows.Next() {
+		var p pendingStory
+		if err := pendingRows.Scan(&p.id, &p.editionDate); err != nil {
+			pendingRows.Close()
+			return fmt.Errorf("scan story missing cluster_key: %w", err)
+		}
+		pending = append(pending, p)
+	}
+	if err := pendingRows.Err(); err != nil {
+		pendingRows.Close()
+		return err
+	}
+	pendingRows.Close()
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	used := make(map[string]struct{})
+	existingRows, err := conn.QueryContext(ctx, `SELECT edition_date, cluster_key FROM stories WHERE cluster_key != ''`)
+	if err != nil {
+		return fmt.Errorf("query existing cluster_keys: %w", err)
+	}
+	for existingRows.Next() {
+		var edDate, key string
+		if err := existingRows.Scan(&edDate, &key); err != nil {
+			existingRows.Close()
+			return fmt.Errorf("scan existing cluster_key: %w", err)
+		}
+		used[edDate+"\x00"+key] = struct{}{}
+	}
+	if err := existingRows.Err(); err != nil {
+		existingRows.Close()
+		return err
+	}
+	existingRows.Close()
+
+	for _, p := range pending {
+		urlRows, err := conn.QueryContext(ctx, `
+SELECT a.canonical_url
+FROM story_articles sa
+JOIN articles a ON a.id = sa.article_id
+WHERE sa.story_id = ?`, p.id)
+		if err != nil {
+			return fmt.Errorf("query story %d articles for backfill: %w", p.id, err)
+		}
+		var urls []string
+		for urlRows.Next() {
+			var u string
+			if err := urlRows.Scan(&u); err != nil {
+				urlRows.Close()
+				return fmt.Errorf("scan story %d article url: %w", p.id, err)
+			}
+			urls = append(urls, u)
+		}
+		if err := urlRows.Err(); err != nil {
+			urlRows.Close()
+			return err
+		}
+		urlRows.Close()
+
+		key := ClusterKeyFromURLs(urls)
+		if key == "" {
+			key = fmt.Sprintf("legacy:%d", p.id)
+		}
+		if _, exists := used[p.editionDate+"\x00"+key]; exists {
+			key = fmt.Sprintf("legacy:%d", p.id)
+		}
+		used[p.editionDate+"\x00"+key] = struct{}{}
+
+		if _, err := conn.ExecContext(ctx, `UPDATE stories SET cluster_key = ? WHERE id = ?`, key, p.id); err != nil {
+			return fmt.Errorf("backfill cluster_key for story %d: %w", p.id, err)
+		}
+	}
+	return nil
+}
+
+// ClusterKeyFromURLs derives a deterministic SHA-256 hex key from a deduplicated, sorted set of URLs.
+func ClusterKeyFromURLs(urls []string) string {
+	if len(urls) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(urls))
+	unique := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		if _, ok := seen[u]; ok {
+			continue
+		}
+		seen[u] = struct{}{}
+		unique = append(unique, u)
+	}
+	if len(unique) == 0 {
+		return ""
+	}
+	sort.Strings(unique)
+	encoded, _ := json.Marshal(unique)
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+// ClusterKeyFromArticles derives a deterministic cluster key from the cluster's member articles.
+func ClusterKeyFromArticles(articles []Article) string {
+	if len(articles) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(articles))
+	for _, a := range articles {
+		id := strings.TrimSpace(a.CanonicalURL)
+		if id == "" {
+			id = strings.TrimSpace(a.OriginalURL)
+		}
+		if id == "" && a.ID > 0 {
+			id = fmt.Sprintf("article:%d", a.ID)
+		}
+		if id == "" {
+			id = strings.TrimSpace(a.Title)
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ClusterKeyFromURLs(ids)
 }
 
 // SeedFromConfig seeds initial sources and interests ONLY once per database (so deletions
@@ -847,6 +1003,15 @@ WHERE published_at < ?
 
 // --- Editions & Stories ---
 
+type existingEditionStory struct {
+	id          int64
+	clusterKey  string
+	articleIDs  map[int64]struct{}
+	articleURLs map[string]struct{}
+}
+
+// SaveEdition persists an edition snapshot while preserving stable story IDs for unchanged
+// and evolving same-day story clusters.
 func (s *Store) SaveEdition(ctx context.Context, ed Edition) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -854,9 +1019,6 @@ func (s *Store) SaveEdition(ctx context.Context, ed Edition) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM stories WHERE edition_date = ?`, ed.Date); err != nil {
-		return err
-	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO editions (edition_date, generated_at, story_count, article_count, intro_note)
 VALUES (?, ?, ?, ?, ?)
@@ -870,23 +1032,67 @@ ON CONFLICT(edition_date) DO UPDATE SET
 		return err
 	}
 
+	existing, err := loadExistingEditionStoriesTx(ctx, tx, ed.Date)
+	if err != nil {
+		return err
+	}
+
+	resolvedKeys, err := resolveIncomingClusterKeysTx(ctx, tx, ed.Stories)
+	if err != nil {
+		return err
+	}
+
+	matchedIDs, claimedIDs := matchStoriesToExisting(ed.Stories, resolvedKeys, existing)
+
+	if err := deleteUnclaimedStoriesTx(ctx, tx, ed.Date, claimedIDs); err != nil {
+		return err
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
-	for _, st := range ed.Stories {
-		res, err := tx.ExecContext(ctx, `
+	for i, st := range ed.Stories {
+		clusterKey := resolvedKeys[i]
+		storyID := matchedIDs[i]
+		if storyID > 0 {
+			if _, err := tx.ExecContext(ctx, `
+UPDATE stories
+SET cluster_key = ?,
+    summary_input_hash = ?,
+    primary_topic = ?,
+    title = ?,
+    brief_summary = ?,
+    detailed_summary = ?,
+    score = ?,
+    provider = ?,
+    is_update = ?,
+    previous_edition_date = ?,
+    cluster_signature = ?
+WHERE id = ?`,
+				clusterKey, st.SummaryInputHash, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
+				st.Score, st.Provider, boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, storyID,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM story_articles WHERE story_id = ?`, storyID); err != nil {
+				return err
+			}
+		} else {
+			res, err := tx.ExecContext(ctx, `
 INSERT INTO stories (
-	edition_date, primary_topic, title, brief_summary, detailed_summary,
+	edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
 	score, provider, is_update, previous_edition_date, cluster_signature, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
-			st.Score, st.Provider, boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, now,
-		)
-		if err != nil {
-			return err
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				ed.Date, clusterKey, st.SummaryInputHash, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
+				st.Score, st.Provider, boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, now,
+			)
+			if err != nil {
+				return err
+			}
+			storyID, err = res.LastInsertId()
+			if err != nil {
+				return err
+			}
 		}
-		storyID, err := res.LastInsertId()
-		if err != nil {
-			return err
-		}
+
 		// Record durable story signature history so same-day replacements never forget displaced stories.
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO published_stories (edition_date, primary_topic, title, brief_summary, cluster_signature, score)
@@ -917,6 +1123,360 @@ WHERE a.id = ?`,
 	}
 
 	return tx.Commit()
+}
+
+func loadExistingEditionStoriesTx(ctx context.Context, tx *sql.Tx, editionDate string) ([]existingEditionStory, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT id, cluster_key
+FROM stories
+WHERE edition_date = ?
+ORDER BY id ASC`, editionDate)
+	if err != nil {
+		return nil, err
+	}
+	var out []existingEditionStory
+	byID := make(map[int64]int)
+	for rows.Next() {
+		var es existingEditionStory
+		if err := rows.Scan(&es.id, &es.clusterKey); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		es.articleIDs = make(map[int64]struct{})
+		es.articleURLs = make(map[string]struct{})
+		byID[es.id] = len(out)
+		out = append(out, es)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(out) == 0 {
+		return nil, nil
+	}
+
+	artRows, err := tx.QueryContext(ctx, `
+SELECT sa.story_id, sa.article_id, a.canonical_url
+FROM story_articles sa
+JOIN stories s ON s.id = sa.story_id
+JOIN articles a ON a.id = sa.article_id
+WHERE s.edition_date = ?`, editionDate)
+	if err != nil {
+		return nil, err
+	}
+	for artRows.Next() {
+		var storyID, articleID int64
+		var canonicalURL string
+		if err := artRows.Scan(&storyID, &articleID, &canonicalURL); err != nil {
+			artRows.Close()
+			return nil, err
+		}
+		idx, ok := byID[storyID]
+		if !ok {
+			continue
+		}
+		out[idx].articleIDs[articleID] = struct{}{}
+		if u := strings.TrimSpace(canonicalURL); u != "" {
+			out[idx].articleURLs[u] = struct{}{}
+		}
+	}
+	if err := artRows.Err(); err != nil {
+		artRows.Close()
+		return nil, err
+	}
+	artRows.Close()
+
+	return out, nil
+}
+
+func resolveIncomingClusterKeysTx(ctx context.Context, tx *sql.Tx, stories []Story) ([]string, error) {
+	keys := make([]string, len(stories))
+	seen := make(map[string]struct{}, len(stories))
+	for i, st := range stories {
+		key := strings.TrimSpace(st.ClusterKey)
+		explicit := key != ""
+		if !explicit {
+			var err error
+			key, err = deriveStoryClusterKeyTx(ctx, tx, st)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if _, dup := seen[key]; dup {
+			if explicit {
+				return nil, fmt.Errorf("duplicate cluster_key %q in edition", key)
+			}
+			// Disambiguate synthetic fallback keys (e.g. empty-article fixtures with duplicate titles).
+			for n := 2; ; n++ {
+				cand := fmt.Sprintf("%s#%d", key, n)
+				if _, exists := seen[cand]; !exists {
+					key = cand
+					break
+				}
+			}
+		}
+		seen[key] = struct{}{}
+		keys[i] = key
+	}
+	return keys, nil
+}
+
+func deriveStoryClusterKeyTx(ctx context.Context, tx *sql.Tx, st Story) (string, error) {
+	ids := make([]string, 0, len(st.Articles))
+	for _, art := range st.Articles {
+		id := strings.TrimSpace(art.CanonicalURL)
+		if id == "" && art.ID > 0 {
+			var canonicalURL string
+			err := tx.QueryRowContext(ctx, `SELECT canonical_url FROM articles WHERE id = ?`, art.ID).Scan(&canonicalURL)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return "", err
+			}
+			id = strings.TrimSpace(canonicalURL)
+		}
+		if id == "" {
+			id = strings.TrimSpace(art.OriginalURL)
+		}
+		if id == "" && art.ID > 0 {
+			id = fmt.Sprintf("article:%d", art.ID)
+		}
+		if id == "" {
+			id = strings.TrimSpace(art.Title)
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if key := ClusterKeyFromURLs(ids); key != "" {
+		return key, nil
+	}
+	sum := sha256.Sum256([]byte("title:" + strings.TrimSpace(st.Title)))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func matchStoriesToExisting(incoming []Story, resolvedKeys []string, existing []existingEditionStory) ([]int64, []int64) {
+	matchedIDs := make([]int64, len(incoming))
+	if len(incoming) == 0 || len(existing) == 0 {
+		return matchedIDs, nil
+	}
+
+	claimed := make(map[int64]bool, len(existing))
+	existingByKey := make(map[string]int64, len(existing))
+	for _, ex := range existing {
+		if ex.clusterKey != "" {
+			existingByKey[ex.clusterKey] = ex.id
+		}
+	}
+
+	// Pass 1: exact (edition_date, cluster_key) match.
+	for i, key := range resolvedKeys {
+		if exID, ok := existingByKey[key]; ok && !claimed[exID] {
+			matchedIDs[i] = exID
+			claimed[exID] = true
+		}
+	}
+
+	// Pass 2: match remaining incoming stories to unclaimed existing stories globally
+	// via min-cost max-flow, prioritizing maximum retention of existing story IDs,
+	// then maximum total article overlap, then lowest existing story ID.
+	var remIn []int
+	for i, st := range incoming {
+		if matchedIDs[i] == 0 && len(st.Articles) > 0 {
+			remIn = append(remIn, i)
+		}
+	}
+	var remEx []int
+	for j, ex := range existing {
+		if !claimed[ex.id] {
+			remEx = append(remEx, j)
+		}
+	}
+	if len(remIn) > 0 && len(remEx) > 0 {
+		overlaps := make([][]int, len(remIn))
+		hasEdge := false
+		for i, inIdx := range remIn {
+			row := make([]int, len(remEx))
+			for j, exIdx := range remEx {
+				if ov := countArticleOverlap(incoming[inIdx].Articles, existing[exIdx]); ov > 0 {
+					row[j] = ov
+					hasEdge = true
+				}
+			}
+			overlaps[i] = row
+		}
+		if hasEdge {
+			for i, matchJ := range maxCardinalityMaxOverlapMatch(overlaps) {
+				if matchJ < 0 {
+					continue
+				}
+				exID := existing[remEx[matchJ]].id
+				matchedIDs[remIn[i]] = exID
+				claimed[exID] = true
+			}
+		}
+	}
+
+	claimedIDs := make([]int64, 0, len(claimed))
+	for id := range claimed {
+		claimedIDs = append(claimedIDs, id)
+	}
+	return matchedIDs, claimedIDs
+}
+
+type flowEdge struct {
+	to   int
+	rev  int
+	cap  int
+	cost int64
+}
+
+// maxCardinalityMaxOverlapMatch finds a 1-to-1 matching over positive entries in overlaps[i][j]
+// that maximizes the number of matched pairs first, total overlap second, and prefers smaller j on ties.
+// Returns slice of length len(overlaps) where result[i] is the matched column index or -1.
+func maxCardinalityMaxOverlapMatch(overlaps [][]int) []int {
+	n := len(overlaps)
+	if n == 0 {
+		return nil
+	}
+	m := len(overlaps[0])
+	res := make([]int, n)
+	for i := range res {
+		res[i] = -1
+	}
+	if m == 0 {
+		return res
+	}
+
+	src := 0
+	inOffset := 1
+	exOffset := 1 + n
+	sink := 1 + n + m
+	nodeCount := sink + 1
+
+	graph := make([][]flowEdge, nodeCount)
+	addEdge := func(from, to, capacity int, cost int64) {
+		fwdIdx := len(graph[from])
+		revIdx := len(graph[to])
+		graph[from] = append(graph[from], flowEdge{to: to, rev: revIdx, cap: capacity, cost: cost})
+		graph[to] = append(graph[to], flowEdge{to: from, rev: fwdIdx, cap: 0, cost: -cost})
+	}
+
+	// Ensure deterministic lowest-index tie-breaker sum (< m*m) can never outweigh a +1 overlap gain.
+	tieScale := int64(m)*int64(m) + 1
+	for i := 0; i < n; i++ {
+		addEdge(src, inOffset+i, 1, 0)
+		for j := 0; j < m; j++ {
+			if ov := overlaps[i][j]; ov > 0 {
+				cost := -int64(ov)*tieScale + int64(j)
+				addEdge(inOffset+i, exOffset+j, 1, cost)
+			}
+		}
+	}
+	for j := 0; j < m; j++ {
+		addEdge(exOffset+j, sink, 1, 0)
+	}
+
+	dist := make([]int64, nodeCount)
+	prevNode := make([]int, nodeCount)
+	prevEdge := make([]int, nodeCount)
+	inQueue := make([]bool, nodeCount)
+
+	for {
+		for i := range dist {
+			dist[i] = math.MaxInt64
+			prevNode[i] = -1
+			prevEdge[i] = -1
+			inQueue[i] = false
+		}
+		dist[src] = 0
+		queue := []int{src}
+		inQueue[src] = true
+
+		for head := 0; head < len(queue); head++ {
+			u := queue[head]
+			inQueue[u] = false
+			for ei, e := range graph[u] {
+				if e.cap <= 0 {
+					continue
+				}
+				if nd := dist[u] + e.cost; nd < dist[e.to] {
+					dist[e.to] = nd
+					prevNode[e.to] = u
+					prevEdge[e.to] = ei
+					if !inQueue[e.to] {
+						queue = append(queue, e.to)
+						inQueue[e.to] = true
+					}
+				}
+			}
+		}
+		if prevNode[sink] == -1 {
+			break
+		}
+
+		for v := sink; v != src; v = prevNode[v] {
+			u := prevNode[v]
+			ei := prevEdge[v]
+			graph[u][ei].cap--
+			rev := graph[u][ei].rev
+			graph[v][rev].cap++
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		for _, e := range graph[inOffset+i] {
+			if e.to >= exOffset && e.to < sink && e.cap == 0 {
+				res[i] = e.to - exOffset
+				break
+			}
+		}
+	}
+	return res
+}
+
+func countArticleOverlap(articles []Article, ex existingEditionStory) int {
+	overlap := 0
+	seenIDs := make(map[int64]struct{}, len(articles))
+	seenURLs := make(map[string]struct{}, len(articles))
+	for _, art := range articles {
+		if art.ID > 0 {
+			if _, dup := seenIDs[art.ID]; dup {
+				continue
+			}
+			seenIDs[art.ID] = struct{}{}
+			if _, ok := ex.articleIDs[art.ID]; ok {
+				overlap++
+				continue
+			}
+		}
+		if u := strings.TrimSpace(art.CanonicalURL); u != "" {
+			if _, dup := seenURLs[u]; dup {
+				continue
+			}
+			seenURLs[u] = struct{}{}
+			if _, ok := ex.articleURLs[u]; ok {
+				overlap++
+			}
+		}
+	}
+	return overlap
+}
+
+func deleteUnclaimedStoriesTx(ctx context.Context, tx *sql.Tx, editionDate string, claimedIDs []int64) error {
+	if len(claimedIDs) == 0 {
+		_, err := tx.ExecContext(ctx, `DELETE FROM stories WHERE edition_date = ?`, editionDate)
+		return err
+	}
+	placeholders := strings.Repeat("?,", len(claimedIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, 1+len(claimedIDs))
+	args = append(args, editionDate)
+	for _, id := range claimedIDs {
+		args = append(args, id)
+	}
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM stories WHERE edition_date = ? AND id NOT IN (%s)`, placeholders), args...)
+	return err
 }
 
 func (s *Store) ListEditions(ctx context.Context, limit int) ([]Edition, error) {
@@ -968,7 +1528,7 @@ FROM editions WHERE edition_date = ?`, date).Scan(&ed.Date, &gen, &ed.StoryCount
 	ed.GeneratedAt, _ = time.Parse(time.RFC3339, gen)
 
 	rows, err := tx.QueryContext(ctx, `
-SELECT id, edition_date, primary_topic, title, brief_summary, detailed_summary,
+SELECT id, edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
        score, provider, is_update, previous_edition_date, cluster_signature, created_at
 FROM stories
 WHERE edition_date = ?
@@ -982,7 +1542,7 @@ ORDER BY score DESC, id ASC`, date)
 		var isUpdate int
 		var created string
 		if err := rows.Scan(
-			&st.ID, &st.EditionDate, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
+			&st.ID, &st.EditionDate, &st.ClusterKey, &st.SummaryInputHash, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
 			&st.Score, &st.Provider, &isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &created,
 		); err != nil {
 			rows.Close()
@@ -1031,10 +1591,10 @@ func (s *Store) GetStory(ctx context.Context, id int64) (*Story, error) {
 	var isUpdate int
 	var created string
 	err = tx.QueryRowContext(ctx, `
-SELECT id, edition_date, primary_topic, title, brief_summary, detailed_summary,
+SELECT id, edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
        score, provider, is_update, previous_edition_date, cluster_signature, created_at
 FROM stories WHERE id = ?`, id).Scan(
-		&st.ID, &st.EditionDate, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
+		&st.ID, &st.EditionDate, &st.ClusterKey, &st.SummaryInputHash, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
 		&st.Score, &st.Provider, &isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &created,
 	)
 	if errors.Is(err, sql.ErrNoRows) {

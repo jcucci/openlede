@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +33,7 @@ type RunStats struct {
 	PriorStoriesSkipped  int
 	UpdateStoriesBuilt   int
 	StoriesBuilt         int
+	SummariesReused      int
 	Duration             time.Duration
 }
 
@@ -254,6 +256,20 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 		clusters = clusters[:p.Cfg.Edition.MaxStoriesPerDay]
 	}
 
+	existingEd, err := p.Store.GetEdition(ctx, editionDate)
+	if err != nil {
+		return stats, fmt.Errorf("load existing edition %s: %w", editionDate, err)
+	}
+	cachedByKey := make(map[string]store.Story)
+	if existingEd != nil {
+		for _, st := range existingEd.Stories {
+			if st.ClusterKey != "" {
+				cachedByKey[st.ClusterKey] = st
+			}
+		}
+	}
+	targetProvider := summarize.TargetProvider(p.Summarizer)
+
 	stories := make([]store.Story, 0, len(clusters))
 	articleTotal := 0
 	updatesBuilt := 0
@@ -261,16 +277,36 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
 		}
-		sum, err := p.Summarizer.Summarize(ctx, cl.PrimaryTopic, cl.Articles)
-		if err != nil {
-			if ctx.Err() != nil {
-				return stats, ctx.Err()
+		clusterKey := cl.Key
+		if clusterKey == "" {
+			clusterKey = store.ClusterKeyFromArticles(cl.Articles)
+		}
+		inputHash := summarize.SummaryInputHash(cl.PrimaryTopic, cl.Articles)
+
+		var sum summarize.Summary
+		if cached, ok := cachedByKey[clusterKey]; ok && canReuseCachedSummary(cached, inputHash, targetProvider) {
+			sum = summarize.Summary{
+				Title:    cached.Title,
+				Brief:    cached.BriefSummary,
+				Detailed: cached.DetailedSummary,
+				Provider: cached.Provider,
 			}
-			log.Printf("summarize story %q: %v", cl.Articles[0].Title, err)
-			continue
+			stats.SummariesReused++
+		} else {
+			var err error
+			sum, err = p.Summarizer.Summarize(ctx, cl.PrimaryTopic, cl.Articles)
+			if err != nil {
+				if ctx.Err() != nil {
+					return stats, ctx.Err()
+				}
+				log.Printf("summarize story %q: %v", cl.Articles[0].Title, err)
+				continue
+			}
 		}
 		stories = append(stories, store.Story{
 			EditionDate:         editionDate,
+			ClusterKey:          clusterKey,
+			SummaryInputHash:    inputHash,
 			PrimaryTopic:        cl.PrimaryTopic,
 			Title:               sum.Title,
 			BriefSummary:        sum.Brief,
@@ -403,6 +439,14 @@ func (p *Pipeline) analyzeCandidate(ctx context.Context, src store.Source, item 
 		RelevanceScore: match.Score,
 	}
 	return analyzedItem{article: art}
+}
+
+func canReuseCachedSummary(cached store.Story, inputHash, targetProvider string) bool {
+	return cached.SummaryInputHash != "" &&
+		cached.SummaryInputHash == inputHash &&
+		targetProvider != "" &&
+		cached.Provider == targetProvider &&
+		strings.TrimSpace(cached.BriefSummary) != ""
 }
 
 func (p *Pipeline) scoreTopics(title, body string, interestTree []store.Interest) topics.MatchResult {

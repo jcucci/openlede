@@ -3,6 +3,8 @@ package summarize
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,6 +110,60 @@ type FallbackSummarizer struct {
 
 func (f *FallbackSummarizer) Name() string {
 	return f.Primary.Name() + "+fallback"
+}
+
+// TargetProvider returns the primary provider:model identity expected from s,
+// unwrapping FallbackSummarizer so temporary fallback summaries are retried once
+// the configured primary provider recovers.
+func TargetProvider(s Summarizer) string {
+	if s == nil {
+		return ""
+	}
+	if fb, ok := s.(*FallbackSummarizer); ok && fb.Primary != nil {
+		return TargetProvider(fb.Primary)
+	}
+	return s.Name()
+}
+
+const summaryInputHashVersion = "v1"
+
+type summaryHashArticle struct {
+	CanonicalURL string `json:"u"`
+	SourceName   string `json:"s"`
+	Title        string `json:"t"`
+	ContentHash  string `json:"h"`
+	Excerpt      string `json:"e"`
+	FullText     string `json:"f"`
+}
+
+type summaryHashPayload struct {
+	Version  string               `json:"v"`
+	Topic    string               `json:"topic"`
+	Articles []summaryHashArticle `json:"articles"`
+}
+
+// SummaryInputHash produces a deterministic SHA-256 fingerprint of all ordered cluster
+// inputs that influence summarization (topic plus each member article's URL, source,
+// title, content hash, excerpt, and cached full text in prominence order).
+func SummaryInputHash(topic string, articles []store.Article) string {
+	items := make([]summaryHashArticle, 0, len(articles))
+	for _, a := range articles {
+		items = append(items, summaryHashArticle{
+			CanonicalURL: strings.TrimSpace(a.CanonicalURL),
+			SourceName:   strings.TrimSpace(a.SourceName),
+			Title:        strings.TrimSpace(a.Title),
+			ContentHash:  strings.TrimSpace(a.ContentHash),
+			Excerpt:      strings.TrimSpace(a.Excerpt),
+			FullText:     strings.TrimSpace(a.FullText),
+		})
+	}
+	raw, _ := json.Marshal(summaryHashPayload{
+		Version:  summaryInputHashVersion,
+		Topic:    strings.TrimSpace(topic),
+		Articles: items,
+	})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func (f *FallbackSummarizer) Summarize(ctx context.Context, topic string, articles []store.Article) (Summary, error) {
