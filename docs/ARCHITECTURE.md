@@ -38,6 +38,7 @@ Sources (RSS / Atom / JSON Feed)
 - `articles`: Deduplicated by `canonical_url`; stores `paywall_status`, `license`, `allow_copy`, `excerpt`, optional `full_text` (empty unless `allow_copy = 1`), `matched_topics_json`, and `relevance_score`.
 - `editions`: One row per `YYYY-MM-DD` date.
 - `stories` & `story_articles`: Clustered stories belonging to a daily edition, linked to all corroborating non-paywalled source articles.
+- `meta`: Key-value coordination & state table shared between `aggregator` and `web` containers (`config_seeded`, `scheduler_state`, `refresh_requested`, `last_run_stats`).
 
 ## Roadmap
 

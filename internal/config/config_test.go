@@ -9,7 +9,9 @@ import (
 
 func TestLoadEmptyAppliesEnvOverrides(t *testing.T) {
 	t.Setenv("OPENLEDE_ADDR", "127.0.0.1:9090")
+	t.Setenv("OPENLEDE_TITLE", "Homelab Daily")
 	t.Setenv("OPENLEDE_DB", "/tmp/test.db")
+	t.Setenv("OPENLEDE_INTERVAL", "12h")
 	t.Setenv("OPENLEDE_AI_PROVIDER", "gemini")
 
 	cfg, err := Load("")
@@ -19,8 +21,14 @@ func TestLoadEmptyAppliesEnvOverrides(t *testing.T) {
 	if cfg.Server.Addr != "127.0.0.1:9090" {
 		t.Errorf("expected OPENLEDE_ADDR override, got %q", cfg.Server.Addr)
 	}
+	if cfg.Server.Title != "Homelab Daily" {
+		t.Errorf("expected OPENLEDE_TITLE override, got %q", cfg.Server.Title)
+	}
 	if cfg.Storage.SQLitePath != "/tmp/test.db" {
 		t.Errorf("expected OPENLEDE_DB override, got %q", cfg.Storage.SQLitePath)
+	}
+	if cfg.Schedule.Interval != "12h" || cfg.ScheduleDuration() != 12*time.Hour {
+		t.Errorf("expected OPENLEDE_INTERVAL override 12h, got %q (%s)", cfg.Schedule.Interval, cfg.ScheduleDuration())
 	}
 	if cfg.Summarizer.Provider != "gemini" {
 		t.Errorf("expected OPENLEDE_AI_PROVIDER override, got %q", cfg.Summarizer.Provider)
@@ -28,6 +36,22 @@ func TestLoadEmptyAppliesEnvOverrides(t *testing.T) {
 	// Endpoint and Model must stay empty in Default so summarize.New picks provider defaults.
 	if cfg.Summarizer.Endpoint != "" || cfg.Summarizer.Model != "" {
 		t.Errorf("expected empty default endpoint/model, got endpoint=%q model=%q", cfg.Summarizer.Endpoint, cfg.Summarizer.Model)
+	}
+}
+
+func TestEnvOverridesTrimWhitespace(t *testing.T) {
+	t.Setenv("OPENLEDE_TITLE", "   ")
+	t.Setenv("OPENLEDE_INTERVAL", "  8h  ")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load(\"\") failed: %v", err)
+	}
+	if cfg.Server.Title != "OpenLede Daily" {
+		t.Errorf("expected whitespace-only OPENLEDE_TITLE to preserve default, got %q", cfg.Server.Title)
+	}
+	if cfg.Schedule.Interval != "8h" || cfg.ScheduleDuration() != 8*time.Hour {
+		t.Errorf("expected trimmed OPENLEDE_INTERVAL 8h, got %q (%s)", cfg.Schedule.Interval, cfg.ScheduleDuration())
 	}
 }
 

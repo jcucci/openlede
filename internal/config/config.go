@@ -258,8 +258,14 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("OPENLEDE_ADDR"); v != "" {
 		cfg.Server.Addr = v
 	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_TITLE")); v != "" {
+		cfg.Server.Title = v
+	}
 	if v := os.Getenv("OPENLEDE_DB"); v != "" {
 		cfg.Storage.SQLitePath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_INTERVAL")); v != "" {
+		cfg.Schedule.Interval = v
 	}
 	if parsed := parseCSVList(os.Getenv("OPENLEDE_RUN_AT")); len(parsed) > 0 {
 		cfg.Schedule.RunAt = parsed

@@ -25,7 +25,15 @@ import (
 
 // Store wraps SQLite persistence for sources, interests, articles, stories, and daily editions.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	nowFunc func() time.Time // optional clock override for tests; defaults to time.Now
+}
+
+func (s *Store) now() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
 }
 
 type Source struct {
@@ -142,6 +150,66 @@ type SchedulerState struct {
 	Timezone  string    `json:"timezone"`
 	NextRunAt time.Time `json:"next_run_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+const (
+	RefreshStatePending = "pending"
+	RefreshStateRunning = "running"
+
+	// RefreshStaleTimeout is how long a pending or running refresh coordination record
+	// remains active before a new refresh request may supersede it (e.g. after a crash).
+	RefreshStaleTimeout = 15 * time.Minute
+)
+
+// RefreshRequest coordinates on-demand ingestion triggers between the web container
+// (`openlede serve`) and the aggregator container (`openlede daemon`) via shared SQLite.
+type RefreshRequest struct {
+	State       string    `json:"state"`
+	RequestedAt time.Time `json:"requested_at,omitempty"`
+	StartedAt   time.Time `json:"started_at,omitempty"`
+}
+
+// IsFresh reports whether the refresh request is still active (not stale) relative to now.
+func (r *RefreshRequest) IsFresh(now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	switch r.State {
+	case RefreshStateRunning:
+		ref := r.StartedAt
+		if ref.IsZero() {
+			ref = r.RequestedAt
+		}
+		return !ref.IsZero() && now.Sub(ref) <= RefreshStaleTimeout
+	case RefreshStatePending:
+		return !r.RequestedAt.IsZero() && now.Sub(r.RequestedAt) <= RefreshStaleTimeout
+	default:
+		return false
+	}
+}
+
+// LastRunStats captures the outcome of the most recent ingestion & edition build pass
+// so both single-process and split-container deployments can display run status in the Web UI.
+type LastRunStats struct {
+	CompletedAt     time.Time `json:"completed_at"`
+	EditionDate     string    `json:"edition_date"`
+	StoriesBuilt    int       `json:"stories_built"`
+	ArticlesIngest  int       `json:"articles_ingested"`
+	SourcesOK       int       `json:"sources_ok"`
+	SourcesFailed   int       `json:"sources_failed"`
+	PaywalledSkip   int       `json:"paywalled_skipped"`
+	FetchErrorSkip  int       `json:"fetch_error_skipped"`
+	SummariesReused int       `json:"summaries_reused"`
+	DurationMs      int64     `json:"duration_ms"`
+	Error           string    `json:"error,omitempty"`
+}
+
+// RuntimeStatus bundles scheduler, refresh coordination, and last-run metadata
+// fetched in a single SQLite query for Web UI pages and /healthz.
+type RuntimeStatus struct {
+	Scheduler *SchedulerState
+	Refresh   *RefreshRequest
+	LastRun   *LastRunStats
 }
 
 // Open opens (or creates) the SQLite database at path, applies pragmas in deterministic order, and runs migrations.
@@ -663,7 +731,11 @@ func (s *Store) SeedFromConfig(ctx context.Context, cfg *config.Config) error {
 	return err
 }
 
-const metaKeySchedulerState = "scheduler_state"
+const (
+	metaKeySchedulerState   = "scheduler_state"
+	metaKeyRefreshRequested = "refresh_requested"
+	metaKeyLastRunStats     = "last_run_stats"
+)
 
 var locationCache sync.Map // map[string]*time.Location
 
@@ -721,6 +793,314 @@ func (s *Store) GetSchedulerState(ctx context.Context) (*SchedulerState, error) 
 		}
 	}
 	return &state, nil
+}
+
+// SetLastRunStats persists the most recent ingestion run outcome in SQLite meta.
+func (s *Store) SetLastRunStats(ctx context.Context, stats LastRunStats) error {
+	if stats.CompletedAt.IsZero() {
+		stats.CompletedAt = s.now().UTC()
+	}
+	raw, err := json.Marshal(stats)
+	if err != nil {
+		return fmt.Errorf("marshal last run stats: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
+		metaKeyLastRunStats, string(raw),
+	)
+	return err
+}
+
+// GetLastRunStats returns the last recorded ingestion run outcome, or (nil, nil) if none is stored.
+func (s *Store) GetLastRunStats(ctx context.Context) (*LastRunStats, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyLastRunStats).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var stats LastRunStats
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		return nil, fmt.Errorf("unmarshal last run stats: %w", err)
+	}
+	return &stats, nil
+}
+
+// GetRefreshRequest returns the current refresh coordination record, or (nil, nil) if none is stored.
+func (s *Store) GetRefreshRequest(ctx context.Context) (*RefreshRequest, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var req RefreshRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		return nil, fmt.Errorf("unmarshal refresh request: %w", err)
+	}
+	return &req, nil
+}
+
+// GetRuntimeStatus reads scheduler_state, refresh_requested, and last_run_stats in a single query.
+func (s *Store) GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT key, value FROM meta WHERE key IN (?, ?, ?)`,
+		metaKeySchedulerState, metaKeyRefreshRequested, metaKeyLastRunStats,
+	)
+	if err != nil {
+		return RuntimeStatus{}, err
+	}
+	defer rows.Close()
+
+	var status RuntimeStatus
+	for rows.Next() {
+		var key, raw string
+		if err := rows.Scan(&key, &raw); err != nil {
+			return RuntimeStatus{}, err
+		}
+		switch key {
+		case metaKeySchedulerState:
+			var st SchedulerState
+			if json.Unmarshal([]byte(raw), &st) == nil {
+				if st.Timezone != "" && !st.NextRunAt.IsZero() {
+					if loc, err := loadLocationCached(st.Timezone); err == nil {
+						st.NextRunAt = st.NextRunAt.In(loc)
+					}
+				}
+				status.Scheduler = &st
+			}
+		case metaKeyRefreshRequested:
+			var req RefreshRequest
+			if json.Unmarshal([]byte(raw), &req) == nil {
+				status.Refresh = &req
+			}
+		case metaKeyLastRunStats:
+			var lr LastRunStats
+			if json.Unmarshal([]byte(raw), &lr) == nil {
+				status.LastRun = &lr
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return RuntimeStatus{}, err
+	}
+	return status, nil
+}
+
+// RequestRefresh atomically enqueues a pending refresh request in SQLite meta for the aggregator.
+// If a fresh pending or running request already exists, queued is false and the existing record is returned.
+func (s *Store) RequestRefresh(ctx context.Context) (RefreshRequest, bool, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return RefreshRequest{}, false, fmt.Errorf("acquire connection for refresh request: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return RefreshRequest{}, false, fmt.Errorf("begin refresh request tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	now := s.now().UTC()
+	var existingRaw string
+	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&existingRaw)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return RefreshRequest{}, false, fmt.Errorf("read refresh request: %w", err)
+	}
+	if err == nil {
+		var existing RefreshRequest
+		if json.Unmarshal([]byte(existingRaw), &existing) == nil && existing.IsFresh(now) {
+			if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+				return RefreshRequest{}, false, fmt.Errorf("commit refresh request check: %w", err)
+			}
+			committed = true
+			return existing, false, nil
+		}
+	}
+
+	req := RefreshRequest{
+		State:       RefreshStatePending,
+		RequestedAt: now,
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return RefreshRequest{}, false, fmt.Errorf("marshal refresh request: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
+		metaKeyRefreshRequested, string(raw),
+	); err != nil {
+		return RefreshRequest{}, false, fmt.Errorf("write refresh request: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return RefreshRequest{}, false, fmt.Errorf("commit refresh request: %w", err)
+	}
+	committed = true
+	return req, true, nil
+}
+
+// ClaimRefreshRequest atomically claims a pending refresh request by transitioning it to "running".
+// Uses a lock-free read fast path when idle so polling incurs zero SQLite write contention.
+func (s *Store) ClaimRefreshRequest(ctx context.Context) (bool, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var peek RefreshRequest
+	if err := json.Unmarshal([]byte(raw), &peek); err != nil || peek.State != RefreshStatePending {
+		return false, nil
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, fmt.Errorf("acquire connection for refresh claim: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return false, fmt.Errorf("begin refresh claim tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read refresh request for claim: %w", err)
+	}
+	var req RefreshRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil || req.State != RefreshStatePending {
+		return false, nil
+	}
+
+	req.State = RefreshStateRunning
+	req.StartedAt = s.now().UTC()
+	updated, err := json.Marshal(req)
+	if err != nil {
+		return false, fmt.Errorf("marshal claimed refresh request: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
+		metaKeyRefreshRequested, string(updated),
+	); err != nil {
+		return false, fmt.Errorf("update claimed refresh request: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return false, fmt.Errorf("commit claimed refresh request: %w", err)
+	}
+	committed = true
+	return true, nil
+}
+
+// MarkRefreshRunning marks an ingestion pass as actively running in SQLite meta,
+// preserving RequestedAt if a pending request was already queued.
+func (s *Store) MarkRefreshRunning(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for mark running: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin mark running tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	now := s.now().UTC()
+	req := RefreshRequest{
+		State:     RefreshStateRunning,
+		StartedAt: now,
+	}
+	var existingRaw string
+	if err := conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&existingRaw); err == nil {
+		var existing RefreshRequest
+		if json.Unmarshal([]byte(existingRaw), &existing) == nil && !existing.RequestedAt.IsZero() {
+			req.RequestedAt = existing.RequestedAt
+		}
+	}
+
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("marshal running refresh state: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
+		metaKeyRefreshRequested, string(raw),
+	); err != nil {
+		return fmt.Errorf("write running refresh state: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit running refresh state: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+// ClearRunningRefresh clears the refresh coordination record if it is currently marked "running"
+// (or malformed), leaving any newly queued "pending" request intact.
+func (s *Store) ClearRunningRefresh(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for clear running: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin clear running tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var raw string
+	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read refresh request for clear: %w", err)
+	}
+	var req RefreshRequest
+	if err := json.Unmarshal([]byte(raw), &req); err == nil && req.State == RefreshStatePending {
+		// Preserve a pending request so it is picked up on the next poll or restart.
+		return nil
+	}
+
+	if _, err := conn.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, metaKeyRefreshRequested); err != nil {
+		return fmt.Errorf("delete running refresh state: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit clear running refresh: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 // SyncFromConfig upserts all sources and interests defined in cfg into SQLite.

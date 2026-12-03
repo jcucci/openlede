@@ -481,3 +481,237 @@ func TestWebTopicFilteringReadSavedAndSearch(t *testing.T) {
 		t.Errorf("expected 200 OK for tricky FTS5 search query, got %d", rec.Code)
 	}
 }
+
+func TestWebRemoteRefreshAndLastRunDisplay(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Serve-only mode (Pipeline == nil), matching the Portainer/Docker web container.
+	srv, err := NewServer("OpenLede Homelab", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentTime := time.Date(2026, 3, 8, 6, 0, 0, 0, loc)
+	srv.nowFunc = func() time.Time { return currentTime }
+	h := srv.Handler()
+
+	// Refresh Edition button must be visible even when Pipeline == nil.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(rec.Body.String(), `action="/ingest"`) || !strings.Contains(rec.Body.String(), "Refresh Edition") {
+		t.Fatalf("expected Refresh Edition form in serve-only mode")
+	}
+
+	// Clicking Refresh Edition enqueues a pending refresh request in SQLite and redirects.
+	postRefresh := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/ingest", nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, req)
+		return r
+	}
+
+	// Record scheduler state so next scheduled run is also visible.
+	nextRun := time.Date(2026, 3, 8, 18, 0, 0, 0, loc)
+	if err := st.SetSchedulerState(ctx, store.SchedulerState{
+		Mode:      "daily",
+		Spec:      "06:30, 18:00",
+		Timezone:  "America/New_York",
+		NextRunAt: nextRun,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Use real clock for RequestRefresh/ClaimRefreshRequest freshness checks.
+	nowReal := time.Now().In(loc)
+	currentTime = nowReal
+	nextRun = nowReal.Add(4 * time.Hour)
+	if err := st.SetSchedulerState(ctx, store.SchedulerState{
+		Mode:      "daily",
+		Spec:      "06:30, 18:00",
+		Timezone:  "America/New_York",
+		NextRunAt: nextRun,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = postRefresh()
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/?status=refresh_queued" {
+		t.Fatalf("expected 303 -> /?status=refresh_queued, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Status bar shows queued state + flash banner renders + /healthz reports refresh_state=pending.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/?status=refresh_queued", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, "Edition refresh requested") {
+		t.Errorf("expected queued flash banner in HTML")
+	}
+	if !strings.Contains(body, "Edition refresh queued for aggregator") || !strings.Contains(body, "status-dot-pending") {
+		t.Errorf("expected queued status bar indicator, got:\n%s", body)
+	}
+	if !strings.Contains(body, "Next scheduled run:") {
+		t.Errorf("expected footer to show next scheduled run while refresh is queued")
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var health map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if health["refresh_state"] != "pending" {
+		t.Errorf("expected refresh_state=pending in /healthz, got %+v", health)
+	}
+
+	// Duplicate POST while pending returns refresh_already_queued.
+	rec = postRefresh()
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/?status=refresh_already_queued" {
+		t.Fatalf("expected 303 -> /?status=refresh_already_queued, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Aggregator claims request -> POST returns refresh_busy, header shows in progress.
+	claimed, err := st.ClaimRefreshRequest(ctx)
+	if err != nil || !claimed {
+		t.Fatalf("ClaimRefreshRequest: claimed=%v err=%v", claimed, err)
+	}
+	rec = postRefresh()
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/?status=refresh_busy" {
+		t.Fatalf("expected 303 -> /?status=refresh_busy, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(rec.Body.String(), "Edition refresh in progress (daily at 06:30, 18:00)") ||
+		!strings.Contains(rec.Body.String(), "status-dot-running") {
+		t.Errorf("expected running status bar indicator")
+	}
+	if !strings.Contains(rec.Body.String(), "Next scheduled run:") {
+		t.Errorf("expected footer to show next scheduled run while refresh is running before first completed run")
+	}
+
+	// Aggregator finishes: persists LastRunStats and clears running flag.
+	completedAt := time.Date(2026, 3, 8, 6, 31, 0, 0, loc)
+	if err := st.SetLastRunStats(ctx, store.LastRunStats{
+		CompletedAt:    completedAt.UTC(),
+		EditionDate:    "2026-03-08",
+		StoriesBuilt:   5,
+		ArticlesIngest: 14,
+		SourcesOK:      4,
+		SourcesFailed:  1,
+		DurationMs:     2400,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClearRunningRefresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	body = rec.Body.String()
+	wantShort := "Last run: Sun, Mar 8, 06:31 EDT (5 stories, 4 sources ok, 1 failed)"
+	wantDetail := "Last ingestion: Sun, Mar 8, 06:31 EDT · 5 stories built · 4 sources ok, 1 failed"
+	if !strings.Contains(body, wantShort) {
+		t.Errorf("expected header to contain %q", wantShort)
+	}
+	if !strings.Contains(body, wantDetail) {
+		t.Errorf("expected footer to contain %q", wantDetail)
+	}
+	if !strings.Contains(body, "site-footer") || !strings.Contains(body, "Next scheduled run:") {
+		t.Errorf("expected site-footer with next scheduled run")
+	}
+
+	// /healthz exposes last_run and omits refresh_state once cleared.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	health = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if _, hasRefresh := health["refresh_state"]; hasRefresh {
+		t.Errorf("expected refresh_state omitted after completion, got %+v", health)
+	}
+	lastRunMap, ok := health["last_run"].(map[string]any)
+	if !ok || lastRunMap["ok"] != true || lastRunMap["stories_built"] != float64(5) || lastRunMap["sources_ok"] != float64(4) || lastRunMap["sources_failed"] != float64(1) {
+		t.Errorf("unexpected last_run in /healthz: %+v", health["last_run"])
+	}
+
+	// Failed last run reports failure status without leaking internal/SQLite error details.
+	if err := st.SetLastRunStats(ctx, store.LastRunStats{
+		CompletedAt: completedAt.Add(time.Hour).UTC(),
+		EditionDate: "2026-03-08",
+		Error:       "sqlite /data/openlede.db <script>alert(1)</script> locked",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	body = rec.Body.String()
+	if !strings.Contains(body, "Last run failed (Sun, Mar 8, 07:31 EDT)") {
+		t.Errorf("expected failed last run in header")
+	}
+	if !strings.Contains(body, "Last ingestion failed (Sun, Mar 8, 07:31 EDT) — check aggregator logs") {
+		t.Errorf("expected sanitized failure message in footer")
+	}
+	if strings.Contains(body, "/data/openlede.db") || strings.Contains(body, "<script>") {
+		t.Errorf("internal error details must not be leaked in HTML")
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	health = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatalf("decode failed /healthz: %v", err)
+	}
+	if strings.Contains(rec.Body.String(), "/data/openlede.db") || strings.Contains(rec.Body.String(), "<script>") {
+		t.Errorf("internal error details must not be leaked in /healthz: %s", rec.Body.String())
+	}
+	lastRunMap, ok = health["last_run"].(map[string]any)
+	if !ok || lastRunMap["ok"] != false {
+		t.Errorf("expected last_run.ok=false in /healthz, got %+v", health["last_run"])
+	}
+}
+
+func TestWebRemoteRefreshOfflineAggregatorWarning(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv, err := NewServer("OpenLede Homelab", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// Without scheduler_state, POST /ingest still queues the refresh but warns that the aggregator appears offline.
+	req := httptest.NewRequest(http.MethodPost, "/ingest", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/?status=refresh_queued_offline" {
+		t.Fatalf("expected 303 -> /?status=refresh_queued_offline, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	pending, err := st.GetRefreshRequest(ctx)
+	if err != nil || pending == nil || pending.State != store.RefreshStatePending {
+		t.Fatalf("expected pending refresh persisted even when aggregator offline, got (%+v, %v)", pending, err)
+	}
+
+	// Flash banner displays the offline warning message.
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/?status=refresh_queued_offline", nil))
+	if !strings.Contains(getRec.Body.String(), "aggregator does not appear to be running") {
+		t.Errorf("expected offline aggregator warning flash banner")
+	}
+}
