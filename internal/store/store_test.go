@@ -833,3 +833,168 @@ func TestSaveEditionPreservesPermalinksAndUpdatesInPlace(t *testing.T) {
 		t.Errorf("expected displaced artB1 preserved in published_articles")
 	}
 }
+
+func TestSaveEditionGlobalOverlapMatchingPreservesAllPermalinks(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, Source{Name: "Wire", URL: "https://wire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	insertArt := func(slug string) Article {
+		t.Helper()
+		u := "https://wire.example/" + slug
+		id, err := st.UpsertArticle(ctx, Article{
+			SourceID:       srcID,
+			CanonicalURL:   u,
+			OriginalURL:    u,
+			Title:          "Article " + slug,
+			PublishedAt:    now,
+			PaywallStatus:  "free",
+			ContentHash:    "hash-" + slug,
+			RelevanceScore: 4.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Article{ID: id, CanonicalURL: u, OriginalURL: u, Title: "Article " + slug, ContentHash: "hash-" + slug}
+	}
+
+	a := insertArt("a")
+	b := insertArt("b")
+	c := insertArt("c")
+	d := insertArt("d")
+
+	// Initial edition: ID 1 has {a,b,c}, ID 2 has {d}.
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now, StoryCount: 2, ArticleCount: 4,
+		Stories: []Story{
+			{
+				ClusterKey:      ClusterKeyFromArticles([]Article{a, b, c}),
+				PrimaryTopic:    "Sports",
+				Title:           "Cluster ABC",
+				BriefSummary:    "Brief ABC",
+				DetailedSummary: "Detail ABC",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []Article{a, b, c},
+			},
+			{
+				ClusterKey:      ClusterKeyFromArticles([]Article{d}),
+				PrimaryTopic:    "Tech",
+				Title:           "Cluster D",
+				BriefSummary:    "Brief D",
+				DetailedSummary: "Detail D",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []Article{d},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition initial: %v", err)
+	}
+
+	ed1, err := st.GetEdition(ctx, "2026-12-02")
+	if err != nil || ed1 == nil || len(ed1.Stories) != 2 {
+		t.Fatalf("GetEdition initial unexpected: %+v err=%v", ed1, err)
+	}
+	idABC := ed1.Stories[0].ID
+	idD := ed1.Stories[1].ID
+
+	// Reshuffled incoming clusters: {a,d} first, then {b,c}.
+	// Global matching must assign {a,d}->idD and {b,c}->idABC, preserving both IDs with total overlap 3.
+	keyAD := ClusterKeyFromArticles([]Article{a, d})
+	keyBC := ClusterKeyFromArticles([]Article{b, c})
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now.Add(time.Hour), StoryCount: 2, ArticleCount: 4,
+		Stories: []Story{
+			{
+				ClusterKey:      keyAD,
+				PrimaryTopic:    "Tech",
+				Title:           "Cluster AD",
+				BriefSummary:    "Brief AD",
+				DetailedSummary: "Detail AD",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []Article{a, d},
+			},
+			{
+				ClusterKey:      keyBC,
+				PrimaryTopic:    "Sports",
+				Title:           "Cluster BC",
+				BriefSummary:    "Brief BC",
+				DetailedSummary: "Detail BC",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []Article{b, c},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition reshuffled: %v", err)
+	}
+
+	gotABC, err := st.GetStory(ctx, idABC)
+	if err != nil || gotABC == nil {
+		t.Fatalf("expected idABC (%d) preserved, got err=%v", idABC, err)
+	}
+	if gotABC.ClusterKey != keyBC {
+		t.Errorf("expected idABC (%d) matched to {b,c} (%q), got %q", idABC, keyBC, gotABC.ClusterKey)
+	}
+
+	gotD, err := st.GetStory(ctx, idD)
+	if err != nil || gotD == nil {
+		t.Fatalf("expected idD (%d) preserved, got err=%v", idD, err)
+	}
+	if gotD.ClusterKey != keyAD {
+		t.Errorf("expected idD (%d) matched to {a,d} (%q), got %q", idD, keyAD, gotD.ClusterKey)
+	}
+
+	// Verify cardinality takes precedence over a single higher-weight greedy edge:
+	// Existing: idABC={b,c}, idD={a,d}. Incoming: {a,b,c} (overlap 2 with idABC, 1 with idD) and {b} (overlap 1 with idABC only).
+	// Augmenting path must assign {a,b,c}->idD and {b}->idABC so both surviving IDs are preserved.
+	keyABC := ClusterKeyFromArticles([]Article{a, b, c})
+	keyB := ClusterKeyFromArticles([]Article{b})
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-02", GeneratedAt: now.Add(2 * time.Hour), StoryCount: 2, ArticleCount: 3,
+		Stories: []Story{
+			{
+				ClusterKey:      keyABC,
+				PrimaryTopic:    "Tech",
+				Title:           "Cluster ABC2",
+				BriefSummary:    "Brief ABC2",
+				DetailedSummary: "Detail ABC2",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []Article{a, b, c},
+			},
+			{
+				ClusterKey:      keyB,
+				PrimaryTopic:    "Sports",
+				Title:           "Cluster B",
+				BriefSummary:    "Brief B",
+				DetailedSummary: "Detail B",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []Article{b},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveEdition cardinality precedence: %v", err)
+	}
+
+	gotB, err := st.GetStory(ctx, idABC)
+	if err != nil || gotB == nil || gotB.ClusterKey != keyB {
+		t.Errorf("expected idABC (%d) preserved for {b}, got %+v err=%v", idABC, gotB, err)
+	}
+	gotABC2, err := st.GetStory(ctx, idD)
+	if err != nil || gotABC2 == nil || gotABC2.ClusterKey != keyABC {
+		t.Errorf("expected idD (%d) preserved for {a,b,c}, got %+v err=%v", idD, gotABC2, err)
+	}
+}

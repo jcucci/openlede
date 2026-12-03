@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1276,27 +1277,43 @@ func matchStoriesToExisting(incoming []Story, resolvedKeys []string, existing []
 		}
 	}
 
-	// Pass 2: match remaining incoming stories to unclaimed existing stories sharing member articles,
-	// preserving permalinks when a story cluster grows or shrinks across same-day refreshes.
+	// Pass 2: match remaining incoming stories to unclaimed existing stories globally
+	// via min-cost max-flow, prioritizing maximum retention of existing story IDs,
+	// then maximum total article overlap, then lowest existing story ID.
+	var remIn []int
 	for i, st := range incoming {
-		if matchedIDs[i] != 0 || len(st.Articles) == 0 {
-			continue
+		if matchedIDs[i] == 0 && len(st.Articles) > 0 {
+			remIn = append(remIn, i)
 		}
-		bestOverlap := 0
-		var bestID int64
-		for _, ex := range existing {
-			if claimed[ex.id] {
-				continue
-			}
-			overlap := countArticleOverlap(st.Articles, ex)
-			if overlap > bestOverlap {
-				bestOverlap = overlap
-				bestID = ex.id
-			}
+	}
+	var remEx []int
+	for j, ex := range existing {
+		if !claimed[ex.id] {
+			remEx = append(remEx, j)
 		}
-		if bestOverlap > 0 {
-			matchedIDs[i] = bestID
-			claimed[bestID] = true
+	}
+	if len(remIn) > 0 && len(remEx) > 0 {
+		overlaps := make([][]int, len(remIn))
+		hasEdge := false
+		for i, inIdx := range remIn {
+			row := make([]int, len(remEx))
+			for j, exIdx := range remEx {
+				if ov := countArticleOverlap(incoming[inIdx].Articles, existing[exIdx]); ov > 0 {
+					row[j] = ov
+					hasEdge = true
+				}
+			}
+			overlaps[i] = row
+		}
+		if hasEdge {
+			for i, matchJ := range maxCardinalityMaxOverlapMatch(overlaps) {
+				if matchJ < 0 {
+					continue
+				}
+				exID := existing[remEx[matchJ]].id
+				matchedIDs[remIn[i]] = exID
+				claimed[exID] = true
+			}
 		}
 	}
 
@@ -1305,6 +1322,117 @@ func matchStoriesToExisting(incoming []Story, resolvedKeys []string, existing []
 		claimedIDs = append(claimedIDs, id)
 	}
 	return matchedIDs, claimedIDs
+}
+
+type flowEdge struct {
+	to   int
+	rev  int
+	cap  int
+	cost int64
+}
+
+// maxCardinalityMaxOverlapMatch finds a 1-to-1 matching over positive entries in overlaps[i][j]
+// that maximizes the number of matched pairs first, total overlap second, and prefers smaller j on ties.
+// Returns slice of length len(overlaps) where result[i] is the matched column index or -1.
+func maxCardinalityMaxOverlapMatch(overlaps [][]int) []int {
+	n := len(overlaps)
+	if n == 0 {
+		return nil
+	}
+	m := len(overlaps[0])
+	res := make([]int, n)
+	for i := range res {
+		res[i] = -1
+	}
+	if m == 0 {
+		return res
+	}
+
+	src := 0
+	inOffset := 1
+	exOffset := 1 + n
+	sink := 1 + n + m
+	nodeCount := sink + 1
+
+	graph := make([][]flowEdge, nodeCount)
+	addEdge := func(from, to, capacity int, cost int64) {
+		fwdIdx := len(graph[from])
+		revIdx := len(graph[to])
+		graph[from] = append(graph[from], flowEdge{to: to, rev: revIdx, cap: capacity, cost: cost})
+		graph[to] = append(graph[to], flowEdge{to: from, rev: fwdIdx, cap: 0, cost: -cost})
+	}
+
+	// Ensure deterministic lowest-index tie-breaker sum (< m*m) can never outweigh a +1 overlap gain.
+	tieScale := int64(m)*int64(m) + 1
+	for i := 0; i < n; i++ {
+		addEdge(src, inOffset+i, 1, 0)
+		for j := 0; j < m; j++ {
+			if ov := overlaps[i][j]; ov > 0 {
+				cost := -int64(ov)*tieScale + int64(j)
+				addEdge(inOffset+i, exOffset+j, 1, cost)
+			}
+		}
+	}
+	for j := 0; j < m; j++ {
+		addEdge(exOffset+j, sink, 1, 0)
+	}
+
+	dist := make([]int64, nodeCount)
+	prevNode := make([]int, nodeCount)
+	prevEdge := make([]int, nodeCount)
+	inQueue := make([]bool, nodeCount)
+
+	for {
+		for i := range dist {
+			dist[i] = math.MaxInt64
+			prevNode[i] = -1
+			prevEdge[i] = -1
+			inQueue[i] = false
+		}
+		dist[src] = 0
+		queue := []int{src}
+		inQueue[src] = true
+
+		for head := 0; head < len(queue); head++ {
+			u := queue[head]
+			inQueue[u] = false
+			for ei, e := range graph[u] {
+				if e.cap <= 0 {
+					continue
+				}
+				if nd := dist[u] + e.cost; nd < dist[e.to] {
+					dist[e.to] = nd
+					prevNode[e.to] = u
+					prevEdge[e.to] = ei
+					if !inQueue[e.to] {
+						queue = append(queue, e.to)
+						inQueue[e.to] = true
+					}
+				}
+			}
+		}
+		if prevNode[sink] == -1 {
+			break
+		}
+
+		for v := sink; v != src; v = prevNode[v] {
+			u := prevNode[v]
+			ei := prevEdge[v]
+			graph[u][ei].cap--
+			rev := graph[u][ei].rev
+			graph[v][rev].cap++
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		for _, e := range graph[inOffset+i] {
+			if e.to >= exOffset && e.to < sink && e.cap == 0 {
+				res[i] = e.to - exOffset
+				break
+			}
+		}
+	}
+	return res
 }
 
 func countArticleOverlap(articles []Article, ex existingEditionStory) int {

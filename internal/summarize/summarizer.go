@@ -142,9 +142,9 @@ type summaryHashPayload struct {
 	Articles []summaryHashArticle `json:"articles"`
 }
 
-// SummaryInputHash produces a deterministic SHA-256 fingerprint of all cluster inputs
-// that influence summarization (topic plus every member article's URL, source, title,
-// content hash, excerpt, and cached full text).
+// SummaryInputHash produces a deterministic SHA-256 fingerprint of all ordered cluster
+// inputs that influence summarization (topic plus each member article's URL, source,
+// title, content hash, excerpt, and cached full text in prominence order).
 func SummaryInputHash(topic string, articles []store.Article) string {
 	items := make([]summaryHashArticle, 0, len(articles))
 	for _, a := range articles {
@@ -157,18 +157,6 @@ func SummaryInputHash(topic string, articles []store.Article) string {
 			FullText:     strings.TrimSpace(a.FullText),
 		})
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].CanonicalURL != items[j].CanonicalURL {
-			return items[i].CanonicalURL < items[j].CanonicalURL
-		}
-		if items[i].ContentHash != items[j].ContentHash {
-			return items[i].ContentHash < items[j].ContentHash
-		}
-		if items[i].Title != items[j].Title {
-			return items[i].Title < items[j].Title
-		}
-		return items[i].SourceName < items[j].SourceName
-	})
 	raw, _ := json.Marshal(summaryHashPayload{
 		Version:  summaryInputHashVersion,
 		Topic:    strings.TrimSpace(topic),

@@ -136,12 +136,12 @@ func TestSummaryInputHashStabilityAndInvalidation(t *testing.T) {
 	}
 
 	base := SummaryInputHash("Technology", []store.Article{art1, art2})
-	reordered := SummaryInputHash("Technology", []store.Article{art2, art1})
+	sameOrder := SummaryInputHash("Technology", []store.Article{art1, art2})
 	if base == "" {
 		t.Fatal("expected non-empty SummaryInputHash")
 	}
-	if base != reordered {
-		t.Errorf("expected SummaryInputHash invariant to article order: %q vs %q", base, reordered)
+	if base != sameOrder {
+		t.Errorf("expected identical SummaryInputHash for identical ordered inputs: %q vs %q", base, sameOrder)
 	}
 
 	cases := []struct {
@@ -149,6 +149,7 @@ func TestSummaryInputHashStabilityAndInvalidation(t *testing.T) {
 		topic    string
 		articles []store.Article
 	}{
+		{"article order changed", "Technology", []store.Article{art2, art1}},
 		{"topic changed", "Technology > Linux", []store.Article{art1, art2}},
 		{"article removed", "Technology", []store.Article{art1}},
 		{"title changed", "Technology", []store.Article{{
