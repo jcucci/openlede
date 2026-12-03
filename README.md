@@ -27,8 +27,8 @@ No inbox spam, no algorithmic outrage feeds, no paywall dead-ends — just one c
 
 OpenLede ships with a zero-host-file Portainer stack in [deploy/portainer/stack.yml](deploy/portainer/stack.yml) and a buildable two-container Compose file in [docker-compose.yml](docker-compose.yml):
 
-- **`aggregator`**: runs `openlede daemon` on a schedule and writes daily editions to the shared `openlede-data` SQLite volume.
-- **`web`**: runs `openlede serve` on port `8080` so you can check your daily briefing from any device on your LAN (e.g. `http://<docker-host>:8080`).
+- **`aggregator`**: runs `openlede daemon` on a schedule, writes daily editions and run telemetry to the shared `openlede-data` SQLite volume, and executes on-demand refreshes triggered from the Web UI.
+- **`web`**: runs `openlede serve` on port `8080` so you can check your daily briefing from any device on your LAN (e.g. `http://<docker-host>:8080`), view last-run stats and next scheduled run, and click **Refresh Edition** via shared SQLite coordination (no extra inter-container HTTP port).
 
 #### Via Docker Compose (building from source)
 
@@ -39,12 +39,14 @@ TZ=America/New_York OPENLEDE_RUN_AT=06:30 docker compose up -d --build
 
 *(Bind to `127.0.0.1` instead of LAN by setting `OPENLEDE_BIND=127.0.0.1`. Set `OPENLEDE_RUN_AT` or `schedule.run_at` to one or more `HH:MM` local times like `06:30,18:00` for wall-clock daily scheduling, or leave unset to poll on `schedule.interval`.)*
 
-#### Via Portainer Stack
+#### Via Portainer Stack (Zero Host Files)
 
-1. In Portainer, open **Stacks → Add stack**.
-2. Point to this repository with Compose path `deploy/portainer/stack.yml` (or paste its contents).
-3. Optionally set environment variables in Portainer (`TZ`, `OPENLEDE_RUN_AT`, `OPENLEDE_PORT`, `OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_API_KEY`).
-4. Deploy — starter feeds and interests are seeded once on first boot, and you can add/manage sources and interests directly in the Web UI at `/sources` and `/interests`.
+1. In Portainer, open **Stacks → Add stack → Repository**.
+2. Point to this repository with Compose path `deploy/portainer/stack.yml` (or paste its contents into the Web editor).
+3. Optionally set environment variables in Portainer (`TZ`, `OPENLEDE_RUN_AT`, `OPENLEDE_INTERVAL`, `OPENLEDE_PORT`, `OPENLEDE_BIND`, `OPENLEDE_TITLE`, `OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_API_KEY`).
+4. Deploy — starter feeds and interests are seeded once on first boot, and you can manage sources/interests at `/sources` and `/interests` or trigger refreshes from the Web UI.
+
+See [docs/HOMELAB.md](docs/HOMELAB.md) for the complete Portainer Git-stack walkthrough, LAN access, reverse-proxy configs (Caddy, Traefik, Nginx), and WAL-safe SQLite volume backup & restore instructions.
 
 ### 2. Local Linux Binary (Quick Dev / Desktop Testing)
 

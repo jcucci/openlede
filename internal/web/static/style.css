@@ -123,12 +123,43 @@ nav.main-nav a.active {
   color: var(--muted);
 }
 
+.status-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.45rem;
+}
+
+.status-sep {
+  opacity: 0.6;
+}
+
 .status-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--badge-open-fg);
   flex-shrink: 0;
+}
+
+.status-dot-pending {
+  background: var(--badge-update-fg);
+}
+
+.status-dot-running {
+  background: var(--accent);
+}
+
+footer.site-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  margin-top: 2.5rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--muted);
 }
 
 .btn {

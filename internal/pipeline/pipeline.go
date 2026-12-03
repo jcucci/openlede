@@ -72,11 +72,80 @@ func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
 		return RunStats{}, ErrAlreadyRunning
 	}
 	defer p.mu.Unlock()
+	return p.runOnceLocked(ctx, true)
+}
 
+// RunIfTriggered acquires the pipeline lock without blocking; if idle, it invokes shouldRun(ctx)
+// while holding the lock and executes a full ingestion pass only when shouldRun returns true.
+// Because shouldRun runs under p.mu, a claimed refresh request can never race with another run
+// or leak a stuck "running" state.
+func (p *Pipeline) RunIfTriggered(ctx context.Context, shouldRun func(context.Context) (bool, error)) (RunStats, bool, error) {
+	if !p.mu.TryLock() {
+		return RunStats{}, false, nil
+	}
+	defer p.mu.Unlock()
+
+	triggered, err := shouldRun(ctx)
+	if err != nil || !triggered {
+		return RunStats{}, false, err
+	}
+	stats, err := p.runOnceLocked(ctx, false)
+	return stats, true, err
+}
+
+func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats RunStats, err error) {
 	wallStart := time.Now()
 	now := p.now()
 	editionDate := now.Format("2006-01-02")
-	stats := RunStats{EditionDate: editionDate}
+	stats = RunStats{EditionDate: editionDate}
+
+	if p.Store != nil {
+		if markRunning {
+			if markErr := p.Store.MarkRefreshRunning(ctx); markErr != nil && ctx.Err() == nil {
+				log.Printf("warning: failed to mark refresh running: %v", markErr)
+			}
+		}
+		defer func() {
+			clearCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if clearErr := p.Store.ClearRunningRefresh(clearCtx); clearErr != nil {
+				log.Printf("warning: failed to clear running refresh state: %v", clearErr)
+			}
+		}()
+		defer func() {
+			// Skip persisting stats if the run was interrupted by context cancellation (e.g. graceful shutdown).
+			if ctx.Err() != nil {
+				return
+			}
+			if stats.Duration == 0 {
+				stats.Duration = time.Since(wallStart)
+			}
+			rec := store.LastRunStats{
+				CompletedAt:     p.now().UTC(),
+				EditionDate:     stats.EditionDate,
+				StoriesBuilt:    stats.StoriesBuilt,
+				ArticlesIngest:  stats.ArticlesIngest,
+				SourcesOK:       stats.SourcesFetched,
+				SourcesFailed:   stats.SourcesFailed,
+				PaywalledSkip:   stats.PaywalledSkip,
+				FetchErrorSkip:  stats.FetchErrorSkip,
+				SummariesReused: stats.SummariesReused,
+				DurationMs:      stats.Duration.Milliseconds(),
+			}
+			if err != nil {
+				rec.Error = err.Error()
+			}
+			saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if saveErr := p.Store.SetLastRunStats(saveCtx, rec); saveErr != nil {
+				log.Printf("warning: failed to persist last run stats: %v", saveErr)
+			}
+		}()
+	}
+
+	if ctx.Err() != nil {
+		return stats, ctx.Err()
+	}
 
 	sources, err := p.Store.ListSources(ctx, true)
 	if err != nil {

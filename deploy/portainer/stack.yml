@@ -3,8 +3,13 @@
 # Deploy directly in Portainer (Stacks -> Add stack -> Git repository or Web editor):
 # - Seeds starter free/open feeds & interests into the named volume on first boot.
 # - Manage sources & hierarchical interests anytime from the Web UI (/sources, /interests).
-# - Configure timezone (TZ), daily schedule (OPENLEDE_RUN_AT), and optional AI provider via Portainer Stack environment variables.
+# - Clicking "Refresh Edition" in the web container triggers an on-demand ingest pass in
+#   the aggregator container via shared SQLite coordination (no extra HTTP control port).
+# - Configure timezone (TZ), schedule (OPENLEDE_RUN_AT / OPENLEDE_INTERVAL), site title
+#   (OPENLEDE_TITLE), bind address (OPENLEDE_BIND), and optional AI provider via Portainer
+#   Stack environment variables.
 #
+# Full guide (Git-stack setup, LAN access, Caddy/Traefik/Nginx, backups): docs/HOMELAB.md
 # Access at: http://<docker-host>:8080
 
 services:
@@ -12,12 +17,14 @@ services:
     image: ${OPENLEDE_IMAGE:-ghcr.io/jcucci/openlede:latest}
     command: ["daemon", "-config", "/app/config.example.yaml"]
     restart: unless-stopped
+    stop_grace_period: 15s
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
       TZ: ${TZ:-UTC}
       OPENLEDE_DB: /data/openlede.db
       OPENLEDE_RUN_AT: ${OPENLEDE_RUN_AT:-}
+      OPENLEDE_INTERVAL: ${OPENLEDE_INTERVAL:-}
       OPENLEDE_AI_PROVIDER: ${OPENLEDE_AI_PROVIDER:-extractive}
       OPENLEDE_AI_ENDPOINT: ${OPENLEDE_AI_ENDPOINT:-}
       OPENLEDE_AI_MODEL: ${OPENLEDE_AI_MODEL:-}
@@ -29,11 +36,14 @@ services:
     image: ${OPENLEDE_IMAGE:-ghcr.io/jcucci/openlede:latest}
     command: ["serve", "-addr", ":8080"]
     restart: unless-stopped
+    depends_on:
+      - aggregator
     ports:
-      - "${OPENLEDE_PORT:-8080}:8080"
+      - "${OPENLEDE_BIND:-0.0.0.0}:${OPENLEDE_PORT:-8080}:8080"
     environment:
       TZ: ${TZ:-UTC}
       OPENLEDE_DB: /data/openlede.db
+      OPENLEDE_TITLE: ${OPENLEDE_TITLE:-}
     volumes:
       - openlede-data:/data
     healthcheck:

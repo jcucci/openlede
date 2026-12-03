@@ -222,7 +222,9 @@ func cmdRun(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Persist initial schedule before starting the HTTP server so the first page load shows it.
+	// Clear any stale "running" flag from a prior unclean exit and persist the initial schedule
+	// before starting the HTTP server so the first page load shows accurate state without racing.
+	_ = st.ClearRunningRefresh(ctx)
 	persistSchedulerState(ctx, st, sched, sched.Next(time.Now()))
 
 	pipe := pipeline.New(cfg, st)
@@ -230,7 +232,7 @@ func cmdRun(args []string) error {
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		runLoop(ctx, st, pipe, sched, cfg.Schedule.RunImmediately)
+		runLoopWithPollInterval(ctx, st, pipe, sched, cfg.Schedule.RunImmediately, 0)
 	}()
 
 	srv, err := web.NewServer(cfg.Server.Title, st, pipe, ctx, &bgWG)
@@ -323,27 +325,59 @@ func persistSchedulerState(ctx context.Context, st *store.Store, sched *schedule
 	}
 }
 
+const defaultRefreshPollInterval = 2 * time.Second
+
 func runLoop(ctx context.Context, st *store.Store, pipe *pipeline.Pipeline, sched *schedule.Schedule, runImmediately bool) {
+	runLoopWithPollInterval(ctx, st, pipe, sched, runImmediately, defaultRefreshPollInterval)
+}
+
+func runLoopWithPollInterval(
+	ctx context.Context,
+	st *store.Store,
+	pipe *pipeline.Pipeline,
+	sched *schedule.Schedule,
+	runImmediately bool,
+	pollInterval time.Duration,
+) {
+	// In standalone daemon mode (pollInterval > 0), clear any stale "running" flag left behind
+	// by an unclean previous exit while preserving any queued "pending" remote refresh request.
+	// Single-process `cmdRun` (pollInterval == 0) clears this synchronously before starting HTTP.
+	if pollInterval > 0 {
+		_ = st.ClearRunningRefresh(ctx)
+	}
+
 	defer func() {
 		clearCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = st.ClearSchedulerState(clearCtx)
+		_ = st.ClearRunningRefresh(clearCtx)
 	}()
 
-	run := func(runCtx context.Context) {
-		stats, err := pipe.RunOnce(runCtx)
+	logRunResult := func(runCtx context.Context, trigger string, stats pipeline.RunStats, err error) {
 		if errors.Is(err, pipeline.ErrAlreadyRunning) {
-			log.Printf("scheduled ingest skipped: another run is already in progress")
+			log.Printf("%s ingest skipped: another run is already in progress", trigger)
 			return
 		}
 		if err != nil {
 			if runCtx.Err() == nil {
-				log.Printf("scheduled ingest failed: %v", err)
+				log.Printf("%s ingest failed: %v", trigger, err)
 			}
 			return
 		}
-		log.Printf("edition %s updated: %d stories (%d summaries cached) from %d articles (%d paywalled skipped) in %s",
-			stats.EditionDate, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest, stats.PaywalledSkip, stats.Duration.Round(time.Millisecond))
+		log.Printf("edition %s updated (%s): %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped) in %s",
+			stats.EditionDate, trigger, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest,
+			stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.Duration.Round(time.Millisecond))
+	}
+
+	var pollWG sync.WaitGroup
+	if pollInterval > 0 {
+		pollWG.Add(1)
+		go func() {
+			defer pollWG.Done()
+			pollRefreshRequests(ctx, st, pipe, pollInterval, func(runCtx context.Context, stats pipeline.RunStats, err error) {
+				logRunResult(runCtx, "remote", stats, err)
+			})
+		}()
 	}
 
 	first := true
@@ -359,7 +393,51 @@ func runLoop(ctx context.Context, st *store.Store, pipe *pipeline.Pipeline, sche
 		log.Printf("next scheduled run at %s (in %s)", next.Format("2006-01-02 15:04:05 MST"), wait)
 	}
 
-	sched.Run(ctx, runImmediately, run, onScheduled)
+	sched.Run(ctx, runImmediately, func(runCtx context.Context) {
+		stats, err := pipe.RunOnce(runCtx)
+		logRunResult(runCtx, "scheduled", stats, err)
+	}, onScheduled)
+
+	pollWG.Wait()
+}
+
+// pollRefreshRequests watches the shared SQLite meta table for on-demand refresh requests
+// enqueued by the standalone web container (`openlede serve`). Claiming and running happen
+// under the pipeline lock via RunIfTriggered so a claimed request can never be dropped or leak "running".
+func pollRefreshRequests(
+	ctx context.Context,
+	st *store.Store,
+	pipe *pipeline.Pipeline,
+	interval time.Duration,
+	onResult func(context.Context, pipeline.RunStats, error),
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	check := func() {
+		stats, ran, err := pipe.RunIfTriggered(ctx, st.ClaimRefreshRequest)
+		if !ran {
+			if err != nil && ctx.Err() == nil {
+				log.Printf("warning: failed to poll refresh_requested: %v", err)
+			}
+			return
+		}
+		if onResult != nil {
+			onResult(ctx, stats, err)
+		}
+	}
+
+	// Check once immediately so a refresh queued before startup/restart is picked up without delay.
+	check()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			check()
+		}
+	}
 }
 
 func serveHTTP(ctx context.Context, addr string, handler http.Handler) error {

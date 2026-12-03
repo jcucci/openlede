@@ -117,8 +117,11 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 }
 
 var statusMessages = map[string]string{
-	"refresh_started": "Edition refresh started in background. Reload in a few seconds.",
-	"refresh_busy":    "An edition refresh is already in progress.",
+	"refresh_started":        "Edition refresh started in background. Reload in a few seconds.",
+	"refresh_queued":         "Edition refresh requested. The aggregator will pick it up shortly — reload in a few seconds.",
+	"refresh_queued_offline": "Edition refresh queued, but the aggregator does not appear to be running. It will run once the aggregator starts.",
+	"refresh_already_queued": "An edition refresh is already queued for the aggregator.",
+	"refresh_busy":           "An edition refresh is already in progress.",
 }
 
 type baseView struct {
@@ -128,6 +131,10 @@ type baseView struct {
 	CanIngest      bool
 	Flash          string
 	ScheduleStatus string
+	RefreshStatus  string
+	LastRunShort   string
+	LastRunDetail  string
+	NextRunFooter  string
 }
 
 const (
@@ -143,17 +150,56 @@ func (s *Server) now() time.Time {
 }
 
 func (s *Server) buildBaseView(ctx context.Context, pageTitle, activeNav, flash string) baseView {
-	var schedStatus string
-	if state, err := s.Store.GetSchedulerState(ctx); err == nil {
-		schedStatus = formatScheduleStatus(state, s.now())
+	now := s.now()
+	runtimeStatus, _ := s.Store.GetRuntimeStatus(ctx)
+	schedState := runtimeStatus.Scheduler
+	refreshReq := runtimeStatus.Refresh
+	lastRun := runtimeStatus.LastRun
+
+	displayLoc := now.Location()
+	if schedState != nil && !schedState.NextRunAt.IsZero() {
+		displayLoc = schedState.NextRunAt.Location()
 	}
+
+	var schedStatus, refreshStatus string
+	if refreshReq != nil && refreshReq.IsFresh(now) {
+		switch refreshReq.State {
+		case store.RefreshStateRunning:
+			refreshStatus = store.RefreshStateRunning
+			schedStatus = "Edition refresh in progress" + scheduleSpecSuffix(schedState)
+		case store.RefreshStatePending:
+			refreshStatus = store.RefreshStatePending
+			schedStatus = "Edition refresh queued for aggregator"
+		}
+	}
+	if schedStatus == "" {
+		schedStatus = formatScheduleStatus(schedState, now)
+		if strings.HasPrefix(schedStatus, "Edition refresh in progress") {
+			refreshStatus = store.RefreshStateRunning
+		}
+	}
+
+	lastRunShort := formatLastRunShort(lastRun, displayLoc)
+	lastRunDetail := formatLastRunDetail(lastRun, displayLoc)
+
+	var nextRunFooter string
+	if (lastRunDetail != "" || refreshStatus != "") &&
+		schedState != nil && !schedState.NextRunAt.IsZero() && !now.After(schedState.NextRunAt) {
+		nextRunFooter = fmt.Sprintf("Next scheduled run: %s%s",
+			schedState.NextRunAt.Format("Mon, Jan 2, 15:04 MST"), scheduleSpecSuffix(schedState))
+	}
+
 	return baseView{
 		SiteTitle:      s.SiteTitle,
 		PageTitle:      pageTitle,
 		ActiveNav:      activeNav,
-		CanIngest:      s.Pipeline != nil,
+		CanIngest:      s.Pipeline != nil || s.Store != nil,
 		Flash:          flash,
 		ScheduleStatus: schedStatus,
+		RefreshStatus:  refreshStatus,
+		LastRunShort:   lastRunShort,
+		LastRunDetail:  lastRunDetail,
+		NextRunFooter:  nextRunFooter,
 	}
 }
 
@@ -173,6 +219,9 @@ func formatScheduleStatus(state *store.SchedulerState, now time.Time) string {
 }
 
 func scheduleSpecSuffix(state *store.SchedulerState) string {
+	if state == nil {
+		return ""
+	}
 	switch state.Mode {
 	case "daily":
 		if state.Spec != "" {
@@ -184,6 +233,44 @@ func scheduleSpecSuffix(state *store.SchedulerState) string {
 		}
 	}
 	return ""
+}
+
+func formatLastRunShort(stats *store.LastRunStats, loc *time.Location) string {
+	if stats == nil || stats.CompletedAt.IsZero() {
+		return ""
+	}
+	ts := stats.CompletedAt.In(loc).Format("Mon, Jan 2, 15:04 MST")
+	if stats.Error != "" {
+		return fmt.Sprintf("Last run failed (%s)", ts)
+	}
+	return fmt.Sprintf("Last run: %s (%s, %s)", ts, pluralizeCount(stats.StoriesBuilt, "story", "stories"), formatSourcesSummary(stats.SourcesOK, stats.SourcesFailed))
+}
+
+func formatLastRunDetail(stats *store.LastRunStats, loc *time.Location) string {
+	if stats == nil || stats.CompletedAt.IsZero() {
+		return ""
+	}
+	ts := stats.CompletedAt.In(loc).Format("Mon, Jan 2, 15:04 MST")
+	if stats.Error != "" {
+		return fmt.Sprintf("Last ingestion failed (%s) — check aggregator logs", ts)
+	}
+	return fmt.Sprintf("Last ingestion: %s · %s built · %s",
+		ts, pluralizeCount(stats.StoriesBuilt, "story", "stories"), formatSourcesSummary(stats.SourcesOK, stats.SourcesFailed))
+}
+
+func pluralizeCount(n int, singular, plural string) string {
+	if n == 1 {
+		return fmt.Sprintf("1 %s", singular)
+	}
+	return fmt.Sprintf("%d %s", n, plural)
+}
+
+func formatSourcesSummary(ok, failed int) string {
+	okPart := fmt.Sprintf("%s ok", pluralizeCount(ok, "source", "sources"))
+	if failed > 0 {
+		return fmt.Sprintf("%s, %d failed", okPart, failed)
+	}
+	return okPart
 }
 
 type topicGroup struct {
@@ -216,15 +303,49 @@ type searchResultView struct {
 	TopicURL     string
 }
 
+type healthLastRun struct {
+	OK              bool      `json:"ok"`
+	CompletedAt     time.Time `json:"completed_at"`
+	EditionDate     string    `json:"edition_date"`
+	StoriesBuilt    int       `json:"stories_built"`
+	ArticlesIngest  int       `json:"articles_ingested"`
+	SourcesOK       int       `json:"sources_ok"`
+	SourcesFailed   int       `json:"sources_failed"`
+	PaywalledSkip   int       `json:"paywalled_skipped"`
+	FetchErrorSkip  int       `json:"fetch_error_skipped"`
+	SummariesReused int       `json:"summaries_reused"`
+	DurationMs      int64     `json:"duration_ms"`
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	payload := map[string]any{"status": "ok"}
 	healthCtx, cancel := context.WithTimeout(r.Context(), healthDBTimeout)
 	defer cancel()
-	if state, err := s.Store.GetSchedulerState(healthCtx); err == nil && state != nil && !state.NextRunAt.IsZero() {
-		payload["next_run_at"] = state.NextRunAt.Format(time.RFC3339)
-		payload["schedule_mode"] = state.Mode
-		payload["schedule_spec"] = state.Spec
+	if rt, err := s.Store.GetRuntimeStatus(healthCtx); err == nil {
+		if rt.Scheduler != nil && !rt.Scheduler.NextRunAt.IsZero() {
+			payload["next_run_at"] = rt.Scheduler.NextRunAt.Format(time.RFC3339)
+			payload["schedule_mode"] = rt.Scheduler.Mode
+			payload["schedule_spec"] = rt.Scheduler.Spec
+		}
+		if rt.Refresh != nil && rt.Refresh.IsFresh(s.now()) {
+			payload["refresh_state"] = rt.Refresh.State
+		}
+		if rt.LastRun != nil {
+			payload["last_run"] = healthLastRun{
+				OK:              rt.LastRun.Error == "",
+				CompletedAt:     rt.LastRun.CompletedAt,
+				EditionDate:     rt.LastRun.EditionDate,
+				StoriesBuilt:    rt.LastRun.StoriesBuilt,
+				ArticlesIngest:  rt.LastRun.ArticlesIngest,
+				SourcesOK:       rt.LastRun.SourcesOK,
+				SourcesFailed:   rt.LastRun.SourcesFailed,
+				PaywalledSkip:   rt.LastRun.PaywalledSkip,
+				FetchErrorSkip:  rt.LastRun.FetchErrorSkip,
+				SummariesReused: rt.LastRun.SummariesReused,
+				DurationMs:      rt.LastRun.DurationMs,
+			}
+		}
 	}
 	_ = json.NewEncoder(w).Encode(payload)
 }
@@ -660,7 +781,22 @@ func (s *Server) handleDeleteInterest(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRunIngest(w http.ResponseWriter, r *http.Request) {
 	if s.Pipeline == nil {
-		http.Error(w, "ingestion is disabled in serve-only mode", http.StatusServiceUnavailable)
+		req, queued, err := s.Store.RequestRefresh(r.Context())
+		if err != nil {
+			s.internalError(w, "request refresh", err)
+			return
+		}
+		status := "refresh_queued"
+		if !queued {
+			if req.State == store.RefreshStateRunning {
+				status = "refresh_busy"
+			} else {
+				status = "refresh_already_queued"
+			}
+		} else if schedState, err := s.Store.GetSchedulerState(r.Context()); err != nil || formatScheduleStatus(schedState, s.now()) == "" {
+			status = "refresh_queued_offline"
+		}
+		http.Redirect(w, r, "/?status="+status, http.StatusSeeOther)
 		return
 	}
 

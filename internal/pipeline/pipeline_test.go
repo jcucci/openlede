@@ -911,3 +911,149 @@ func TestPipelinePermalinkStabilityAndSummaryCache(t *testing.T) {
 	assertStory200(rugbyID)
 	assertStory200(linuxID)
 }
+
+func TestPipelinePersistsLastRunStatsAndClearsRunningFlag(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 7, 15, 0, 0, time.UTC)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>OK Feed</title>
+<item>
+  <title>Linux kernel releases stability update</title>
+  <link>%s/linux-post</link>
+  <description>Linux kernel maintenance update ships bug fixes.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, now.Add(-time.Hour).Format(time.RFC1123Z))
+		case "/linux-post":
+			fmt.Fprint(w, `<html><body><article><p>Linux kernel maintenance release improves stability for self-hosted servers.</p></article></body></html>`)
+		case "/broken.xml":
+			http.Error(w, "upstream error", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{
+		{Name: "OK Feed", URL: srv.URL + "/ok.xml"},
+		{Name: "Broken Feed", URL: srv.URL + "/broken.xml"},
+	}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Technology", Keywords: []string{"linux", "kernel"}, Weight: 1.5},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+
+	stats, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if stats.StoriesBuilt != 1 || stats.SourcesFetched != 1 || stats.SourcesFailed != 1 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+
+	lastRun, err := st.GetLastRunStats(ctx)
+	if err != nil || lastRun == nil {
+		t.Fatalf("expected persisted LastRunStats, got (%+v, %v)", lastRun, err)
+	}
+	if !lastRun.CompletedAt.Equal(now) || lastRun.EditionDate != "2026-12-03" ||
+		lastRun.StoriesBuilt != 1 || lastRun.SourcesOK != 1 || lastRun.SourcesFailed != 1 || lastRun.Error != "" {
+		t.Errorf("unexpected persisted LastRunStats: %+v", lastRun)
+	}
+
+	// Running refresh flag must be cleared after RunOnce finishes.
+	req, err := st.GetRefreshRequest(ctx)
+	if err != nil || req != nil {
+		t.Errorf("expected refresh_requested cleared after RunOnce, got (%+v, %v)", req, err)
+	}
+}
+
+func TestRunIfTriggeredDoesNotClaimWhileBusy(t *testing.T) {
+	ctx := context.Background()
+	startedFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case startedFetch <- struct{}{}:
+		default:
+		}
+		<-releaseFetch
+		w.Header().Set("Content-Type", "application/rss+xml")
+		fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Slow Feed</title></channel></rss>`)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{{Name: "Slow Feed", URL: srv.URL + "/feed.xml"}}
+	cfg.Interests = []config.InterestConfig{{Name: "Tech", Keywords: []string{"linux"}}}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+
+	runDone := make(chan error, 1)
+	go func() {
+		_, err := pipe.RunOnce(ctx)
+		runDone <- err
+	}()
+
+	// Wait until RunOnce is actively holding the pipeline lock.
+	<-startedFetch
+
+	// While busy, RunIfTriggered must NOT invoke shouldRun (preventing premature claim / stuck running flag).
+	called := false
+	_, ran, err := pipe.RunIfTriggered(ctx, func(context.Context) (bool, error) {
+		called = true
+		return true, nil
+	})
+	if err != nil || ran || called {
+		close(releaseFetch)
+		<-runDone
+		t.Fatalf("expected RunIfTriggered to skip while busy without calling shouldRun, got ran=%v called=%v err=%v", ran, called, err)
+	}
+
+	close(releaseFetch)
+	if err := <-runDone; err != nil {
+		t.Fatalf("first RunOnce failed: %v", err)
+	}
+
+	// Once idle, a queued refresh request is claimed and executed cleanly under the lock.
+	if _, queued, err := st.RequestRefresh(ctx); err != nil || !queued {
+		t.Fatalf("RequestRefresh: queued=%v err=%v", queued, err)
+	}
+	_, ran, err = pipe.RunIfTriggered(ctx, st.ClaimRefreshRequest)
+	if err != nil || !ran {
+		t.Fatalf("expected RunIfTriggered to claim and execute once idle, got ran=%v err=%v", ran, err)
+	}
+	if req, err := st.GetRefreshRequest(ctx); err != nil || req != nil {
+		t.Errorf("expected refresh_requested cleared after RunIfTriggered, got (%+v, %v)", req, err)
+	}
+}

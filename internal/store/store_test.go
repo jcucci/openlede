@@ -1369,3 +1369,204 @@ func TestSearchStoriesFTS5AcrossEditionsAndSync(t *testing.T) {
 		t.Fatalf("expected renamed source searchable in stories_fts, got %+v err=%v", renamedHits, err)
 	}
 }
+
+func TestLastRunStatsRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	got, err := st.GetLastRunStats(ctx)
+	if err != nil || got != nil {
+		t.Fatalf("expected (nil, nil) initially, got (%+v, %v)", got, err)
+	}
+
+	completed := time.Date(2026, 12, 3, 6, 30, 15, 0, time.UTC)
+	want := LastRunStats{
+		CompletedAt:     completed,
+		EditionDate:     "2026-12-03",
+		StoriesBuilt:    12,
+		ArticlesIngest:  29,
+		SourcesOK:       6,
+		SourcesFailed:   1,
+		PaywalledSkip:   4,
+		FetchErrorSkip:  2,
+		SummariesReused: 3,
+		DurationMs:      4210,
+	}
+	if err := st.SetLastRunStats(ctx, want); err != nil {
+		t.Fatalf("SetLastRunStats failed: %v", err)
+	}
+
+	got, err = st.GetLastRunStats(ctx)
+	if err != nil || got == nil {
+		t.Fatalf("GetLastRunStats failed: got=%+v err=%v", got, err)
+	}
+	if !got.CompletedAt.Equal(completed) || got.EditionDate != want.EditionDate ||
+		got.StoriesBuilt != want.StoriesBuilt || got.ArticlesIngest != want.ArticlesIngest ||
+		got.SourcesOK != want.SourcesOK || got.SourcesFailed != want.SourcesFailed ||
+		got.PaywalledSkip != want.PaywalledSkip || got.FetchErrorSkip != want.FetchErrorSkip ||
+		got.SummariesReused != want.SummariesReused || got.DurationMs != want.DurationMs || got.Error != "" {
+		t.Errorf("unexpected LastRunStats round-trip: got=%+v want=%+v", got, want)
+	}
+
+	// Recording an error run overwrites cleanly.
+	wantErr := LastRunStats{
+		CompletedAt: completed.Add(time.Hour),
+		EditionDate: "2026-12-03",
+		Error:       "database disk full",
+	}
+	if err := st.SetLastRunStats(ctx, wantErr); err != nil {
+		t.Fatalf("SetLastRunStats error record failed: %v", err)
+	}
+	got, err = st.GetLastRunStats(ctx)
+	if err != nil || got == nil || got.Error != "database disk full" {
+		t.Fatalf("expected persisted error, got %+v err=%v", got, err)
+	}
+}
+
+func TestRefreshCoordinationLifecycleAndStaleness(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "coord.db")
+
+	stWeb, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open stWeb: %v", err)
+	}
+	defer stWeb.Close()
+
+	stAgg, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open stAgg: %v", err)
+	}
+	defer stAgg.Close()
+
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	stWeb.nowFunc = func() time.Time { return now }
+	stAgg.nowFunc = func() time.Time { return now }
+
+	// Idle: ClaimRefreshRequest returns false.
+	claimed, err := stAgg.ClaimRefreshRequest(ctx)
+	if err != nil || claimed {
+		t.Fatalf("expected idle claim=(false, nil), got (%v, %v)", claimed, err)
+	}
+
+	// Web enqueues pending refresh.
+	req, queued, err := stWeb.RequestRefresh(ctx)
+	if err != nil || !queued || req.State != RefreshStatePending {
+		t.Fatalf("expected newly queued pending request, got req=%+v queued=%v err=%v", req, queued, err)
+	}
+
+	// Duplicate enqueue while fresh pending returns queued=false.
+	req2, queued2, err := stWeb.RequestRefresh(ctx)
+	if err != nil || queued2 || req2.State != RefreshStatePending {
+		t.Fatalf("expected duplicate pending rejected, got req=%+v queued=%v err=%v", req2, queued2, err)
+	}
+
+	// ClearRunningRefresh must preserve a pending request.
+	if err := stAgg.ClearRunningRefresh(ctx); err != nil {
+		t.Fatalf("ClearRunningRefresh while pending: %v", err)
+	}
+	peek, err := stWeb.GetRefreshRequest(ctx)
+	if err != nil || peek == nil || peek.State != RefreshStatePending {
+		t.Fatalf("expected pending request preserved by ClearRunningRefresh, got %+v err=%v", peek, err)
+	}
+
+	// Aggregator claims pending request -> transitions to running.
+	now = now.Add(2 * time.Second)
+	claimed, err = stAgg.ClaimRefreshRequest(ctx)
+	if err != nil || !claimed {
+		t.Fatalf("expected claim=(true, nil), got (%v, %v)", claimed, err)
+	}
+
+	// Second claim while running returns false.
+	claimedAgain, err := stAgg.ClaimRefreshRequest(ctx)
+	if err != nil || claimedAgain {
+		t.Fatalf("expected second claim=(false, nil), got (%v, %v)", claimedAgain, err)
+	}
+
+	// Web RequestRefresh while running returns busy (queued=false, state=running).
+	reqBusy, queuedBusy, err := stWeb.RequestRefresh(ctx)
+	if err != nil || queuedBusy || reqBusy.State != RefreshStateRunning {
+		t.Fatalf("expected running busy state, got req=%+v queued=%v err=%v", reqBusy, queuedBusy, err)
+	}
+
+	// Stale running state (after RefreshStaleTimeout) can be superseded by a fresh RequestRefresh.
+	now = now.Add(RefreshStaleTimeout + time.Minute)
+	reqFresh, queuedFresh, err := stWeb.RequestRefresh(ctx)
+	if err != nil || !queuedFresh || reqFresh.State != RefreshStatePending {
+		t.Fatalf("expected stale running request superseded, got req=%+v queued=%v err=%v", reqFresh, queuedFresh, err)
+	}
+
+	// MarkRefreshRunning upgrades pending -> running while preserving RequestedAt, and ClearRunningRefresh clears it.
+	if err := stAgg.MarkRefreshRunning(ctx); err != nil {
+		t.Fatalf("MarkRefreshRunning: %v", err)
+	}
+	running, err := stWeb.GetRefreshRequest(ctx)
+	if err != nil || running == nil || running.State != RefreshStateRunning || !running.RequestedAt.Equal(reqFresh.RequestedAt) {
+		t.Fatalf("expected running state preserving RequestedAt, got %+v err=%v", running, err)
+	}
+	if err := stAgg.ClearRunningRefresh(ctx); err != nil {
+		t.Fatalf("ClearRunningRefresh: %v", err)
+	}
+	afterClear, err := stWeb.GetRefreshRequest(ctx)
+	if err != nil || afterClear != nil {
+		t.Fatalf("expected nil after ClearRunningRefresh, got %+v err=%v", afterClear, err)
+	}
+}
+
+func TestGetRuntimeStatusBatched(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Empty initially.
+	rt, err := st.GetRuntimeStatus(ctx)
+	if err != nil || rt.Scheduler != nil || rt.Refresh != nil || rt.LastRun != nil {
+		t.Fatalf("expected empty RuntimeStatus, got (%+v, %v)", rt, err)
+	}
+
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextRun := time.Date(2026, 3, 8, 6, 30, 0, 0, loc)
+	if err := st.SetSchedulerState(ctx, SchedulerState{
+		Mode:      "daily",
+		Spec:      "06:30",
+		Timezone:  "America/New_York",
+		NextRunAt: nextRun,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.RequestRefresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetLastRunStats(ctx, LastRunStats{
+		CompletedAt:  time.Date(2026, 3, 8, 6, 0, 0, 0, time.UTC),
+		EditionDate:  "2026-03-08",
+		StoriesBuilt: 4,
+		SourcesOK:    3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err = st.GetRuntimeStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetRuntimeStatus: %v", err)
+	}
+	if rt.Scheduler == nil || rt.Scheduler.NextRunAt.Location().String() != "America/New_York" || !rt.Scheduler.NextRunAt.Equal(nextRun) {
+		t.Errorf("unexpected batched scheduler state: %+v", rt.Scheduler)
+	}
+	if rt.Refresh == nil || rt.Refresh.State != RefreshStatePending {
+		t.Errorf("unexpected batched refresh state: %+v", rt.Refresh)
+	}
+	if rt.LastRun == nil || rt.LastRun.StoriesBuilt != 4 || rt.LastRun.SourcesOK != 3 {
+		t.Errorf("unexpected batched last run stats: %+v", rt.LastRun)
+	}
+}
