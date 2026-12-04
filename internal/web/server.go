@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/ingest"
 	"github.com/jcucci/openlede/internal/pipeline"
 	"github.com/jcucci/openlede/internal/store"
@@ -31,6 +33,7 @@ type Server struct {
 	SiteTitle string
 	Store     *store.Store
 	Pipeline  *pipeline.Pipeline // optional; nil in read-only web container mode
+	Fetcher   *ingest.Fetcher    // SSRF-safe fetcher used for feed auto-discovery
 
 	baseCtx   context.Context
 	bgWG      *sync.WaitGroup
@@ -68,10 +71,18 @@ func NewServer(siteTitle string, st *store.Store, pipe *pipeline.Pipeline, lifec
 		}
 		tmpls[p] = t
 	}
+	var fetcher *ingest.Fetcher
+	if pipe != nil && pipe.Fetcher != nil {
+		fetcher = pipe.Fetcher
+	} else {
+		defCfg := config.Default()
+		fetcher = ingest.NewFetcher(defCfg.Ingest.UserAgent, time.Duration(defCfg.Ingest.TimeoutSeconds)*time.Second)
+	}
 	return &Server{
 		SiteTitle: siteTitle,
 		Store:     st,
 		Pipeline:  pipe,
+		Fetcher:   fetcher,
 		baseCtx:   lifecycleCtx,
 		bgWG:      bgWG,
 		templates: tmpls,
@@ -95,6 +106,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /sources", s.handleSourcesPage)
 	mux.HandleFunc("POST /sources", s.handleAddSource)
+	mux.HandleFunc("POST /sources/import", s.handleImportOPML)
+	mux.HandleFunc("GET /sources/export.opml", s.handleExportOPML)
 	mux.HandleFunc("POST /sources/{id}/toggle", s.handleToggleSource)
 	mux.HandleFunc("POST /sources/{id}/delete", s.handleDeleteSource)
 
@@ -647,6 +660,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "search.html", data)
 }
 
+func (s *Server) fetcher() *ingest.Fetcher {
+	if s.Fetcher != nil {
+		return s.Fetcher
+	}
+	defCfg := config.Default()
+	return ingest.NewFetcher(defCfg.Ingest.UserAgent, time.Duration(defCfg.Ingest.TimeoutSeconds)*time.Second)
+}
+
 func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 	sources, err := s.Store.ListSources(r.Context(), false)
 	if err != nil {
@@ -657,11 +678,48 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 		baseView
 		Sources []store.Source
 	}{
-		baseView: s.buildBaseView(r.Context(), "Sources", "sources", ""),
+		baseView: s.buildBaseView(r.Context(), "Sources", "sources", formatSourcesFlash(r.URL.Query())),
 		Sources:  sources,
 	}
 	s.render(w, "sources.html", data)
 }
+
+func formatSourcesFlash(q url.Values) string {
+	switch q.Get("status") {
+	case "source_added":
+		return "Source added."
+	case "source_discovered":
+		return "Feed auto-discovered and source added."
+	case "opml_imported":
+		added := parseNonNegInt(q.Get("added"))
+		skipped := parseNonNegInt(q.Get("skipped"))
+		invalid := parseNonNegInt(q.Get("invalid"))
+		if added == 0 && skipped == 0 && invalid == 0 {
+			return "OPML import complete: no feeds found in file."
+		}
+		var parts []string
+		parts = append(parts, fmt.Sprintf("%s added", pluralizeCount(added, "source", "sources")))
+		if skipped > 0 {
+			parts = append(parts, fmt.Sprintf("%s skipped", pluralizeCount(skipped, "duplicate", "duplicates")))
+		}
+		if invalid > 0 {
+			parts = append(parts, fmt.Sprintf("%s ignored", pluralizeCount(invalid, "invalid URL", "invalid URLs")))
+		}
+		return "OPML import complete: " + strings.Join(parts, ", ") + "."
+	default:
+		return ""
+	}
+}
+
+func parseNonNegInt(raw string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+const discoveryRequestTimeout = 20 * time.Second
 
 func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -674,9 +732,31 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "source URL must be a valid http:// or https:// address", http.StatusBadRequest)
 		return
 	}
+
+	discoverCtx, cancel := context.WithTimeout(r.Context(), discoveryRequestTimeout)
+	defer cancel()
+	discovered, err := s.fetcher().DiscoverFeed(discoverCtx, rawURL)
+	if err != nil {
+		log.Printf("feed discovery failed for %q: %v", rawURL, err)
+		switch {
+		case errors.Is(err, ingest.ErrBlockedAddress):
+			http.Error(w, "source URL or discovered feed points to a blocked non-public address", http.StatusBadRequest)
+		case errors.Is(err, ingest.ErrNoFeedFound):
+			http.Error(w, "no RSS, Atom, or JSON feed found at that URL", http.StatusBadRequest)
+		default:
+			http.Error(w, "unable to fetch or validate feed URL", http.StatusBadRequest)
+		}
+		return
+	}
+
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		name = discovered.Title
+	}
 	src := store.Source{
-		Name:          r.FormValue("name"),
-		URL:           rawURL,
+		Name:          name,
+		URL:           discovered.URL,
+		Kind:          discovered.Kind,
 		License:       r.FormValue("license"),
 		AllowFullCopy: r.FormValue("allow_full_copy") == "1",
 		Enabled:       true,
@@ -686,7 +766,118 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to add source (check that URL is valid and not a duplicate)", http.StatusBadRequest)
 		return
 	}
-	http.Redirect(w, r, "/sources", http.StatusSeeOther)
+	status := "source_added"
+	if discovered.Discovered {
+		status = "source_discovered"
+	}
+	http.Redirect(w, r, "/sources?status="+status, http.StatusSeeOther)
+}
+
+const maxOPMLUploadBytes = 2 << 20 // 2 MiB cap for OPML import
+
+func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOPMLUploadBytes)
+
+	var (
+		data []byte
+		err  error
+	)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err = r.ParseMultipartForm(maxOPMLUploadBytes); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "OPML file exceeds maximum size", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "invalid OPML upload", http.StatusBadRequest)
+			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		file, _, fileErr := r.FormFile("opml")
+		if fileErr != nil {
+			file, _, fileErr = r.FormFile("file")
+		}
+		if fileErr != nil {
+			http.Error(w, "please choose an OPML file to import", http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		data, err = io.ReadAll(io.LimitReader(file, maxOPMLUploadBytes+1))
+	} else {
+		data, err = io.ReadAll(r.Body)
+	}
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "OPML file exceeds maximum size", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "unable to read OPML upload", http.StatusBadRequest)
+		return
+	}
+	if len(data) > maxOPMLUploadBytes {
+		http.Error(w, "OPML file exceeds maximum size", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		http.Error(w, "please choose an OPML file to import", http.StatusBadRequest)
+		return
+	}
+
+	parsed, err := ingest.ParseOPML(data)
+	if err != nil {
+		log.Printf("parse OPML failed: %v", err)
+		http.Error(w, "invalid OPML file", http.StatusBadRequest)
+		return
+	}
+
+	toImport := make([]store.Source, 0, len(parsed.Entries))
+	for _, entry := range parsed.Entries {
+		toImport = append(toImport, store.Source{
+			Name:    entry.Name,
+			URL:     entry.URL,
+			Kind:    entry.Kind,
+			Enabled: true,
+		})
+	}
+
+	res, err := s.Store.ImportSources(r.Context(), toImport)
+	if err != nil {
+		s.internalError(w, "import OPML sources", err)
+		return
+	}
+
+	skipped := parsed.DuplicateInFile + res.Duplicate
+	invalid := parsed.InvalidURLs + res.Invalid
+	redirectURL := fmt.Sprintf("/sources?status=opml_imported&added=%d&skipped=%d&invalid=%d", res.Added, skipped, invalid)
+	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+}
+
+func (s *Server) handleExportOPML(w http.ResponseWriter, r *http.Request) {
+	sources, err := s.Store.ListSources(r.Context(), false)
+	if err != nil {
+		s.internalError(w, "export OPML sources", err)
+		return
+	}
+	entries := make([]ingest.OPMLEntry, 0, len(sources))
+	for _, src := range sources {
+		entries = append(entries, ingest.OPMLEntry{
+			Name: src.Name,
+			URL:  src.URL,
+			Kind: src.Kind,
+		})
+	}
+	data, err := ingest.MarshalOPML(s.SiteTitle+" Sources", entries, s.now().UTC())
+	if err != nil {
+		s.internalError(w, "marshal OPML", err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/x-opml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="openlede-sources.opml"`)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleToggleSource(w http.ResponseWriter, r *http.Request) {

@@ -1,22 +1,29 @@
 {{template "header" .}}
 
+{{if .Flash}}
+<div class="edition-bar">{{.Flash}}</div>
+{{end}}
+
 <section class="card">
   <h2 class="topic-heading">Add a News Source</h2>
   <form method="post" action="/sources">
     <div class="form-grid">
       <div>
-        <label for="name">Name</label>
-        <input id="name" name="name" type="text" placeholder="e.g. RNZ Sport" required>
+        <label for="url">Feed or Website URL</label>
+        <input id="url" name="url" type="url" placeholder="https://example.org or https://example.org/rss.xml" required>
       </div>
       <div>
-        <label for="url">Feed URL (RSS / Atom / JSON Feed)</label>
-        <input id="url" name="url" type="url" placeholder="https://example.org/rss.xml" required>
+        <label for="name">Name (optional)</label>
+        <input id="name" name="name" type="text" placeholder="Auto-filled from feed if blank">
       </div>
       <div>
         <label for="license">License (optional)</label>
         <input id="license" name="license" type="text" placeholder="e.g. CC-BY-4.0">
       </div>
     </div>
+    <p class="muted" style="font-size:0.84rem;margin:0.6rem 0 0;">
+      Paste a direct RSS, Atom, or JSON Feed URL, or a website homepage to auto-discover its feed.
+    </p>
     <p style="margin:0.85rem 0 0;">
       <label style="display:inline-flex;align-items:center;gap:0.45rem;color:var(--text);">
         <input type="checkbox" name="allow_full_copy" value="1">
@@ -27,6 +34,22 @@
       <button class="btn btn-primary" type="submit">Add Source</button>
     </p>
   </form>
+</section>
+
+<section class="card">
+  <h2 class="topic-heading">OPML Import &amp; Export</h2>
+  <div class="opml-controls">
+    <form class="opml-import-form" method="post" action="/sources/import" enctype="multipart/form-data">
+      <div class="opml-file-field">
+        <label for="opml">Import OPML 2.0 feed list</label>
+        <input id="opml" name="opml" type="file" accept=".opml,.xml,text/xml,application/xml,text/x-opml" required>
+      </div>
+      <button class="btn btn-primary" type="submit">Import OPML</button>
+    </form>
+    <div class="opml-export-box">
+      <a class="btn" href="/sources/export.opml">Export OPML</a>
+    </div>
+  </div>
 </section>
 
 <section class="card">

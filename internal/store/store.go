@@ -1243,6 +1243,75 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 	return res.LastInsertId()
 }
 
+// ImportSourcesResult summarizes a bulk source import (e.g. from OPML).
+type ImportSourcesResult struct {
+	Added     int
+	Duplicate int
+	Invalid   int
+}
+
+// ImportSources inserts non-duplicate HTTP/HTTPS sources in a single transaction,
+// leaving existing sources untouched.
+func (s *Store) ImportSources(ctx context.Context, sources []Source) (ImportSourcesResult, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ImportSourcesResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT OR IGNORE INTO sources (name, url, kind, license, allow_full_copy, enabled, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return ImportSourcesResult{}, err
+	}
+	defer stmt.Close()
+
+	nowStr := s.now().UTC().Format(time.RFC3339)
+	var result ImportSourcesResult
+	for _, src := range sources {
+		srcURL := strings.TrimSpace(src.URL)
+		if err := validateHTTPURL(srcURL); err != nil {
+			result.Invalid++
+			continue
+		}
+		name := strings.TrimSpace(src.Name)
+		if name == "" {
+			name = srcURL
+		}
+		kind := strings.TrimSpace(src.Kind)
+		if kind == "" {
+			kind = "auto"
+		}
+		res, err := stmt.ExecContext(ctx,
+			name,
+			srcURL,
+			kind,
+			strings.TrimSpace(src.License),
+			boolToInt(src.AllowFullCopy),
+			boolToInt(src.Enabled),
+			nowStr,
+		)
+		if err != nil {
+			return ImportSourcesResult{}, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return ImportSourcesResult{}, err
+		}
+		if affected > 0 {
+			result.Added++
+		} else {
+			result.Duplicate++
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return ImportSourcesResult{}, err
+	}
+	return result, nil
+}
+
 func (s *Store) SetSourceEnabled(ctx context.Context, id int64, enabled bool) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = ? WHERE id = ?`, boolToInt(enabled), id)
 	return err

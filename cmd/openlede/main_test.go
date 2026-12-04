@@ -1,20 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/jcucci/openlede/internal/config"
+	"github.com/jcucci/openlede/internal/ingest"
 	"github.com/jcucci/openlede/internal/pipeline"
 	"github.com/jcucci/openlede/internal/schedule"
 	"github.com/jcucci/openlede/internal/store"
@@ -246,5 +251,137 @@ func TestPortainerStackZeroHostConfigFiles(t *testing.T) {
 	}
 	if len(cfg.Sources) == 0 || len(cfg.Interests) == 0 {
 		t.Errorf("expected starter sources and interests in config.example.yaml, got %d sources / %d interests", len(cfg.Sources), len(cfg.Interests))
+	}
+}
+
+type cliRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn cliRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestCLISourceAddDiscoveryAndSSRF(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	siteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<html><head><link rel="alternate" type="application/atom+xml" href="/blog/atom.xml"></head></html>`)
+		case "/blog/atom.xml":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			fmt.Fprint(w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>CLI Blog</title></feed>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer siteSrv.Close()
+
+	f := ingest.NewFetcher("TestCLI", 5*time.Second)
+	f.AllowPrivateNetworks = true
+
+	var out bytes.Buffer
+	if err := runSourceAdd(ctx, st, f, &out, "", siteSrv.URL+"/", "CC-BY-4.0", true); err != nil {
+		t.Fatalf("runSourceAdd(discovery): %v", err)
+	}
+	if !strings.Contains(out.String(), "discovered feed "+siteSrv.URL+"/blog/atom.xml") {
+		t.Errorf("expected discovery output, got %q", out.String())
+	}
+
+	sources, err := st.ListSources(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 1 || sources[0].Name != "CLI Blog" || sources[0].URL != siteSrv.URL+"/blog/atom.xml" || sources[0].Kind != "atom" || !sources[0].AllowFullCopy {
+		t.Fatalf("unexpected source saved by CLI add: %+v", sources)
+	}
+
+	// SSRF check: discovered loopback feed is blocked when AllowPrivateNetworks is false.
+	var secretHits atomic.Int32
+	secretSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secretHits.Add(1)
+		fmt.Fprint(w, `<rss version="2.0"><channel><title>Secret</title></channel></rss>`)
+	}))
+	defer secretSrv.Close()
+
+	strictFetcher := ingest.NewFetcher("TestCLI", 5*time.Second)
+	origTransport := strictFetcher.Client.Transport
+	strictFetcher.Client.Transport = cliRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "public.example" {
+			body := fmt.Sprintf(`<html><head><link rel="alternate" type="application/rss+xml" href="%s/secret.xml"></head></html>`, secretSrv.URL)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		}
+		return origTransport.RoundTrip(req)
+	})
+
+	err = runSourceAdd(ctx, st, strictFetcher, &out, "", "https://public.example/", "", false)
+	if !errors.Is(err, ingest.ErrBlockedAddress) {
+		t.Errorf("expected ErrBlockedAddress from CLI source add SSRF test, got %v", err)
+	}
+	if secretHits.Load() != 0 {
+		t.Errorf("secret server must never be contacted, got %d hits", secretHits.Load())
+	}
+}
+
+func TestCLISourceImportAndExport(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.AddSource(ctx, store.Source{
+		Name:    "Seeded Feed",
+		URL:     "https://seeded.example/rss.xml",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	opmlInput := `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>CLI Import</title></head>
+  <body>
+    <outline text="Seeded Dup" xmlUrl="https://seeded.example/rss.xml"/>
+    <outline text="New Feed" xmlUrl="https://new.example/feed.xml"/>
+    <outline text="Invalid" xmlUrl="ftp://bad.example/feed.xml"/>
+  </body>
+</opml>`
+
+	var importOut bytes.Buffer
+	if err := runSourceImport(ctx, st, strings.NewReader(opmlInput), &importOut); err != nil {
+		t.Fatalf("runSourceImport: %v", err)
+	}
+	if !strings.Contains(importOut.String(), "imported 1 sources (1 duplicates skipped, 1 invalid URLs ignored)") {
+		t.Errorf("unexpected CLI import output: %q", importOut.String())
+	}
+
+	var exportOut bytes.Buffer
+	if err := runSourceExport(ctx, st, "OpenLede CLI", &exportOut); err != nil {
+		t.Fatalf("runSourceExport: %v", err)
+	}
+	parsed, err := ingest.ParseOPML(exportOut.Bytes())
+	if err != nil {
+		t.Fatalf("ParseOPML(CLI export): %v", err)
+	}
+	if len(parsed.Entries) != 2 {
+		t.Fatalf("expected 2 exported sources, got %d: %+v", len(parsed.Entries), parsed.Entries)
+	}
+
+	// Oversized CLI OPML input returns explicit size-limit error instead of truncating.
+	oversized := bytes.Repeat([]byte("a"), maxOPMLCLIBytes+1)
+	if err := runSourceImport(ctx, st, bytes.NewReader(oversized), &importOut); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Errorf("expected explicit size-limit error for oversized CLI OPML, got %v", err)
 	}
 }
