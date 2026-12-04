@@ -2,14 +2,19 @@ package paywall
 
 import (
 	"encoding/json"
+	"errors"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"golang.org/x/net/html"
 
 	"github.com/jcucci/openlede/internal/ingest"
 )
+
+// ErrInvalidDomain is returned when a domain or URL cannot be normalized to a valid hostname.
+var ErrInvalidDomain = errors.New("invalid domain")
 
 // Status constants for paywall checks.
 const (
@@ -36,11 +41,8 @@ type Result struct {
 func NewDetector(blockedDomains, allowedCopyLicenses []string) *Detector {
 	blocked := make(map[string]struct{}, len(blockedDomains))
 	for _, d := range blockedDomains {
-		d = strings.ToLower(strings.TrimSpace(d))
-		d = strings.TrimSuffix(d, ".")
-		d = strings.TrimPrefix(d, "www.")
-		if d != "" {
-			blocked[d] = struct{}{}
+		if norm, err := NormalizeDomain(d); err == nil {
+			blocked[norm] = struct{}{}
 		}
 	}
 	allowed := make(map[string]struct{}, len(allowedCopyLicenses))
@@ -56,15 +58,166 @@ func NewDetector(blockedDomains, allowedCopyLicenses []string) *Detector {
 	}
 }
 
+// WithAdditionalBlockedDomains returns a new Detector with extra blocked domains merged
+// onto d's configured domains and allowed copy licenses without mutating d.
+func (d *Detector) WithAdditionalBlockedDomains(extra []string) *Detector {
+	blocked := make(map[string]struct{}, len(d.blockedDomains)+len(extra))
+	for domain := range d.blockedDomains {
+		blocked[domain] = struct{}{}
+	}
+	for _, raw := range extra {
+		if norm, err := NormalizeDomain(raw); err == nil {
+			blocked[norm] = struct{}{}
+		}
+	}
+	allowed := make(map[string]struct{}, len(d.allowedCopyLicenses))
+	for lic := range d.allowedCopyLicenses {
+		allowed[lic] = struct{}{}
+	}
+	return &Detector{
+		blockedDomains:      blocked,
+		allowedCopyLicenses: allowed,
+	}
+}
+
+// NormalizeDomain validates and normalizes a bare domain (e.g. "www.Example.com.") or
+// HTTP(S) URL (e.g. "https://www.example.com/article") into a canonical lowercase hostname.
+func NormalizeDomain(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ErrInvalidDomain
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return "", ErrInvalidDomain
+		}
+	}
+
+	var host string
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.User != nil {
+			return "", ErrInvalidDomain
+		}
+		if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+			return "", ErrInvalidDomain
+		}
+		host = u.Hostname()
+	} else {
+		if strings.ContainsAny(s, ":@\\") {
+			return "", ErrInvalidDomain
+		}
+		u, err := url.Parse("https://" + s)
+		if err != nil || u.User != nil {
+			return "", ErrInvalidDomain
+		}
+		host = u.Hostname()
+	}
+
+	host = normalizeHost(host)
+	if !isValidDomain(host) {
+		return "", ErrInvalidDomain
+	}
+	return host, nil
+}
+
+// ExtractDomain extracts and normalizes the hostname from an HTTP(S) URL.
+func ExtractDomain(rawURL string) (string, error) {
+	s := strings.TrimSpace(rawURL)
+	if !strings.Contains(s, "://") {
+		return "", ErrInvalidDomain
+	}
+	return NormalizeDomain(s)
+}
+
+// NormalizeDomains normalizes, deduplicates, and sorts a slice of domains.
+func NormalizeDomains(domains []string) []string {
+	if len(domains) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(domains))
+	out := make([]string, 0, len(domains))
+	for _, raw := range domains {
+		norm, err := NormalizeDomain(raw)
+		if err != nil {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// MatchesDomain reports whether normalized host equals blockedDomain or is a subdomain of it.
+func MatchesDomain(host, blockedDomain string) bool {
+	if host == "" || blockedDomain == "" {
+		return false
+	}
+	return host == blockedDomain || strings.HasSuffix(host, "."+blockedDomain)
+}
+
+// URLMatchesDomain reports whether rawURL's hostname matches blockedDomain (exact or subdomain).
+func URLMatchesDomain(rawURL, blockedDomain string) bool {
+	blocked, err := NormalizeDomain(blockedDomain)
+	if err != nil {
+		return false
+	}
+	host, err := ExtractDomain(rawURL)
+	if err != nil {
+		return false
+	}
+	return MatchesDomain(host, blocked)
+}
+
+func normalizeHost(raw string) string {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	host = strings.TrimSuffix(host, ".")
+	if strings.HasPrefix(host, "www.") && strings.Count(host, ".") >= 2 {
+		host = strings.TrimPrefix(host, "www.")
+	}
+	return host
+}
+
+func isValidDomain(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if !isASCIIAlnum(label[0]) || !isASCIIAlnum(label[len(label)-1]) {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !isASCIIAlnum(c) && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
 // IsBlockedURL returns true when the URL's host matches a configured paywalled domain.
 func (d *Detector) IsBlockedURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	host = strings.TrimSuffix(host, ".")
-	host = strings.TrimPrefix(host, "www.")
+	host := normalizeHost(u.Hostname())
 	if host == "" {
 		return false
 	}
@@ -72,7 +225,7 @@ func (d *Detector) IsBlockedURL(rawURL string) bool {
 		return true
 	}
 	for domain := range d.blockedDomains {
-		if strings.HasSuffix(host, "."+domain) {
+		if MatchesDomain(host, domain) {
 			return true
 		}
 	}

@@ -120,4 +120,61 @@
   {{end}}
 </section>
 
+<section class="card" id="blocked-domains">
+  <h2 class="topic-heading">Blocked Paywall Domains ({{len .BlockedDomains}} Custom)</h2>
+  <p class="muted" style="font-size:0.86rem;margin:0 0 0.85rem;">
+    Articles from blocked domains (and their subdomains) are skipped during ingestion. Custom domains are saved in SQLite and merged with <code>config.yaml</code> defaults at runtime.
+  </p>
+  <form class="blocked-domain-form" method="post" action="/sources/blocked-domains">
+    <div class="blocked-domain-field">
+      <label for="blocked-domain">Domain or article URL to block</label>
+      <input id="blocked-domain" name="domain" type="text" placeholder="e.g. example.com or https://www.example.com/article" required>
+    </div>
+    <button class="btn btn-primary" type="submit">Block Domain</button>
+  </form>
+
+  {{if .BlockedDomains}}
+  <table style="margin-top:1rem;">
+    <thead>
+      <tr>
+        <th>Domain</th>
+        <th>Added</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .BlockedDomains}}
+      <tr>
+        <td>
+          <code>{{.Domain}}</code>
+          {{if .InConfig}}<span class="pill read-badge" style="margin-left:0.35rem;">Also in config</span>{{end}}
+        </td>
+        <td class="muted">{{if .CreatedAtStr}}{{.CreatedAtStr}}{{else}}&mdash;{{end}}</td>
+        <td>
+          <form class="inline-form" method="post" action="/sources/blocked-domains/delete">
+            <input type="hidden" name="domain" value="{{.Domain}}">
+            <button class="btn btn-sm btn-danger" type="submit">Remove</button>
+          </form>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="muted" style="margin:0.85rem 0 0;">No custom blocked domains yet. Add one above or click &ldquo;Mark domain paywalled&rdquo; on any story source.</p>
+  {{end}}
+
+  {{if .ConfigBlockedDomains}}
+  <details class="blocked-defaults">
+    <summary>Built-in &amp; config.yaml defaults ({{len .ConfigBlockedDomains}})</summary>
+    <p class="muted" style="font-size:0.82rem;margin:0.55rem 0 0.5rem;">
+      Managed via <code>paywall.blocked_domains</code> and <code>paywall.extra_blocked_domains</code> in <code>config.yaml</code>.
+    </p>
+    <div class="domain-chips">
+      {{range .ConfigBlockedDomains}}<span class="domain-chip"><code>{{.}}</code></span>{{end}}
+    </div>
+  </details>
+  {{end}}
+</section>
+
 {{template "footer" .}}

@@ -61,3 +61,101 @@ func TestDetector(t *testing.T) {
 		t.Errorf("expected CC-BY-4.0 allow copy, got %+v", res)
 	}
 }
+
+func TestNormalizeDomainAndMerging(t *testing.T) {
+	validCases := []struct {
+		in   string
+		want string
+	}{
+		{"example.com", "example.com"},
+		{"  WWW.Example.COM.  ", "example.com"},
+		{"https://www.nytimes.com/2026/12/04/world/story.html?ref=hp", "nytimes.com"},
+		{"http://sub.wsj.com:8443/article", "sub.wsj.com"},
+		{"news.example.co.uk/section/tech", "news.example.co.uk"},
+		{"www.com", "www.com"},
+		{"127.0.0.1", "127.0.0.1"},
+		{"http://127.0.0.1:8080/post", "127.0.0.1"},
+	}
+	for _, tc := range validCases {
+		got, err := NormalizeDomain(tc.in)
+		if err != nil {
+			t.Errorf("NormalizeDomain(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeDomain(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		"com",
+		"com.",
+		"www.",
+		".example.com",
+		"example..com",
+		"-bad.com",
+		"bad-.com",
+		"bad_host.com",
+		"bad host.com",
+		"javascript:alert(1)",
+		"ftp://example.com/file",
+		"https://user:pass@example.com/path",
+		"*.example.com",
+	}
+	for _, in := range invalidCases {
+		if got, err := NormalizeDomain(in); err == nil {
+			t.Errorf("NormalizeDomain(%q) = %q, expected error", in, got)
+		}
+	}
+
+	// URLMatchesDomain must match exact & subdomains but not suffix-collision or path mentions.
+	if !URLMatchesDomain("https://www.example.com/story", "example.com") {
+		t.Error("expected www.example.com to match example.com")
+	}
+	if !URLMatchesDomain("https://sports.example.com/story", "example.com") {
+		t.Error("expected subdomain sports.example.com to match example.com")
+	}
+	if URLMatchesDomain("https://notexample.com/story", "example.com") {
+		t.Error("expected notexample.com NOT to match example.com")
+	}
+	if URLMatchesDomain("https://good.org/about/example.com", "example.com") {
+		t.Error("expected path mention NOT to match example.com")
+	}
+
+	// NewDetector and WithAdditionalBlockedDomains must normalize URL entries and ignore invalid/bare-TLD entries.
+	base := NewDetector([]string{"https://www.wsj.com/markets", "com", "not a domain"}, []string{"CC-BY-4.0"})
+	if !base.IsBlockedURL("https://wsj.com/1") {
+		t.Error("NewDetector must normalize URL-formatted config entries")
+	}
+	if base.IsBlockedURL("https://open.com/article") {
+		t.Error("NewDetector must ignore invalid bare-TLD entries like 'com'")
+	}
+
+	merged := base.WithAdditionalBlockedDomains([]string{"paywalled.example.com", "https://www.locked.example.org/a", "org", "bad host"})
+	if base.IsBlockedURL("https://paywalled.example.com/1") {
+		t.Error("base detector must remain immutable")
+	}
+	if !merged.IsBlockedURL("https://wsj.com/1") {
+		t.Error("merged detector must retain base config domain")
+	}
+	if !merged.IsBlockedURL("https://news.paywalled.example.com/1") {
+		t.Error("merged detector must block custom domain and its subdomains")
+	}
+	if !merged.IsBlockedURL("https://locked.example.org/2") {
+		t.Error("merged detector must normalize extra domains")
+	}
+	if merged.IsBlockedURL("https://open.org/article") {
+		t.Error("WithAdditionalBlockedDomains must ignore invalid bare-TLD entries like 'org'")
+	}
+	if !merged.IsCopyAllowed("CC-BY-4.0") {
+		t.Error("merged detector must retain allowedCopyLicenses")
+	}
+
+	// NormalizeDomains deduplicates and sorts.
+	normed := NormalizeDomains([]string{"www.wsj.com", "FT.COM.", "wsj.com", "invalid"})
+	if len(normed) != 2 || normed[0] != "ft.com" || normed[1] != "wsj.com" {
+		t.Errorf("NormalizeDomains = %v, want [ft.com wsj.com]", normed)
+	}
+}

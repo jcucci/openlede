@@ -746,3 +746,76 @@ tr.is-paused {
 tr.is-paused:hover {
   opacity: 1;
 }
+
+.pill.paywalled-badge {
+  background: var(--badge-error-bg);
+  color: var(--badge-error-fg);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+
+.source-item-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem 0.75rem;
+}
+
+.source-item-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.source-item.is-paywalled {
+  opacity: 0.78;
+}
+
+.source-item.is-paywalled:hover {
+  opacity: 1;
+}
+
+.blocked-domain-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.65rem;
+}
+
+.blocked-domain-field {
+  flex: 1 1 260px;
+}
+
+.blocked-defaults {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.86rem;
+}
+
+.blocked-defaults summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.domain-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.domain-chip {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
