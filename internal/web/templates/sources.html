@@ -55,18 +55,24 @@
 <section class="card">
   <h2 class="topic-heading">Configured Sources ({{len .Sources}})</h2>
   {{if .Sources}}
+  <div class="source-health-summary">
+    {{if gt .HealthyCount 0}}<span class="pill health-healthy">{{.HealthyCount}} Healthy</span>{{end}}
+    {{if gt .WarningCount 0}}<span class="pill health-warning">{{.WarningCount}} Warning</span>{{end}}
+    {{if gt .FailingCount 0}}<span class="pill health-failing">{{.FailingCount}} Failing</span>{{end}}
+    {{if gt .PendingCount 0}}<span class="pill health-pending">{{.PendingCount}} Pending</span>{{end}}
+  </div>
   <table>
     <thead>
       <tr>
         <th>Source</th>
         <th>License / Copy</th>
-        <th>Status</th>
+        <th>Health</th>
         <th>Actions</th>
       </tr>
     </thead>
     <tbody>
       {{range .Sources}}
-      <tr>
+      <tr class="source-row-{{.Health}}{{if not .Enabled}} is-paused{{end}}">
         <td>
           <strong>{{.Name}}</strong><br>
           <span class="muted" style="font-size:0.8rem;word-break:break-all;">{{.URL}}</span>
@@ -76,17 +82,34 @@
           {{if .AllowFullCopy}}<br><span class="pill open-copy">Copy allowed</span>{{end}}
         </td>
         <td>
-          {{if .Enabled}}Active{{else}}<span class="muted">Paused</span>{{end}}
-          {{if .LastFetchedAt}}<br><span class="muted" style="font-size:0.78rem;">{{.LastFetchedAt.Format "Jan 02 15:04"}}</span>{{end}}
+          <div class="source-badges">
+            <span class="pill health-{{.Health}}">{{.HealthLabel}}</span>
+            {{if not .Enabled}}<span class="pill read-badge">Paused</span>{{end}}
+          </div>
+          {{if .LastFetchedStr}}<div class="source-meta muted">Last OK: {{.LastFetchedStr}}</div>{{end}}
+          {{if gt .ConsecutiveFailures 0}}
+          <div class="source-error-box">
+            <div class="source-error-meta">{{.FailureLabel}}{{if .LastErrorAtStr}} · {{.LastErrorAtStr}}{{end}}</div>
+            {{if .LastError}}<div class="source-error-msg">{{.LastError}}</div>{{end}}
+            {{if .InBackoff}}<div class="source-backoff-note">Backing off until {{.NextRetryAtStr}}</div>{{end}}
+          </div>
+          {{end}}
         </td>
         <td>
-          <form class="inline-form" method="post" action="/sources/{{.ID}}/toggle">
-            <input type="hidden" name="enabled" value="{{if .Enabled}}0{{else}}1{{end}}">
-            <button class="btn" type="submit">{{if .Enabled}}Pause{{else}}Enable{{end}}</button>
-          </form>
-          <form class="inline-form" method="post" action="/sources/{{.ID}}/delete">
-            <button class="btn btn-danger" type="submit">Delete</button>
-          </form>
+          <div class="source-actions">
+            {{if .ShowRetry}}
+            <form class="inline-form" method="post" action="/sources/{{.ID}}/retry">
+              <button class="btn btn-sm" type="submit">Retry</button>
+            </form>
+            {{end}}
+            <form class="inline-form" method="post" action="/sources/{{.ID}}/toggle">
+              <input type="hidden" name="enabled" value="{{if .Enabled}}0{{else}}1{{end}}">
+              <button class="btn btn-sm" type="submit">{{if .Enabled}}Pause{{else}}Enable{{end}}</button>
+            </form>
+            <form class="inline-form" method="post" action="/sources/{{.ID}}/delete">
+              <button class="btn btn-sm btn-danger" type="submit">Delete</button>
+            </form>
+          </div>
         </td>
       </tr>
       {{end}}

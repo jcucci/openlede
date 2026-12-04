@@ -137,20 +137,67 @@ func isCarrierGradeNAT(ip netip.Addr) bool {
 	return ip.Is4() && cgnatPrefix.Contains(ip)
 }
 
+// ConditionalHeaders carries HTTP validator headers for conditional GET requests.
+type ConditionalHeaders struct {
+	ETag         string
+	LastModified string
+}
+
+// FeedFetchResult captures the outcome of a conditional feed fetch.
+type FeedFetchResult struct {
+	Items        []FeedItem
+	NotModified  bool   // true when the server responded HTTP 304 Not Modified
+	ETag         string // response ETag header (trimmed), if present
+	LastModified string // response Last-Modified header (trimmed), if present
+	FinalURL     string
+	StatusCode   int
+}
+
 // FetchFeed downloads and parses an RSS 2.0, Atom 1.0, or JSON Feed 1.1 URL.
 func (f *Fetcher) FetchFeed(ctx context.Context, feedURL string, maxItems int) ([]FeedItem, error) {
-	body, _, finalURL, err := f.getWithAccept(ctx, feedURL, AcceptFeed)
+	res, err := f.FetchFeedConditional(ctx, feedURL, maxItems, ConditionalHeaders{})
 	if err != nil {
 		return nil, err
 	}
-	items, err := ParseFeed(body, finalURL)
+	return res.Items, nil
+}
+
+// FetchFeedConditional downloads and parses an RSS 2.0, Atom 1.0, or JSON Feed 1.1 URL
+// using optional If-None-Match / If-Modified-Since validators. On HTTP 304 Not Modified,
+// FeedFetchResult.NotModified is true and Items is nil with err == nil.
+func (f *Fetcher) FetchFeedConditional(ctx context.Context, feedURL string, maxItems int, cond ConditionalHeaders) (FeedFetchResult, error) {
+	resp, err := f.fetchResponseWithHeaders(ctx, feedURL, AcceptFeed, cond)
 	if err != nil {
-		return nil, fmt.Errorf("parse feed %q: %w", feedURL, err)
+		return FeedFetchResult{
+			StatusCode: resp.StatusCode,
+			FinalURL:   resp.FinalURL,
+		}, err
+	}
+	res := FeedFetchResult{
+		ETag:         resp.ETag,
+		LastModified: resp.LastModified,
+		FinalURL:     resp.FinalURL,
+		StatusCode:   resp.StatusCode,
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		res.NotModified = true
+		if res.ETag == "" {
+			res.ETag = strings.TrimSpace(cond.ETag)
+		}
+		if res.LastModified == "" {
+			res.LastModified = strings.TrimSpace(cond.LastModified)
+		}
+		return res, nil
+	}
+	items, err := ParseFeed(resp.Body, resp.FinalURL)
+	if err != nil {
+		return res, fmt.Errorf("parse feed %q: %w", feedURL, err)
 	}
 	if maxItems > 0 && len(items) > maxItems {
 		items = items[:maxItems]
 	}
-	return items, nil
+	res.Items = items
+	return res, nil
 }
 
 // Get fetches an HTML article page returning body bytes, HTTP status code, and final resolved URL.
@@ -159,10 +206,12 @@ func (f *Fetcher) Get(ctx context.Context, targetURL string) ([]byte, int, strin
 }
 
 type httpResponse struct {
-	Body        []byte
-	StatusCode  int
-	ContentType string
-	FinalURL    string
+	Body         []byte
+	StatusCode   int
+	ContentType  string
+	FinalURL     string
+	ETag         string
+	LastModified string
 }
 
 func (f *Fetcher) getWithAccept(ctx context.Context, targetURL, accept string) ([]byte, int, string, error) {
@@ -171,6 +220,23 @@ func (f *Fetcher) getWithAccept(ctx context.Context, targetURL, accept string) (
 }
 
 func (f *Fetcher) fetchResponse(ctx context.Context, targetURL, accept string) (httpResponse, error) {
+	return f.fetchResponseWithHeaders(ctx, targetURL, accept, ConditionalHeaders{})
+}
+
+func isValidHeaderValidator(v string) bool {
+	if v == "" {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		b := v[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *Fetcher) fetchResponseWithHeaders(ctx context.Context, targetURL, accept string, cond ConditionalHeaders) (httpResponse, error) {
 	if _, err := ValidateHTTPURL(targetURL); err != nil {
 		return httpResponse{}, err
 	}
@@ -184,6 +250,15 @@ func (f *Fetcher) fetchResponse(ctx context.Context, targetURL, accept string) (
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
+	sentConditional := false
+	if etag := strings.TrimSpace(cond.ETag); isValidHeaderValidator(etag) {
+		req.Header.Set("If-None-Match", etag)
+		sentConditional = true
+	}
+	if lm := strings.TrimSpace(cond.LastModified); isValidHeaderValidator(lm) {
+		req.Header.Set("If-Modified-Since", lm)
+		sentConditional = true
+	}
 
 	resp, err := f.Client.Do(req)
 	if err != nil {
@@ -196,17 +271,28 @@ func (f *Fetcher) fetchResponse(ctx context.Context, targetURL, accept string) (
 		finalURL = resp.Request.URL.String()
 	}
 
+	out := httpResponse{
+		StatusCode:   resp.StatusCode,
+		ContentType:  resp.Header.Get("Content-Type"),
+		FinalURL:     finalURL,
+		ETag:         strings.TrimSpace(resp.Header.Get("ETag")),
+		LastModified: strings.TrimSpace(resp.Header.Get("Last-Modified")),
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		// Drain any tiny trailing bytes so keep-alive connections can be reused.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if !sentConditional {
+			return out, fmt.Errorf("unexpected http 304 fetching %s without conditional headers", targetURL)
+		}
+		return out, nil
+	}
+
 	limit := f.MaxBytes
 	if limit <= 0 {
 		limit = 4 << 20
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-	out := httpResponse{
-		Body:        data,
-		StatusCode:  resp.StatusCode,
-		ContentType: resp.Header.Get("Content-Type"),
-		FinalURL:    finalURL,
-	}
+	out.Body = data
 	if err != nil {
 		return out, err
 	}

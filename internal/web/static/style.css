@@ -14,6 +14,8 @@
   --badge-saved-fg: #5b2e91;
   --badge-read-bg: #eceae4;
   --badge-read-fg: #5f5b52;
+  --badge-error-bg: #fdecec;
+  --badge-error-fg: #9f2d2d;
   --mark-bg: #fff0a6;
   --mark-fg: #1b1a17;
   --danger: #9f2d2d;
@@ -36,6 +38,8 @@
     --badge-saved-fg: #cbb2f5;
     --badge-read-bg: #2a2a26;
     --badge-read-fg: #a6a196;
+    --badge-error-bg: #3d1b1b;
+    --badge-error-fg: #f28b8b;
     --mark-bg: #5a4a12;
     --mark-fg: #fff4c2;
     --danger: #e07070;
@@ -270,6 +274,37 @@ footer.site-footer {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   vertical-align: middle;
+}
+
+.pill.health-healthy,
+.pill.health-warning,
+.pill.health-failing,
+.pill.health-pending {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+
+.pill.health-healthy {
+  background: var(--badge-open-bg);
+  color: var(--badge-open-fg);
+}
+
+.pill.health-warning {
+  background: var(--badge-update-bg);
+  color: var(--badge-update-fg);
+}
+
+.pill.health-failing {
+  background: var(--badge-error-bg);
+  color: var(--badge-error-fg);
+}
+
+.pill.health-pending {
+  background: var(--badge-read-bg);
+  color: var(--badge-read-fg);
 }
 
 .pill-count {
@@ -642,4 +677,72 @@ th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: u
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+.source-health-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 0.85rem;
+}
+
+.source-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.source-meta {
+  font-size: 0.78rem;
+  margin-top: 0.25rem;
+}
+
+.source-error-box {
+  margin-top: 0.35rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 0.78rem;
+  max-width: 300px;
+}
+
+.source-row-failing .source-error-box {
+  border-color: var(--badge-error-fg);
+}
+
+.source-error-meta {
+  font-weight: 600;
+  color: var(--badge-error-fg);
+}
+
+.source-row-warning .source-error-meta {
+  color: var(--badge-update-fg);
+}
+
+.source-error-msg {
+  margin-top: 0.2rem;
+  color: var(--text);
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.74rem;
+}
+
+.source-backoff-note {
+  margin-top: 0.2rem;
+  color: var(--muted);
+}
+
+.source-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+tr.is-paused {
+  opacity: 0.78;
+}
+tr.is-paused:hover {
+  opacity: 1;
 }

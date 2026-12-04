@@ -109,6 +109,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /sources/import", s.handleImportOPML)
 	mux.HandleFunc("GET /sources/export.opml", s.handleExportOPML)
 	mux.HandleFunc("POST /sources/{id}/toggle", s.handleToggleSource)
+	mux.HandleFunc("POST /sources/{id}/retry", s.handleRetrySource)
 	mux.HandleFunc("POST /sources/{id}/delete", s.handleDeleteSource)
 
 	mux.HandleFunc("GET /interests", s.handleInterestsPage)
@@ -168,6 +169,11 @@ func (s *Server) now() time.Time {
 }
 
 func (s *Server) buildBaseView(ctx context.Context, pageTitle, activeNav, flash string) baseView {
+	bv, _ := s.buildBaseViewWithLoc(ctx, pageTitle, activeNav, flash)
+	return bv
+}
+
+func (s *Server) buildBaseViewWithLoc(ctx context.Context, pageTitle, activeNav, flash string) (baseView, *time.Location) {
 	now := s.now()
 	runtimeStatus, _ := s.Store.GetRuntimeStatus(ctx)
 	schedState := runtimeStatus.Scheduler
@@ -218,7 +224,7 @@ func (s *Server) buildBaseView(ctx context.Context, pageTitle, activeNav, flash 
 		LastRunShort:   lastRunShort,
 		LastRunDetail:  lastRunDetail,
 		NextRunFooter:  nextRunFooter,
-	}
+	}, displayLoc
 }
 
 func formatScheduleStatus(state *store.SchedulerState, now time.Time) string {
@@ -322,17 +328,19 @@ type searchResultView struct {
 }
 
 type healthLastRun struct {
-	OK              bool      `json:"ok"`
-	CompletedAt     time.Time `json:"completed_at"`
-	EditionDate     string    `json:"edition_date"`
-	StoriesBuilt    int       `json:"stories_built"`
-	ArticlesIngest  int       `json:"articles_ingested"`
-	SourcesOK       int       `json:"sources_ok"`
-	SourcesFailed   int       `json:"sources_failed"`
-	PaywalledSkip   int       `json:"paywalled_skipped"`
-	FetchErrorSkip  int       `json:"fetch_error_skipped"`
-	SummariesReused int       `json:"summaries_reused"`
-	DurationMs      int64     `json:"duration_ms"`
+	OK                 bool      `json:"ok"`
+	CompletedAt        time.Time `json:"completed_at"`
+	EditionDate        string    `json:"edition_date"`
+	StoriesBuilt       int       `json:"stories_built"`
+	ArticlesIngest     int       `json:"articles_ingested"`
+	SourcesOK          int       `json:"sources_ok"`
+	SourcesNotModified int       `json:"sources_not_modified,omitempty"`
+	SourcesBackedOff   int       `json:"sources_backed_off,omitempty"`
+	SourcesFailed      int       `json:"sources_failed"`
+	PaywalledSkip      int       `json:"paywalled_skipped"`
+	FetchErrorSkip     int       `json:"fetch_error_skipped"`
+	SummariesReused    int       `json:"summaries_reused"`
+	DurationMs         int64     `json:"duration_ms"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -351,17 +359,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		if rt.LastRun != nil {
 			payload["last_run"] = healthLastRun{
-				OK:              rt.LastRun.Error == "",
-				CompletedAt:     rt.LastRun.CompletedAt,
-				EditionDate:     rt.LastRun.EditionDate,
-				StoriesBuilt:    rt.LastRun.StoriesBuilt,
-				ArticlesIngest:  rt.LastRun.ArticlesIngest,
-				SourcesOK:       rt.LastRun.SourcesOK,
-				SourcesFailed:   rt.LastRun.SourcesFailed,
-				PaywalledSkip:   rt.LastRun.PaywalledSkip,
-				FetchErrorSkip:  rt.LastRun.FetchErrorSkip,
-				SummariesReused: rt.LastRun.SummariesReused,
-				DurationMs:      rt.LastRun.DurationMs,
+				OK:                 rt.LastRun.Error == "",
+				CompletedAt:        rt.LastRun.CompletedAt,
+				EditionDate:        rt.LastRun.EditionDate,
+				StoriesBuilt:       rt.LastRun.StoriesBuilt,
+				ArticlesIngest:     rt.LastRun.ArticlesIngest,
+				SourcesOK:          rt.LastRun.SourcesOK,
+				SourcesNotModified: rt.LastRun.SourcesNotModified,
+				SourcesBackedOff:   rt.LastRun.SourcesBackedOff,
+				SourcesFailed:      rt.LastRun.SourcesFailed,
+				PaywalledSkip:      rt.LastRun.PaywalledSkip,
+				FetchErrorSkip:     rt.LastRun.FetchErrorSkip,
+				SummariesReused:    rt.LastRun.SummariesReused,
+				DurationMs:         rt.LastRun.DurationMs,
 			}
 		}
 	}
@@ -668,18 +678,93 @@ func (s *Server) fetcher() *ingest.Fetcher {
 	return ingest.NewFetcher(defCfg.Ingest.UserAgent, time.Duration(defCfg.Ingest.TimeoutSeconds)*time.Second)
 }
 
+type sourceRowView struct {
+	store.Source
+	Health         string
+	HealthLabel    string
+	InBackoff      bool
+	ShowRetry      bool
+	LastFetchedStr string
+	LastErrorAtStr string
+	NextRetryAtStr string
+	FailureLabel   string
+}
+
+func sourceHealthLabel(health string) string {
+	switch health {
+	case store.SourceHealthHealthy:
+		return "Healthy"
+	case store.SourceHealthWarning:
+		return "Warning"
+	case store.SourceHealthFailing:
+		return "Failing"
+	default:
+		return "Pending"
+	}
+}
+
 func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 	sources, err := s.Store.ListSources(r.Context(), false)
 	if err != nil {
 		s.internalError(w, "list sources", err)
 		return
 	}
+	base, displayLoc := s.buildBaseViewWithLoc(r.Context(), "Sources", "sources", formatSourcesFlash(r.URL.Query()))
+	now := s.now()
+
+	var healthyCount, warningCount, failingCount, pendingCount int
+	rows := make([]sourceRowView, 0, len(sources))
+	for _, src := range sources {
+		health := src.HealthStatus()
+		switch health {
+		case store.SourceHealthHealthy:
+			healthyCount++
+		case store.SourceHealthWarning:
+			warningCount++
+		case store.SourceHealthFailing:
+			failingCount++
+		default:
+			pendingCount++
+		}
+		inBackoff := src.InBackoff(now)
+		row := sourceRowView{
+			Source:      src,
+			Health:      health,
+			HealthLabel: sourceHealthLabel(health),
+			InBackoff:   src.Enabled && inBackoff,
+			ShowRetry:   src.ConsecutiveFailures > 0 || inBackoff,
+		}
+		if src.LastFetchedAt != nil {
+			row.LastFetchedStr = src.LastFetchedAt.In(displayLoc).Format("Jan 02 15:04")
+		}
+		if src.LastErrorAt != nil {
+			row.LastErrorAtStr = src.LastErrorAt.In(displayLoc).Format("Jan 02 15:04")
+		}
+		if src.NextRetryAt != nil {
+			row.NextRetryAtStr = src.NextRetryAt.In(displayLoc).Format("Jan 02 15:04 MST")
+		}
+		if src.ConsecutiveFailures == 1 {
+			row.FailureLabel = "1 failure"
+		} else if src.ConsecutiveFailures > 1 {
+			row.FailureLabel = fmt.Sprintf("%d consecutive failures", src.ConsecutiveFailures)
+		}
+		rows = append(rows, row)
+	}
+
 	data := struct {
 		baseView
-		Sources []store.Source
+		Sources      []sourceRowView
+		HealthyCount int
+		WarningCount int
+		FailingCount int
+		PendingCount int
 	}{
-		baseView: s.buildBaseView(r.Context(), "Sources", "sources", formatSourcesFlash(r.URL.Query())),
-		Sources:  sources,
+		baseView:     base,
+		Sources:      rows,
+		HealthyCount: healthyCount,
+		WarningCount: warningCount,
+		FailingCount: failingCount,
+		PendingCount: pendingCount,
 	}
 	s.render(w, "sources.html", data)
 }
@@ -690,6 +775,10 @@ func formatSourcesFlash(q url.Values) string {
 		return "Source added."
 	case "source_discovered":
 		return "Feed auto-discovered and source added."
+	case "source_retry_ok":
+		return "Source retry succeeded — feed is healthy and ready for the next refresh."
+	case "source_retry_failed":
+		return "Source retry failed — see error details below."
 	case "opml_imported":
 		added := parseNonNegInt(q.Get("added"))
 		skipped := parseNonNegInt(q.Get("skipped"))
@@ -897,6 +986,50 @@ func (s *Server) handleToggleSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/sources", http.StatusSeeOther)
+}
+
+const retryRequestTimeout = 20 * time.Second
+
+func (s *Server) handleRetrySource(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	src, err := s.Store.GetSource(r.Context(), id)
+	if err != nil {
+		s.internalError(w, "get source for retry", err)
+		return
+	}
+	if src == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	retryCtx, cancel := context.WithTimeout(r.Context(), retryRequestTimeout)
+	defer cancel()
+
+	// Bypass conditional headers on manual retry so we validate full feed parsing,
+	// and clear cached validators on recovery so the next pipeline pass ingests missed items.
+	_, fetchErr := s.fetcher().FetchFeedConditional(retryCtx, src.URL, 1, ingest.ConditionalHeaders{})
+	if r.Context().Err() != nil {
+		return
+	}
+	nowUTC := s.now().UTC()
+	if fetchErr != nil {
+		log.Printf("manual retry failed for source %q (%s): %v", src.Name, src.URL, fetchErr)
+		if _, _, recErr := s.Store.RecordSourceFetchError(r.Context(), src.ID, nowUTC, fetchErr.Error()); recErr != nil {
+			s.internalError(w, "record source retry error", recErr)
+			return
+		}
+		http.Redirect(w, r, "/sources?status=source_retry_failed", http.StatusSeeOther)
+		return
+	}
+	if err := s.Store.RecordSourceFetchSuccess(r.Context(), src.ID, nowUTC, "", ""); err != nil {
+		s.internalError(w, "record source retry success", err)
+		return
+	}
+	http.Redirect(w, r, "/sources?status=source_retry_ok", http.StatusSeeOther)
 }
 
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {

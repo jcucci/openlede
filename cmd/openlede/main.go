@@ -280,7 +280,12 @@ func cmdSource(args []string) error {
 			if !src.Enabled {
 				status = "paused"
 			}
-			fmt.Printf("[%d] %-24s %-8s %s\n", src.ID, src.Name, status, src.URL)
+			health := src.HealthStatus()
+			if src.ConsecutiveFailures > 0 {
+				fmt.Printf("[%d] %-24s %-8s %-8s (%d failures) %s\n", src.ID, src.Name, status, health, src.ConsecutiveFailures, src.URL)
+			} else {
+				fmt.Printf("[%d] %-24s %-8s %-8s %s\n", src.ID, src.Name, status, health, src.URL)
+			}
 		}
 		return nil
 
