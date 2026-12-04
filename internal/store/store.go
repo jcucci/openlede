@@ -1387,20 +1387,23 @@ func (s *Store) MarkSourceFetched(ctx context.Context, id int64, when time.Time)
 
 // --- Interests ---
 
-func (s *Store) ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error) {
-	query := `SELECT id, parent_id, name, slug, path, keywords_json, exclude_json, weight, enabled FROM interests`
-	if onlyEnabled {
-		query += ` WHERE enabled = 1`
-	}
-	query += ` ORDER BY path ASC`
+var (
+	// ErrInterestNotFound is returned when an interest ID does not exist.
+	ErrInterestNotFound = errors.New("interest not found")
+	// ErrInterestConflict is returned when renaming an interest would collide with an existing path.
+	ErrInterestConflict = errors.New("interest path already exists")
+	// ErrInvalidInterest is returned when interest fields fail validation.
+	ErrInvalidInterest = errors.New("invalid interest")
+)
 
-	rows, err := s.db.QueryContext(ctx, query)
+func (s *Store) ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, parent_id, name, slug, path, keywords_json, exclude_json, weight, enabled FROM interests ORDER BY path ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var out []Interest
+	var all []Interest
 	for rows.Next() {
 		var it Interest
 		var parentID sql.NullInt64
@@ -1416,9 +1419,47 @@ func (s *Store) ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Inte
 		_ = json.Unmarshal([]byte(kwJSON), &it.Keywords)
 		_ = json.Unmarshal([]byte(exJSON), &it.Exclude)
 		it.Enabled = enabled != 0
-		out = append(out, it)
+		all = append(all, it)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !onlyEnabled {
+		return all, nil
+	}
+	return filterEffectivelyEnabledInterests(all), nil
+}
+
+// filterEffectivelyEnabledInterests retains only interests that are enabled along with all of their ancestors.
+func filterEffectivelyEnabledInterests(all []Interest) []Interest {
+	byID := make(map[int64]Interest, len(all))
+	for _, it := range all {
+		byID[it.ID] = it
+	}
+	memo := make(map[int64]bool, len(all))
+	var isEnabled func(id int64) bool
+	isEnabled = func(id int64) bool {
+		if v, ok := memo[id]; ok {
+			return v
+		}
+		memo[id] = false
+		it, ok := byID[id]
+		if !ok || !it.Enabled {
+			return false
+		}
+		if it.ParentID != nil && !isEnabled(*it.ParentID) {
+			return false
+		}
+		memo[id] = true
+		return true
+	}
+	out := make([]Interest, 0, len(all))
+	for _, it := range all {
+		if isEnabled(it.ID) {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 func (s *Store) ListInterestTree(ctx context.Context, onlyEnabled bool) ([]Interest, error) {
@@ -1457,10 +1498,24 @@ func (s *Store) ListInterestTree(ctx context.Context, onlyEnabled bool) ([]Inter
 	return result, nil
 }
 
-func (s *Store) AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64) (int64, error) {
-	name = strings.TrimSpace(name)
+func validateInterestName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
 	if name == "" {
-		return 0, errors.New("interest name is required")
+		return "", fmt.Errorf("%w: interest name is required", ErrInvalidInterest)
+	}
+	if strings.Contains(name, " > ") || strings.ContainsRune(name, '\x00') {
+		return "", fmt.Errorf("%w: interest name must not contain %q or NUL characters", ErrInvalidInterest, " > ")
+	}
+	return name, nil
+}
+
+func (s *Store) AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64) (int64, error) {
+	name, err := validateInterestName(name)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(weight) || math.IsInf(weight, 0) {
+		return 0, fmt.Errorf("%w: interest weight must be finite", ErrInvalidInterest)
 	}
 	if weight <= 0 {
 		weight = 1.0
@@ -1482,6 +1537,178 @@ VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// UpdateInterest updates an existing interest node's name, keywords, exclusions, and weight.
+// If the node is renamed, all descendant paths are updated atomically in the same SQLite transaction.
+func (s *Store) UpdateInterest(ctx context.Context, id int64, name string, keywords, exclude []string, weight float64) error {
+	name, err := validateInterestName(name)
+	if err != nil {
+		return err
+	}
+	if math.IsNaN(weight) || math.IsInf(weight, 0) {
+		return fmt.Errorf("%w: interest weight must be finite", ErrInvalidInterest)
+	}
+	if weight <= 0 {
+		weight = 1.0
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for interest update: %w", err)
+	}
+	defer conn.Close()
+
+	// Use BEGIN IMMEDIATE so split-container writes wait under busy_timeout instead of
+	// failing immediately on a DEFERRED read-to-write lock upgrade.
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin interest update tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var parentID sql.NullInt64
+	var oldPath string
+	err = conn.QueryRowContext(ctx, `SELECT parent_id, path FROM interests WHERE id = ?`, id).Scan(&parentID, &oldPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrInterestNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	newPath := name
+	if parentID.Valid {
+		var parentPath string
+		if err := conn.QueryRowContext(ctx, `SELECT path FROM interests WHERE id = ?`, parentID.Int64).Scan(&parentPath); err != nil {
+			return fmt.Errorf("lookup parent interest %d: %w", parentID.Int64, err)
+		}
+		newPath = parentPath + " > " + name
+	}
+
+	slug := config.Slugify(name)
+	kwJSON := marshalStringSlice(keywords)
+	exJSON := marshalStringSlice(exclude)
+
+	if newPath == oldPath {
+		if _, err := conn.ExecContext(ctx, `
+UPDATE interests
+SET name = ?, slug = ?, keywords_json = ?, exclude_json = ?, weight = ?
+WHERE id = ?`,
+			name, slug, kwJSON, exJSON, weight, id,
+		); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+			return fmt.Errorf("commit interest update: %w", err)
+		}
+		committed = true
+		return nil
+	}
+
+	type descRow struct {
+		id       int64
+		parentID int64
+		name     string
+	}
+	rows, err := conn.QueryContext(ctx, `
+WITH RECURSIVE subtree(id, parent_id, name, depth) AS (
+	SELECT id, parent_id, name, 1
+	FROM interests
+	WHERE parent_id = ?
+	UNION ALL
+	SELECT i.id, i.parent_id, i.name, s.depth + 1
+	FROM interests i
+	JOIN subtree s ON i.parent_id = s.id
+)
+SELECT id, parent_id, name FROM subtree ORDER BY depth ASC, id ASC`, id)
+	if err != nil {
+		return err
+	}
+	var descendants []descRow
+	for rows.Next() {
+		var d descRow
+		if err := rows.Scan(&d.id, &d.parentID, &d.name); err != nil {
+			rows.Close()
+			return err
+		}
+		descendants = append(descendants, d)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	newPaths := make(map[int64]string, 1+len(descendants))
+	orderedIDs := make([]int64, 0, 1+len(descendants))
+	newPaths[id] = newPath
+	orderedIDs = append(orderedIDs, id)
+	for _, d := range descendants {
+		p := newPaths[d.parentID] + " > " + d.name
+		newPaths[d.id] = p
+		orderedIDs = append(orderedIDs, d.id)
+	}
+
+	// Ensure none of the target paths collide with any row outside the renamed subtree.
+	for _, nid := range orderedIDs {
+		var conflictID int64
+		err := conn.QueryRowContext(ctx, `SELECT id FROM interests WHERE path = ?`, newPaths[nid]).Scan(&conflictID)
+		if err == nil {
+			if _, inSubtree := newPaths[conflictID]; !inSubtree {
+				return fmt.Errorf("%w: %q", ErrInterestConflict, newPaths[nid])
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+
+	// Assign temporary unique paths within the transaction when updating a subtree
+	// so intermediate updates cannot trip UNIQUE(path) on self-overlapping renames.
+	if len(descendants) > 0 {
+		for _, nid := range orderedIDs {
+			tmpPath := fmt.Sprintf("\x00rename:%d:%d", id, nid)
+			if _, err := conn.ExecContext(ctx, `UPDATE interests SET path = ? WHERE id = ?`, tmpPath, nid); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, `
+UPDATE interests
+SET name = ?, slug = ?, path = ?, keywords_json = ?, exclude_json = ?, weight = ?
+WHERE id = ?`,
+		name, slug, newPath, kwJSON, exJSON, weight, id,
+	); err != nil {
+		return err
+	}
+	for _, d := range descendants {
+		if _, err := conn.ExecContext(ctx, `UPDATE interests SET path = ? WHERE id = ?`, newPaths[d.id], d.id); err != nil {
+			return err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit interest rename: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+// SetInterestEnabled pauses or enables an interest node. Returns false if no interest with id exists.
+func (s *Store) SetInterestEnabled(ctx context.Context, id int64, enabled bool) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE interests SET enabled = ? WHERE id = ?`, boolToInt(enabled), id)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 
 func (s *Store) DeleteInterest(ctx context.Context, id int64) error {

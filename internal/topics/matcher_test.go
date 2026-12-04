@@ -76,3 +76,84 @@ func TestHierarchicalMatchAndUnicodeSymbols(t *testing.T) {
 		t.Errorf("expected plain 'C' and 'net' NOT to match C++/.NET, got %+v", notNet)
 	}
 }
+
+func TestDisabledParentSuppressesChildMatching(t *testing.T) {
+	// 1. Disabled root suppresses enabled child and grandchild; all-paused tree returns no match (not General).
+	allPaused := []store.Interest{
+		{
+			Name:     "Sports",
+			Path:     "Sports",
+			Keywords: []string{"test match"},
+			Weight:   1.0,
+			Enabled:  false,
+			Children: []store.Interest{
+				{
+					Name:     "Rugby",
+					Path:     "Sports > Rugby",
+					Keywords: []string{"rugby"},
+					Weight:   1.4,
+					Enabled:  true,
+					Children: []store.Interest{
+						{
+							Name:     "NZ All Blacks",
+							Path:     "Sports > Rugby > NZ All Blacks",
+							Keywords: []string{"all blacks", "eden park"},
+							Weight:   2.0,
+							Enabled:  true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	res := Match("All Blacks defeat Ireland in rugby test match at Eden Park", "Thrilling match in Auckland.", allPaused)
+	if res.PrimaryTopic != "" || res.Score != 0 {
+		t.Fatalf("expected disabled root to suppress all descendants without General fallback, got %+v", res)
+	}
+
+	// 2. Empty (unconfigured) tree still falls back to General.
+	unconfigured := Match("Any headline", "Any body", nil)
+	if unconfigured.PrimaryTopic != "General" || unconfigured.Score != 1.0 {
+		t.Fatalf("expected unconfigured tree to fall back to General, got %+v", unconfigured)
+	}
+
+	// 3. Disabled middle node suppresses its enabled grandchild and does NOT rescue parent body exclusions.
+	middlePaused := []store.Interest{
+		{
+			Name:     "Sports",
+			Path:     "Sports",
+			Keywords: []string{"championship"},
+			Exclude:  []string{"nrl"},
+			Weight:   1.0,
+			Enabled:  true,
+			Children: []store.Interest{
+				{
+					Name:     "Rugby",
+					Path:     "Sports > Rugby",
+					Keywords: []string{"rugby"},
+					Weight:   1.4,
+					Enabled:  false,
+					Children: []store.Interest{
+						{
+							Name:     "NZ All Blacks",
+							Path:     "Sports > Rugby > NZ All Blacks",
+							Keywords: []string{"all blacks"},
+							Weight:   2.0,
+							Enabled:  true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	suppressed := Match("All Blacks championship preview", "Former NRL star watches from the stands.", middlePaused)
+	if suppressed.PrimaryTopic != "Sports" {
+		t.Errorf("expected Sports title match only (not disabled Rugby > NZ All Blacks), got %+v", suppressed)
+	}
+	bodyVetoed := Match("All Blacks name squad", "Championship coverage mentions NRL.", middlePaused)
+	if bodyVetoed.PrimaryTopic != "" || bodyVetoed.Score != 0 {
+		t.Errorf("expected disabled descendant not to rescue parent body exclusion, got %+v", bodyVetoed)
+	}
+}
