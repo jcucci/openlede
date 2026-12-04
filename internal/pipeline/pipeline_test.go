@@ -1569,3 +1569,173 @@ func TestPipelineCancelledDuringArticleFetchDoesNotAdvanceETag(t *testing.T) {
 		t.Errorf("expected ETag %q persisted after completed Step 3, got %q", feedETag, srcs[0].ETag)
 	}
 }
+
+func TestPipelineRuntimeSQLiteBlockedDomains(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+
+	var (
+		mu             sync.Mutex
+		paywallHits    int
+		includeSecond  bool
+		feedSrv, okSrv *httptest.Server
+	)
+
+	// Separate free-article server using 127.0.0.1 vs blocked custom host via custom RoundTripper
+	// so we can distinguish two distinct hostnames completely offline.
+	okSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-1":
+			fmt.Fprint(w, `<html><body><article><p>Open Linux kernel release brings faster SQLite storage benchmarks for self-hosted servers.</p></article></body></html>`)
+		case "/locked-1":
+			mu.Lock()
+			paywallHits++
+			mu.Unlock()
+			fmt.Fprint(w, `<html><body><article><p>Linux kernel security update details published on newly paywalled publication.</p></article></body></html>`)
+		case "/locked-2":
+			mu.Lock()
+			paywallHits++
+			mu.Unlock()
+			fmt.Fprint(w, `<html><body><article><p>Second Linux kernel analysis from newly paywalled publication after blocking.</p></article></body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer okSrv.Close()
+
+	feedSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		extra := ""
+		if includeSecond {
+			extra = `
+    <item>
+      <title>Second story from newly paywalled domain</title>
+      <link>http://newly-paywalled.example/locked-2</link>
+      <pubDate>Fri, 04 Dec 2026 13:30:00 GMT</pubDate>
+      <description>Linux kernel follow-up coverage.</description>
+    </item>`
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/rss+xml")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Aggregator Wire</title>
+  <item>
+    <title>Open Linux storage update</title>
+    <link>http://open-wire.example/open-1</link>
+    <pubDate>Fri, 04 Dec 2026 12:00:00 GMT</pubDate>
+    <description>Linux kernel storage benchmarks.</description>
+  </item>
+  <item>
+    <title>Initial story from newly paywalled domain</title>
+    <link>http://newly-paywalled.example/locked-1</link>
+    <pubDate>Fri, 04 Dec 2026 12:30:00 GMT</pubDate>
+    <description>Linux kernel security update.</description>
+  </item>%s
+</channel></rss>`, extra)
+	}))
+	defer feedSrv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{
+		{Name: "Wire", URL: feedSrv.URL + "/rss.xml"},
+	}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Technology", Keywords: []string{"linux", "kernel", "sqlite"}, Weight: 1.5},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Route *.example hostnames to local httptest server offline.
+	baseTransport := okSrv.Client().Transport
+	targetURL := okSrv.URL
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Fetcher.Client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Hostname() == "open-wire.example" || req.URL.Hostname() == "newly-paywalled.example" {
+			cloned := req.Clone(req.Context())
+			cloned.URL.Scheme = "http"
+			cloned.URL.Host = strings.TrimPrefix(targetURL, "http://")
+			resp, err := baseTransport.RoundTrip(cloned)
+			if resp != nil {
+				resp.Request = req
+			}
+			return resp, err
+		}
+		return baseTransport.RoundTrip(req)
+	})
+	pipe.Now = func() time.Time { return now }
+
+	// Pass 1: before blocking, both domains are ingested.
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("pass 1 RunOnce: %v", err)
+	}
+	if stats1.ArticlesIngest != 2 || stats1.PaywalledSkip != 0 {
+		t.Fatalf("pass 1 expected 2 ingested, 0 paywalled; got %+v", stats1)
+	}
+
+	// User marks newly-paywalled.example as paywalled in SQLite.
+	domain, added, marked, err := st.BlockDomainAndMarkArticlesPaywalled(ctx, "newly-paywalled.example")
+	if err != nil || domain != "newly-paywalled.example" || !added || marked != 1 {
+		t.Fatalf("BlockDomainAndMarkArticlesPaywalled: domain=%q added=%v marked=%d err=%v", domain, added, marked, err)
+	}
+
+	mu.Lock()
+	hitsBeforePass2 := paywallHits
+	includeSecond = true
+	mu.Unlock()
+
+	// Pass 2: pipeline merges SQLite blocked_domains at runtime without recreating Pipeline;
+	// both existing and new items from newly-paywalled.example are skipped without fetching their pages.
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("pass 2 RunOnce: %v", err)
+	}
+	if stats2.PaywalledSkip != 2 {
+		t.Fatalf("pass 2 expected 2 paywalled skips for blocked domain, got %+v", stats2)
+	}
+	mu.Lock()
+	hitsAfterPass2 := paywallHits
+	mu.Unlock()
+	if hitsAfterPass2 != hitsBeforePass2 {
+		t.Errorf("expected blocked domain article pages not to be fetched; hits went from %d to %d", hitsBeforePass2, hitsAfterPass2)
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-04")
+	if err != nil || ed == nil {
+		t.Fatalf("GetEdition: ed=%+v err=%v", ed, err)
+	}
+	for _, story := range ed.Stories {
+		for _, art := range story.Articles {
+			if strings.Contains(art.CanonicalURL, "newly-paywalled.example") {
+				t.Errorf("rebuilt edition must not contain article from blocked domain: %s", art.CanonicalURL)
+			}
+		}
+	}
+
+	// Removing custom blocked domain from SQLite allows future ingestion again on Pass 3.
+	if removed, err := st.RemoveBlockedDomain(ctx, "newly-paywalled.example"); err != nil || !removed {
+		t.Fatalf("RemoveBlockedDomain: removed=%v err=%v", removed, err)
+	}
+	stats3, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("pass 3 RunOnce: %v", err)
+	}
+	if stats3.PaywalledSkip != 0 || stats3.ArticlesIngest != 3 {
+		t.Fatalf("pass 3 expected domain unblocked (0 skipped, 3 ingested), got %+v", stats3)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}

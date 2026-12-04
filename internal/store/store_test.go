@@ -2118,3 +2118,149 @@ func TestRecordSourceFetchErrorConcurrentWriters(t *testing.T) {
 		t.Errorf("ConsecutiveFailures = %d, want %d", src.ConsecutiveFailures, perStore*2)
 	}
 }
+
+func TestBlockedDomainsAndMarkArticlesPaywalled(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, Source{
+		Name:    "Mixed Feed",
+		URL:     "https://mixed.example.org/rss.xml",
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	articles := []Article{
+		{
+			SourceID:       srcID,
+			CanonicalURL:   "https://www.paywall.example.com/news/1",
+			OriginalURL:    "https://www.paywall.example.com/news/1",
+			Title:          "Exact domain article",
+			PublishedAt:    now,
+			FullText:       "Cached text that must be wiped",
+			AllowCopy:      true,
+			PaywallStatus:  "free",
+			ContentHash:    "h1",
+			RelevanceScore: 2.0,
+		},
+		{
+			SourceID:       srcID,
+			CanonicalURL:   "https://sports.paywall.example.com/news/2",
+			OriginalURL:    "https://sports.paywall.example.com/news/2",
+			Title:          "Subdomain article",
+			PublishedAt:    now,
+			PaywallStatus:  "free",
+			ContentHash:    "h2",
+			RelevanceScore: 2.0,
+		},
+		{
+			SourceID:       srcID,
+			CanonicalURL:   "https://cdn.redirect.example.org/story-3",
+			OriginalURL:    "https://paywall.example.com/original-3",
+			Title:          "Matched via original URL",
+			PublishedAt:    now,
+			PaywallStatus:  "free",
+			ContentHash:    "h3",
+			RelevanceScore: 2.0,
+		},
+		{
+			SourceID:       srcID,
+			CanonicalURL:   "https://notpaywall.example.com/news/4",
+			OriginalURL:    "https://notpaywall.example.com/news/4",
+			Title:          "Similar suffix domain must stay free",
+			PublishedAt:    now,
+			PaywallStatus:  "free",
+			ContentHash:    "h4",
+			RelevanceScore: 2.0,
+		},
+		{
+			SourceID:       srcID,
+			CanonicalURL:   "https://open.example.org/about/paywall.example.com",
+			OriginalURL:    "https://open.example.org/about/paywall.example.com",
+			Title:          "Path mention must stay free",
+			PublishedAt:    now,
+			PaywallStatus:  "free",
+			ContentHash:    "h5",
+			RelevanceScore: 2.0,
+		},
+	}
+	for _, a := range articles {
+		if _, err := st.UpsertArticle(ctx, a); err != nil {
+			t.Fatalf("UpsertArticle(%s): %v", a.CanonicalURL, err)
+		}
+	}
+
+	// Reject invalid domains.
+	if _, _, _, err := st.BlockDomainAndMarkArticlesPaywalled(ctx, "not a domain"); !errors.Is(err, ErrInvalidDomain) {
+		t.Fatalf("expected ErrInvalidDomain, got %v", err)
+	}
+
+	// Block domain via URL/www input and mark matching articles paywalled atomically.
+	domain, added, marked, err := st.BlockDomainAndMarkArticlesPaywalled(ctx, "https://WWW.Paywall.Example.com/news/1")
+	if err != nil {
+		t.Fatalf("BlockDomainAndMarkArticlesPaywalled: %v", err)
+	}
+	if domain != "paywall.example.com" || !added || marked != 3 {
+		t.Fatalf("got domain=%q added=%v marked=%d, want paywall.example.com / true / 3", domain, added, marked)
+	}
+
+	// Idempotent re-block reports added=false and marked=0.
+	domain2, added2, marked2, err := st.BlockDomainAndMarkArticlesPaywalled(ctx, "paywall.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if domain2 != "paywall.example.com" || added2 || marked2 != 0 {
+		t.Fatalf("second block got domain=%q added=%v marked=%d, want paywall.example.com / false / 0", domain2, added2, marked2)
+	}
+
+	// Verify only the 2 unrelated articles remain free and cached FullText on paywalled article is cleared.
+	free, err := st.ListRecentFreeArticles(ctx, now.Add(-time.Hour), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(free) != 2 {
+		t.Fatalf("expected 2 remaining free articles, got %d: %+v", len(free), free)
+	}
+	var paywallStatus, fullText string
+	var allowCopy int
+	if err := st.db.QueryRowContext(ctx, `SELECT paywall_status, allow_copy, full_text FROM articles WHERE canonical_url = ?`,
+		"https://www.paywall.example.com/news/1").Scan(&paywallStatus, &allowCopy, &fullText); err != nil {
+		t.Fatal(err)
+	}
+	if paywallStatus != "paywalled" || allowCopy != 0 || fullText != "" {
+		t.Errorf("expected paywalled/allow_copy=0/empty full_text, got %q / %d / %q", paywallStatus, allowCopy, fullText)
+	}
+
+	// List, Has, and Remove custom blocked domains.
+	list, err := st.ListBlockedDomains(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Domain != "paywall.example.com" || list[0].CreatedAt.IsZero() {
+		t.Fatalf("ListBlockedDomains = %+v, want 1 entry for paywall.example.com", list)
+	}
+	has, err := st.HasBlockedDomain(ctx, "www.paywall.example.com")
+	if err != nil || !has {
+		t.Fatalf("HasBlockedDomain = %v, %v; want true, nil", has, err)
+	}
+
+	removed, err := st.RemoveBlockedDomain(ctx, "paywall.example.com")
+	if err != nil || !removed {
+		t.Fatalf("RemoveBlockedDomain = %v, %v; want true, nil", removed, err)
+	}
+	removedAgain, err := st.RemoveBlockedDomain(ctx, "paywall.example.com")
+	if err != nil || removedAgain {
+		t.Fatalf("second RemoveBlockedDomain = %v, %v; want false, nil", removedAgain, err)
+	}
+	listAfter, err := st.ListBlockedDomains(ctx)
+	if err != nil || len(listAfter) != 0 {
+		t.Fatalf("expected empty blocked_domains after remove, got %+v (err=%v)", listAfter, err)
+	}
+}

@@ -21,7 +21,17 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/jcucci/openlede/internal/config"
+	"github.com/jcucci/openlede/internal/paywall"
 )
+
+// ErrInvalidDomain is returned when a paywall blocklist domain is empty or malformed.
+var ErrInvalidDomain = paywall.ErrInvalidDomain
+
+// BlockedDomain represents a custom paywalled domain persisted in SQLite.
+type BlockedDomain struct {
+	Domain    string
+	CreatedAt time.Time
+}
 
 // Store wraps SQLite persistence for sources, interests, articles, stories, and daily editions.
 type Store struct {
@@ -434,6 +444,11 @@ CREATE INDEX IF NOT EXISTS idx_published_stories_edition ON published_stories(ed
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS blocked_domains (
+	domain TEXT PRIMARY KEY,
+	created_at TEXT NOT NULL
 );
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
@@ -2122,6 +2137,160 @@ func (s *Store) MarkArticlePaywalled(ctx context.Context, canonicalURL string) e
 UPDATE articles SET paywall_status = 'paywalled', allow_copy = 0, full_text = ''
 WHERE canonical_url = ?`, canonicalURL)
 	return err
+}
+
+// --- Paywall Blocked Domains ---
+
+// ListBlockedDomains returns all custom paywall blocked domains persisted in SQLite, sorted alphabetically.
+func (s *Store) ListBlockedDomains(ctx context.Context) ([]BlockedDomain, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT domain, created_at FROM blocked_domains ORDER BY domain ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []BlockedDomain
+	for rows.Next() {
+		var bd BlockedDomain
+		var created string
+		if err := rows.Scan(&bd.Domain, &created); err != nil {
+			return nil, err
+		}
+		bd.CreatedAt, _ = time.Parse(time.RFC3339, created)
+		out = append(out, bd)
+	}
+	return out, rows.Err()
+}
+
+// HasBlockedDomain reports whether the normalized domain is present in SQLite blocked_domains.
+func (s *Store) HasBlockedDomain(ctx context.Context, rawDomain string) (bool, error) {
+	domain, err := paywall.NormalizeDomain(rawDomain)
+	if err != nil {
+		return false, ErrInvalidDomain
+	}
+	var exists int
+	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM blocked_domains WHERE domain = ?`, domain).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// BlockDomainAndMarkArticlesPaywalled atomically persists a custom blocked domain and marks
+// all matching articles (exact domain or subdomain in canonical_url or original_url) as paywalled,
+// clearing allow_copy and any cached full_text.
+func (s *Store) BlockDomainAndMarkArticlesPaywalled(ctx context.Context, rawDomain string) (string, bool, int64, error) {
+	domain, err := paywall.NormalizeDomain(rawDomain)
+	if err != nil {
+		return "", false, 0, ErrInvalidDomain
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := s.now().UTC().Format(time.RFC3339)
+	res, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO blocked_domains (domain, created_at)
+VALUES (?, ?)`, domain, nowStr)
+	if err != nil {
+		return "", false, 0, err
+	}
+	addedRows, err := res.RowsAffected()
+	if err != nil {
+		return "", false, 0, err
+	}
+
+	pattern := "%" + domain + "%"
+	rows, err := tx.QueryContext(ctx, `
+SELECT id, canonical_url, original_url
+FROM articles
+WHERE (paywall_status != 'paywalled' OR allow_copy != 0 OR full_text != '')
+  AND (LOWER(canonical_url) LIKE ? OR LOWER(original_url) LIKE ?)`,
+		pattern, pattern,
+	)
+	if err != nil {
+		return "", false, 0, err
+	}
+
+	var matchedIDs []int64
+	for rows.Next() {
+		var id int64
+		var canonicalURL, originalURL string
+		if err := rows.Scan(&id, &canonicalURL, &originalURL); err != nil {
+			rows.Close()
+			return "", false, 0, err
+		}
+		if urlMatchesNormalizedDomain(canonicalURL, domain) || urlMatchesNormalizedDomain(originalURL, domain) {
+			matchedIDs = append(matchedIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return "", false, 0, err
+	}
+	rows.Close()
+
+	const updateChunkSize = 500
+	var marked int64
+	for start := 0; start < len(matchedIDs); start += updateChunkSize {
+		end := start + updateChunkSize
+		if end > len(matchedIDs) {
+			end = len(matchedIDs)
+		}
+		chunk := matchedIDs[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		upd, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE articles
+SET paywall_status = 'paywalled', allow_copy = 0, full_text = ''
+WHERE id IN (%s)`, placeholders), args...)
+		if err != nil {
+			return "", false, 0, err
+		}
+		if n, err := upd.RowsAffected(); err == nil {
+			marked += n
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", false, 0, err
+	}
+	return domain, addedRows > 0, marked, nil
+}
+
+func urlMatchesNormalizedDomain(rawURL, normalizedDomain string) bool {
+	host, err := paywall.ExtractDomain(rawURL)
+	if err != nil {
+		return false
+	}
+	return paywall.MatchesDomain(host, normalizedDomain)
+}
+
+// RemoveBlockedDomain deletes a custom paywall blocked domain from SQLite.
+func (s *Store) RemoveBlockedDomain(ctx context.Context, rawDomain string) (bool, error) {
+	domain, err := paywall.NormalizeDomain(rawDomain)
+	if err != nil {
+		return false, ErrInvalidDomain
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM blocked_domains WHERE domain = ?`, domain)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 
 // UpdateArticleTopics updates an article's matched topics and relevance score (used when interests change).

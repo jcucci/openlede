@@ -21,6 +21,7 @@ import (
 
 	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/ingest"
+	"github.com/jcucci/openlede/internal/paywall"
 	"github.com/jcucci/openlede/internal/pipeline"
 	"github.com/jcucci/openlede/internal/store"
 )
@@ -30,10 +31,11 @@ var assets embed.FS
 
 // Server serves the OpenLede daily briefing web UI and management endpoints.
 type Server struct {
-	SiteTitle string
-	Store     *store.Store
-	Pipeline  *pipeline.Pipeline // optional; nil in read-only web container mode
-	Fetcher   *ingest.Fetcher    // SSRF-safe fetcher used for feed auto-discovery
+	SiteTitle            string
+	Store                *store.Store
+	Pipeline             *pipeline.Pipeline // optional; nil in read-only web container mode
+	Fetcher              *ingest.Fetcher    // SSRF-safe fetcher used for feed auto-discovery
+	ConfigBlockedDomains []string           // configured paywall domains merged with SQLite at runtime
 
 	baseCtx   context.Context
 	bgWG      *sync.WaitGroup
@@ -71,22 +73,31 @@ func NewServer(siteTitle string, st *store.Store, pipe *pipeline.Pipeline, lifec
 		}
 		tmpls[p] = t
 	}
-	var fetcher *ingest.Fetcher
+	var (
+		fetcher       *ingest.Fetcher
+		configBlocked []string
+	)
 	if pipe != nil && pipe.Fetcher != nil {
 		fetcher = pipe.Fetcher
 	} else {
 		defCfg := config.Default()
 		fetcher = ingest.NewFetcher(defCfg.Ingest.UserAgent, time.Duration(defCfg.Ingest.TimeoutSeconds)*time.Second)
 	}
+	if pipe != nil && pipe.Cfg != nil {
+		configBlocked = pipe.Cfg.Paywall.EffectiveBlockedDomains()
+	} else {
+		configBlocked = config.Default().Paywall.EffectiveBlockedDomains()
+	}
 	return &Server{
-		SiteTitle: siteTitle,
-		Store:     st,
-		Pipeline:  pipe,
-		Fetcher:   fetcher,
-		baseCtx:   lifecycleCtx,
-		bgWG:      bgWG,
-		templates: tmpls,
-		nowFunc:   time.Now,
+		SiteTitle:            siteTitle,
+		Store:                st,
+		Pipeline:             pipe,
+		Fetcher:              fetcher,
+		ConfigBlockedDomains: configBlocked,
+		baseCtx:              lifecycleCtx,
+		bgWG:                 bgWG,
+		templates:            tmpls,
+		nowFunc:              time.Now,
 	}, nil
 }
 
@@ -102,10 +113,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /stories/{id}", s.handleStory)
 	mux.HandleFunc("POST /stories/{id}/read", s.handleSetStoryRead)
 	mux.HandleFunc("POST /stories/{id}/save", s.handleSetStorySaved)
+	mux.HandleFunc("POST /stories/{id}/block-domain", s.handleBlockStoryDomain)
 	mux.HandleFunc("GET /search", s.handleSearch)
 
 	mux.HandleFunc("GET /sources", s.handleSourcesPage)
 	mux.HandleFunc("POST /sources", s.handleAddSource)
+	mux.HandleFunc("POST /sources/blocked-domains", s.handleAddBlockedDomain)
+	mux.HandleFunc("POST /sources/blocked-domains/delete", s.handleDeleteBlockedDomain)
 	mux.HandleFunc("POST /sources/import", s.handleImportOPML)
 	mux.HandleFunc("GET /sources/export.opml", s.handleExportOPML)
 	mux.HandleFunc("POST /sources/{id}/toggle", s.handleToggleSource)
@@ -496,6 +510,14 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 	s.render(w, "edition.html", data)
 }
 
+type storyArticleView struct {
+	store.Article
+	OutboundURL   string
+	Domain        string
+	IsPaywalled   bool
+	DomainBlocked bool
+}
+
 func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -512,6 +534,13 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	detector, customBlocked, configBlocked, err := s.effectivePaywallState(r.Context())
+	if err != nil {
+		s.internalError(w, "load blocked domains", err)
+		return
+	}
+	knownBlocked := makeBlockedDomainSet(customBlocked, configBlocked)
+
 	var paras []string
 	for _, p := range strings.Split(st.DetailedSummary, "\n\n") {
 		p = strings.TrimSpace(p)
@@ -523,21 +552,82 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		paras = []string{st.BriefSummary}
 	}
 
+	articles := make([]storyArticleView, 0, len(st.Articles))
+	for _, art := range st.Articles {
+		outURL := sanitizeArticleOutboundURL(art)
+		domain := extractArticleDomain(art, outURL)
+		domainBlocked := (outURL != "" && detector.IsBlockedURL(outURL)) ||
+			(art.CanonicalURL != "" && detector.IsBlockedURL(art.CanonicalURL))
+		articles = append(articles, storyArticleView{
+			Article:       art,
+			OutboundURL:   outURL,
+			Domain:        domain,
+			IsPaywalled:   art.PaywallStatus == paywall.StatusPaywalled,
+			DomainBlocked: domainBlocked,
+		})
+	}
+
 	storyURL := fmt.Sprintf("/stories/%d", st.ID)
+	flash := formatDomainBlockFlash(r.URL.Query(), knownBlocked)
 	data := struct {
 		baseView
 		Story      *store.Story
+		Articles   []storyArticleView
 		Paragraphs []string
 		CurrentURL string
 		TopicURL   string
 	}{
-		baseView:   s.buildBaseView(r.Context(), st.Title, "edition", ""),
+		baseView:   s.buildBaseView(r.Context(), st.Title, "edition", flash),
 		Story:      st,
+		Articles:   articles,
 		Paragraphs: paras,
 		CurrentURL: storyURL,
 		TopicURL:   buildEditionURL("/editions/"+st.EditionDate, normalizeTopic(st.PrimaryTopic), ""),
 	}
 	s.render(w, "story.html", data)
+}
+
+func (s *Server) handleBlockStoryDomain(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	st, err := s.Store.GetStory(r.Context(), id)
+	if err != nil {
+		s.internalError(w, "get story for block domain", err)
+		return
+	}
+	if st == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	domain, added, marked, err := s.Store.BlockDomainAndMarkArticlesPaywalled(r.Context(), r.FormValue("domain"))
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidDomain) {
+			http.Error(w, "domain must be a valid hostname (e.g. example.com)", http.StatusBadRequest)
+			return
+		}
+		s.internalError(w, "block story domain", err)
+		return
+	}
+
+	status := "domain_blocked"
+	if !added {
+		status = "domain_already_blocked"
+	}
+	target := safeRedirectTarget(r.FormValue("return_to"), fmt.Sprintf("/stories/%d", id))
+	http.Redirect(w, r, appendQueryParams(target, map[string]string{
+		"status": status,
+		"domain": domain,
+		"marked": strconv.FormatInt(marked, 10),
+	}), http.StatusSeeOther)
 }
 
 func (s *Server) handleSetStoryRead(w http.ResponseWriter, r *http.Request) {
@@ -703,13 +793,76 @@ func sourceHealthLabel(health string) string {
 	}
 }
 
+type blockedDomainRowView struct {
+	Domain       string
+	CreatedAtStr string
+	InConfig     bool
+}
+
+func (s *Server) effectivePaywallState(ctx context.Context) (*paywall.Detector, []store.BlockedDomain, []string, error) {
+	customBlocked, err := s.Store.ListBlockedDomains(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	configBlocked := paywall.NormalizeDomains(s.ConfigBlockedDomains)
+	merged := make([]string, 0, len(configBlocked)+len(customBlocked))
+	merged = append(merged, configBlocked...)
+	for _, bd := range customBlocked {
+		merged = append(merged, bd.Domain)
+	}
+	return paywall.NewDetector(merged, nil), customBlocked, configBlocked, nil
+}
+
+func makeBlockedDomainSet(custom []store.BlockedDomain, configDomains []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(custom)+len(configDomains))
+	for _, d := range configDomains {
+		set[d] = struct{}{}
+	}
+	for _, bd := range custom {
+		set[bd.Domain] = struct{}{}
+	}
+	return set
+}
+
+func sanitizeArticleOutboundURL(a store.Article) string {
+	if u := ingest.SanitizeOutboundURL(a.OriginalURL); u != "" {
+		return u
+	}
+	return ingest.SanitizeOutboundURL(a.CanonicalURL)
+}
+
+func extractArticleDomain(a store.Article, outboundURL string) string {
+	if outboundURL != "" {
+		if d, err := paywall.ExtractDomain(outboundURL); err == nil {
+			return d
+		}
+	}
+	if a.CanonicalURL != "" {
+		if d, err := paywall.ExtractDomain(a.CanonicalURL); err == nil {
+			return d
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 	sources, err := s.Store.ListSources(r.Context(), false)
 	if err != nil {
 		s.internalError(w, "list sources", err)
 		return
 	}
-	base, displayLoc := s.buildBaseViewWithLoc(r.Context(), "Sources", "sources", formatSourcesFlash(r.URL.Query()))
+	_, customBlocked, configBlocked, err := s.effectivePaywallState(r.Context())
+	if err != nil {
+		s.internalError(w, "list blocked domains", err)
+		return
+	}
+	knownBlocked := makeBlockedDomainSet(customBlocked, configBlocked)
+	configSet := make(map[string]struct{}, len(configBlocked))
+	for _, d := range configBlocked {
+		configSet[d] = struct{}{}
+	}
+
+	base, displayLoc := s.buildBaseViewWithLoc(r.Context(), "Sources", "sources", formatSourcesFlash(r.URL.Query(), knownBlocked))
 	now := s.now()
 
 	var healthyCount, warningCount, failingCount, pendingCount int
@@ -751,25 +904,45 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 		rows = append(rows, row)
 	}
 
+	blockedRows := make([]blockedDomainRowView, 0, len(customBlocked))
+	for _, bd := range customBlocked {
+		_, inCfg := configSet[bd.Domain]
+		row := blockedDomainRowView{
+			Domain:   bd.Domain,
+			InConfig: inCfg,
+		}
+		if !bd.CreatedAt.IsZero() {
+			row.CreatedAtStr = bd.CreatedAt.In(displayLoc).Format("Jan 02 15:04")
+		}
+		blockedRows = append(blockedRows, row)
+	}
+
 	data := struct {
 		baseView
-		Sources      []sourceRowView
-		HealthyCount int
-		WarningCount int
-		FailingCount int
-		PendingCount int
+		Sources              []sourceRowView
+		HealthyCount         int
+		WarningCount         int
+		FailingCount         int
+		PendingCount         int
+		BlockedDomains       []blockedDomainRowView
+		ConfigBlockedDomains []string
 	}{
-		baseView:     base,
-		Sources:      rows,
-		HealthyCount: healthyCount,
-		WarningCount: warningCount,
-		FailingCount: failingCount,
-		PendingCount: pendingCount,
+		baseView:             base,
+		Sources:              rows,
+		HealthyCount:         healthyCount,
+		WarningCount:         warningCount,
+		FailingCount:         failingCount,
+		PendingCount:         pendingCount,
+		BlockedDomains:       blockedRows,
+		ConfigBlockedDomains: configBlocked,
 	}
 	s.render(w, "sources.html", data)
 }
 
-func formatSourcesFlash(q url.Values) string {
+func formatSourcesFlash(q url.Values, knownBlocked map[string]struct{}) string {
+	if msg := formatDomainBlockFlash(q, knownBlocked); msg != "" {
+		return msg
+	}
 	switch q.Get("status") {
 	case "source_added":
 		return "Source added."
@@ -798,6 +971,102 @@ func formatSourcesFlash(q url.Values) string {
 	default:
 		return ""
 	}
+}
+
+func formatDomainBlockFlash(q url.Values, knownBlocked map[string]struct{}) string {
+	status := q.Get("status")
+	if status == "domain_removed" {
+		return "Custom blocked domain removed."
+	}
+	if status != "domain_blocked" && status != "domain_already_blocked" {
+		return ""
+	}
+
+	var verifiedDomain string
+	if raw := strings.TrimSpace(q.Get("domain")); raw != "" {
+		if norm, err := paywall.NormalizeDomain(raw); err == nil {
+			if _, ok := knownBlocked[norm]; ok {
+				verifiedDomain = norm
+			}
+		}
+	}
+	marked := parseNonNegInt(q.Get("marked"))
+
+	switch status {
+	case "domain_blocked":
+		if verifiedDomain != "" {
+			if marked > 0 {
+				return fmt.Sprintf("Blocked %s and marked %s paywalled.", verifiedDomain, pluralizeCount(marked, "article", "articles"))
+			}
+			return fmt.Sprintf("Blocked %s for future ingestion.", verifiedDomain)
+		}
+		if marked > 0 {
+			return fmt.Sprintf("Domain added to paywall blocklist and marked %s paywalled.", pluralizeCount(marked, "article", "articles"))
+		}
+		return "Domain added to paywall blocklist."
+	case "domain_already_blocked":
+		if verifiedDomain != "" {
+			if marked > 0 {
+				return fmt.Sprintf("%s is already blocked; marked %s paywalled.", verifiedDomain, pluralizeCount(marked, "matching article", "matching articles"))
+			}
+			return fmt.Sprintf("%s is already on the paywall blocklist.", verifiedDomain)
+		}
+		if marked > 0 {
+			return fmt.Sprintf("Domain is already blocked; marked %s paywalled.", pluralizeCount(marked, "matching article", "matching articles"))
+		}
+		return "Domain is already on the paywall blocklist."
+	default:
+		return ""
+	}
+}
+
+func (s *Server) handleAddBlockedDomain(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	domain, added, marked, err := s.Store.BlockDomainAndMarkArticlesPaywalled(r.Context(), r.FormValue("domain"))
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidDomain) {
+			http.Error(w, "domain must be a valid hostname (e.g. example.com)", http.StatusBadRequest)
+			return
+		}
+		s.internalError(w, "add blocked domain", err)
+		return
+	}
+	status := "domain_blocked"
+	if !added {
+		status = "domain_already_blocked"
+	}
+	target := safeRedirectTarget(r.FormValue("return_to"), "/sources")
+	http.Redirect(w, r, appendQueryParams(target, map[string]string{
+		"status": status,
+		"domain": domain,
+		"marked": strconv.FormatInt(marked, 10),
+	}), http.StatusSeeOther)
+}
+
+func (s *Server) handleDeleteBlockedDomain(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	removed, err := s.Store.RemoveBlockedDomain(r.Context(), r.FormValue("domain"))
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidDomain) {
+			http.Error(w, "domain must be a valid hostname (e.g. example.com)", http.StatusBadRequest)
+			return
+		}
+		s.internalError(w, "delete blocked domain", err)
+		return
+	}
+	target := safeRedirectTarget(r.FormValue("return_to"), "/sources")
+	if removed {
+		target = appendQueryParams(target, map[string]string{"status": "domain_removed"})
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 func parseNonNegInt(raw string) int {
@@ -1441,6 +1710,23 @@ func safeRedirectTarget(raw, fallback string) string {
 	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" {
 		return fallback
 	}
+	return u.RequestURI()
+}
+
+func appendQueryParams(target string, params map[string]string) string {
+	u, err := url.Parse(target)
+	if err != nil {
+		return target
+	}
+	q := u.Query()
+	for k, v := range params {
+		if v == "" {
+			q.Del(k)
+		} else {
+			q.Set(k, v)
+		}
+	}
+	u.RawQuery = q.Encode()
 	return u.RequestURI()
 }
 

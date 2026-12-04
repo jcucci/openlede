@@ -1,5 +1,9 @@
 {{template "header" .}}
 
+{{if .Flash}}
+<div class="edition-bar">{{.Flash}}</div>
+{{end}}
+
 <p><a class="btn" href="/editions/{{.Story.EditionDate}}">&larr; Back to {{.Story.EditionDate}} Edition</a></p>
 
 <article class="card">
@@ -38,13 +42,23 @@
 <section class="card">
   <h2 class="topic-heading">Non-Paywalled Sources</h2>
   <ul class="source-list">
-    {{range .Story.Articles}}
-    <li class="source-item">
-      <div>
-        <strong><a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a></strong>
+    {{range .Articles}}
+    <li class="source-item{{if or .IsPaywalled .DomainBlocked}} is-paywalled{{end}}">
+      <div class="source-item-header">
+        <div class="source-item-title">
+          <strong><a href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a></strong>
+          {{if .IsPaywalled}}<span class="pill paywalled-badge">Paywalled</span>{{else if .DomainBlocked}}<span class="pill paywalled-badge">Domain blocked</span>{{end}}
+        </div>
+        {{if and .Domain (not (and .DomainBlocked .IsPaywalled))}}
+        <form class="inline-form" method="post" action="/stories/{{$.Story.ID}}/block-domain">
+          <input type="hidden" name="domain" value="{{.Domain}}">
+          <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+          <button class="btn btn-sm btn-danger" type="submit" title="Add {{.Domain}} to paywall blocklist">Mark domain paywalled</button>
+        </form>
+        {{end}}
       </div>
       <div class="muted" style="font-size:0.85rem;">
-        {{.SourceName}}{{if .Author}} · {{.Author}}{{end}} · {{.PublishedAt.Format "2006-01-02 15:04 UTC"}}
+        {{.SourceName}}{{if .Domain}} · <code>{{.Domain}}</code>{{end}}{{if .Author}} · {{.Author}}{{end}} · {{.PublishedAt.Format "2006-01-02 15:04 UTC"}}
         {{if .License}} · License: <code>{{.License}}</code>{{end}}
       </div>
       {{if .Excerpt}}

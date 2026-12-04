@@ -1351,3 +1351,271 @@ func TestWebSourcesHealthBadgesAndManualRetry(t *testing.T) {
 		t.Errorf("expected blocked address error recorded, got %q", srcAfterSSRF.LastError)
 	}
 }
+
+func TestWebBlockedDomainsManagementAndStoryMarkPaywalled(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, store.Source{
+		Name:    "Daily Wire",
+		URL:     "https://wire.example.org/rss.xml",
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+	artFreeID, err := st.UpsertArticle(ctx, store.Article{
+		SourceID:       srcID,
+		CanonicalURL:   "https://open.example.org/linux-news",
+		OriginalURL:    "https://open.example.org/linux-news",
+		Title:          "Open Linux Report",
+		PublishedAt:    now,
+		Excerpt:        "Open reporting on Linux.",
+		PaywallStatus:  "free",
+		ContentHash:    "hash-open",
+		RelevanceScore: 2.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	artPaywalledID, err := st.UpsertArticle(ctx, store.Article{
+		SourceID:       srcID,
+		CanonicalURL:   "https://www.sneaky-paywall.example.com/article-1",
+		OriginalURL:    "https://www.sneaky-paywall.example.com/article-1",
+		Title:          "Sneaky Paywall Report",
+		PublishedAt:    now,
+		Excerpt:        "Locked reporting.",
+		FullText:       "Cached copy that should be wiped",
+		AllowCopy:      true,
+		PaywallStatus:  "free",
+		ContentHash:    "hash-locked-1",
+		RelevanceScore: 2.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second article on a subdomain of the same domain (not in this story) should also be marked paywalled.
+	if _, err := st.UpsertArticle(ctx, store.Article{
+		SourceID:       srcID,
+		CanonicalURL:   "https://tech.sneaky-paywall.example.com/article-2",
+		OriginalURL:    "https://tech.sneaky-paywall.example.com/article-2",
+		Title:          "Subdomain Paywall Report",
+		PublishedAt:    now,
+		PaywallStatus:  "free",
+		ContentHash:    "hash-locked-2",
+		RelevanceScore: 2.0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date:         "2026-12-04",
+		GeneratedAt:  now,
+		StoryCount:   1,
+		ArticleCount: 2,
+		IntroNote:    "Test edition",
+		Stories: []store.Story{
+			{
+				EditionDate:     "2026-12-04",
+				PrimaryTopic:    "Technology",
+				Title:           "Linux Kernel Release Roundup",
+				BriefSummary:    "Summary brief.",
+				DetailedSummary: "Summary details.",
+				Score:           2.0,
+				Provider:        "extractive",
+				Articles: []store.Article{
+					{ID: artFreeID, CanonicalURL: "https://open.example.org/linux-news"},
+					{ID: artPaywalledID, CanonicalURL: "https://www.sneaky-paywall.example.com/article-1"},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-04")
+	if err != nil || ed == nil || len(ed.Stories) != 1 {
+		t.Fatalf("GetEdition: %+v, %v", ed, err)
+	}
+	storyID := ed.Stories[0].ID
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.ConfigBlockedDomains = []string{"wsj.com", "ft.com"}
+	srv.nowFunc = func() time.Time { return now }
+	h := srv.Handler()
+
+	// 1. CSRF protection: cross-origin POSTs to all new endpoints must be rejected with 403 Forbidden.
+	csrfCases := []struct {
+		path string
+		form url.Values
+	}{
+		{"/sources/blocked-domains", url.Values{"domain": {"evil.example.com"}}},
+		{"/sources/blocked-domains/delete", url.Values{"domain": {"evil.example.com"}}},
+		{fmt.Sprintf("/stories/%d/block-domain", storyID), url.Values{"domain": {"sneaky-paywall.example.com"}}},
+	}
+	for _, tc := range csrfCases {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		req.Header.Set("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("cross-origin POST %s: got %d, want 403", tc.path, rec.Code)
+		}
+	}
+
+	// 2. Story page shows one-click "Mark domain paywalled" buttons for both free source domains.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d", storyID), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /stories/%d returned %d", storyID, rec.Code)
+	}
+	storyBody := rec.Body.String()
+	if !strings.Contains(storyBody, fmt.Sprintf(`action="/stories/%d/block-domain"`, storyID)) {
+		t.Errorf("expected block-domain form on story page")
+	}
+	if !strings.Contains(storyBody, `value="sneaky-paywall.example.com"`) {
+		t.Errorf("expected normalized domain sneaky-paywall.example.com in story form")
+	}
+	if !strings.Contains(storyBody, "Mark domain paywalled") {
+		t.Errorf("expected Mark domain paywalled button label on story page")
+	}
+
+	// 3. Invalid domain or unknown story returns 400 / 404.
+	badStoryReq := httptest.NewRequest(http.MethodPost, "/stories/99999/block-domain", strings.NewReader(url.Values{"domain": {"example.com"}}.Encode()))
+	badStoryReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badStoryReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	badStoryRec := httptest.NewRecorder()
+	h.ServeHTTP(badStoryRec, badStoryReq)
+	if badStoryRec.Code != http.StatusNotFound {
+		t.Errorf("unknown story POST block-domain: got %d, want 404", badStoryRec.Code)
+	}
+
+	badDomainReq := httptest.NewRequest(http.MethodPost, "/sources/blocked-domains", strings.NewReader(url.Values{"domain": {"javascript:alert(1)"}}.Encode()))
+	badDomainReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badDomainReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	badDomainRec := httptest.NewRecorder()
+	h.ServeHTTP(badDomainRec, badDomainReq)
+	if badDomainRec.Code != http.StatusBadRequest {
+		t.Errorf("invalid domain POST /sources/blocked-domains: got %d, want 400", badDomainRec.Code)
+	}
+
+	// 4. One-click mark-paywalled on story blocks the domain, marks both matching articles paywalled, and redirects safely.
+	blockForm := url.Values{
+		"domain":    {"sneaky-paywall.example.com"},
+		"return_to": {fmt.Sprintf("/stories/%d", storyID)},
+	}
+	blockReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/stories/%d/block-domain", storyID), strings.NewReader(blockForm.Encode()))
+	blockReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	blockReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	blockRec := httptest.NewRecorder()
+	h.ServeHTTP(blockRec, blockReq)
+	if blockRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /stories/%d/block-domain got %d (%s)", storyID, blockRec.Code, blockRec.Body.String())
+	}
+	loc := blockRec.Header().Get("Location")
+	if !strings.HasPrefix(loc, fmt.Sprintf("/stories/%d?", storyID)) || !strings.Contains(loc, "status=domain_blocked") || !strings.Contains(loc, "marked=2") {
+		t.Errorf("unexpected redirect location: %q", loc)
+	}
+
+	// Verify DB state: domain persisted, both sneaky-paywall articles paywalled, open.example.org still free.
+	has, err := st.HasBlockedDomain(ctx, "sneaky-paywall.example.com")
+	if err != nil || !has {
+		t.Fatalf("expected sneaky-paywall.example.com in SQLite blocked_domains, got has=%v err=%v", has, err)
+	}
+	freeAfter, err := st.ListRecentFreeArticles(ctx, now.Add(-time.Hour), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(freeAfter) != 1 || freeAfter[0].CanonicalURL != "https://open.example.org/linux-news" {
+		t.Fatalf("expected only open.example.org to remain free, got %+v", freeAfter)
+	}
+
+	// Reload story via redirect URL: flash shows verified domain & count, blocked article shows Paywalled pill.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, loc, nil))
+	reloadedStory := rec.Body.String()
+	if !strings.Contains(reloadedStory, "Blocked sneaky-paywall.example.com and marked 2 articles paywalled.") {
+		t.Errorf("expected confirmation flash on story page, got:\n%s", reloadedStory)
+	}
+	if !strings.Contains(reloadedStory, `class="pill paywalled-badge">Paywalled</span>`) {
+		t.Errorf("expected Paywalled badge next to blocked article on story page")
+	}
+	if strings.Contains(reloadedStory, `value="sneaky-paywall.example.com"`) {
+		t.Errorf("expected Mark domain paywalled button hidden once domain is blocked and article is paywalled")
+	}
+
+	// Flash anti-spoofing: unblocked or invalid ?domain= must NEVER be rendered verbatim.
+	spoofRec := httptest.NewRecorder()
+	h.ServeHTTP(spoofRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d?status=domain_blocked&domain=phishing.evil.test", storyID), nil))
+	if strings.Contains(spoofRec.Body.String(), "phishing.evil.test") {
+		t.Errorf("unblocked query-param domain must not render in flash banner")
+	}
+
+	// 5. /sources displays custom blocked domains + config defaults, allows adding another domain and removing it.
+	srcRec := httptest.NewRecorder()
+	h.ServeHTTP(srcRec, httptest.NewRequest(http.MethodGet, "/sources", nil))
+	if srcRec.Code != http.StatusOK {
+		t.Fatalf("GET /sources returned %d", srcRec.Code)
+	}
+	srcBody := srcRec.Body.String()
+	if !strings.Contains(srcBody, "Blocked Paywall Domains (1 Custom)") ||
+		!strings.Contains(srcBody, "<code>sneaky-paywall.example.com</code>") ||
+		!strings.Contains(srcBody, "<code>wsj.com</code>") ||
+		!strings.Contains(srcBody, "<code>ft.com</code>") {
+		t.Errorf("expected /sources to render custom and config blocked domains")
+	}
+
+	// Add a second custom domain via /sources form (pasting full URL with www.).
+	addForm := url.Values{"domain": {"https://www.another-locked.example.net/paywall"}}
+	addReq := httptest.NewRequest(http.MethodPost, "/sources/blocked-domains", strings.NewReader(addForm.Encode()))
+	addReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	addRec := httptest.NewRecorder()
+	h.ServeHTTP(addRec, addReq)
+	if addRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /sources/blocked-domains got %d", addRec.Code)
+	}
+	addLoc := addRec.Header().Get("Location")
+	if !strings.Contains(addLoc, "status=domain_blocked") || !strings.Contains(addLoc, "domain=another-locked.example.net") {
+		t.Errorf("unexpected add blocked domain redirect: %q", addLoc)
+	}
+
+	// Follow redirect to verify flash and table entry.
+	srcAfterAdd := httptest.NewRecorder()
+	h.ServeHTTP(srcAfterAdd, httptest.NewRequest(http.MethodGet, addLoc, nil))
+	if !strings.Contains(srcAfterAdd.Body.String(), "Blocked another-locked.example.net for future ingestion.") {
+		t.Errorf("expected add confirmation flash on /sources")
+	}
+
+	// Remove custom blocked domain via POST /sources/blocked-domains/delete.
+	delForm := url.Values{"domain": {"another-locked.example.net"}}
+	delReq := httptest.NewRequest(http.MethodPost, "/sources/blocked-domains/delete", strings.NewReader(delForm.Encode()))
+	delReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	delReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusSeeOther || delRec.Header().Get("Location") != "/sources?status=domain_removed" {
+		t.Fatalf("POST /sources/blocked-domains/delete got %d -> %q", delRec.Code, delRec.Header().Get("Location"))
+	}
+	stillBlocked, err := st.HasBlockedDomain(ctx, "another-locked.example.net")
+	if err != nil || stillBlocked {
+		t.Fatalf("expected another-locked.example.net removed from SQLite, got %v (err=%v)", stillBlocked, err)
+	}
+
+	srcAfterDel := httptest.NewRecorder()
+	h.ServeHTTP(srcAfterDel, httptest.NewRequest(http.MethodGet, "/sources?status=domain_removed", nil))
+	if !strings.Contains(srcAfterDel.Body.String(), "Custom blocked domain removed.") {
+		t.Errorf("expected removal flash on /sources")
+	}
+}

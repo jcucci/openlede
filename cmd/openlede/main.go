@@ -197,6 +197,7 @@ func cmdServe(args []string) error {
 		return err
 	}
 	srv.Fetcher = ingest.NewFetcher(cfg.Ingest.UserAgent, time.Duration(cfg.Ingest.TimeoutSeconds)*time.Second)
+	srv.ConfigBlockedDomains = cfg.Paywall.EffectiveBlockedDomains()
 	return serveHTTP(ctx, addr, srv.Handler())
 }
 

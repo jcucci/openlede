@@ -163,6 +163,11 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		return stats, fmt.Errorf("list interests: %w", err)
 	}
 
+	detector, err := p.runtimeDetector(ctx)
+	if err != nil {
+		return stats, fmt.Errorf("load blocked domains: %w", err)
+	}
+
 	concurrency := p.Cfg.Ingest.Concurrency
 	if concurrency < 1 {
 		concurrency = 1
@@ -276,7 +281,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			case <-ctx.Done():
 				return
 			}
-			analyzed[idx] = p.analyzeCandidate(ctx, c.source, c.item, interestTree)
+			analyzed[idx] = p.analyzeCandidate(ctx, detector, c.source, c.item, interestTree)
 		}(i, cand)
 	}
 	pageWG.Wait()
@@ -332,6 +337,10 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			return stats, ctx.Err()
 		}
 		art := recentAll[i]
+		if detector.IsBlockedURL(art.CanonicalURL) || detector.IsBlockedURL(art.OriginalURL) {
+			_ = p.Store.MarkArticlePaywalled(ctx, art.CanonicalURL)
+			continue
+		}
 		body := art.FullText
 		if len(body) < len(art.Excerpt) {
 			body = art.Excerpt
@@ -483,13 +492,35 @@ type analyzedItem struct {
 	fetchErr  bool
 }
 
-func (p *Pipeline) analyzeCandidate(ctx context.Context, src store.Source, item ingest.FeedItem, interestTree []store.Interest) analyzedItem {
+func (p *Pipeline) runtimeDetector(ctx context.Context) (*paywall.Detector, error) {
+	base := p.Detector
+	if base == nil {
+		base = paywall.NewDetector(p.Cfg.Paywall.EffectiveBlockedDomains(), p.Cfg.Paywall.AllowedCopyLicenses)
+	}
+	if p.Store == nil {
+		return base, nil
+	}
+	customBlocked, err := p.Store.ListBlockedDomains(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(customBlocked) == 0 {
+		return base, nil
+	}
+	extra := make([]string, len(customBlocked))
+	for i, bd := range customBlocked {
+		extra[i] = bd.Domain
+	}
+	return base.WithAdditionalBlockedDomains(extra), nil
+}
+
+func (p *Pipeline) analyzeCandidate(ctx context.Context, detector *paywall.Detector, src store.Source, item ingest.FeedItem, interestTree []store.Interest) analyzedItem {
 	canonical := ingest.CanonicalizeURL(item.URL)
 	outbound := ingest.SanitizeOutboundURL(item.URL)
 	if outbound == "" {
 		return analyzedItem{fetchErr: true}
 	}
-	if p.Detector.IsBlockedURL(canonical) {
+	if detector.IsBlockedURL(canonical) {
 		return analyzedItem{paywalled: canonical}
 	}
 
@@ -499,7 +530,7 @@ func (p *Pipeline) analyzeCandidate(ctx context.Context, src store.Source, item 
 		body, code, finalURL, err := p.Fetcher.Get(ctx, item.URL)
 		statusCode = code
 		if finalURL != "" {
-			if p.Detector.IsBlockedURL(finalURL) {
+			if detector.IsBlockedURL(finalURL) {
 				return analyzedItem{paywalled: ingest.CanonicalizeURL(finalURL)}
 			}
 			canonical = ingest.CanonicalizeURL(finalURL)
@@ -517,7 +548,7 @@ func (p *Pipeline) analyzeCandidate(ctx context.Context, src store.Source, item 
 		pageHTML = string(body)
 	}
 
-	verdict := p.Detector.Analyze(canonical, statusCode, pageHTML, src.License, src.AllowFullCopy)
+	verdict := detector.Analyze(canonical, statusCode, pageHTML, src.License, src.AllowFullCopy)
 	if verdict.Status == paywall.StatusPaywalled {
 		return analyzedItem{paywalled: canonical}
 	}
