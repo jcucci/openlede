@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1568,5 +1570,227 @@ func TestGetRuntimeStatusBatched(t *testing.T) {
 	}
 	if rt.LastRun == nil || rt.LastRun.StoriesBuilt != 4 || rt.LastRun.SourcesOK != 3 {
 		t.Errorf("unexpected batched last run stats: %+v", rt.LastRun)
+	}
+}
+
+func TestUpdateInterestAndAtomicParentRename(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, []string{"nrl"}, 1.4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abID, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks"}, nil, 2.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	techID, err := st.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxID, err := st.AddInterest(ctx, &techID, "Linux", []string{"kernel"}, nil, 1.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Edit keywords, exclusions, and weight without renaming; children remain intact.
+	if err := st.UpdateInterest(ctx, rugbyID, "Rugby", []string{"rugby union", "six nations"}, []string{"nrl", "rugby league"}, 1.8); err != nil {
+		t.Fatalf("UpdateInterest same-name edit failed: %v", err)
+	}
+
+	byID := func() map[int64]Interest {
+		t.Helper()
+		flat, err := st.ListInterestsFlat(ctx, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := make(map[int64]Interest, len(flat))
+		for _, it := range flat {
+			m[it.ID] = it
+		}
+		return m
+	}
+
+	got := byID()
+	if !reflect.DeepEqual(got[rugbyID].Keywords, []string{"rugby union", "six nations"}) ||
+		!reflect.DeepEqual(got[rugbyID].Exclude, []string{"nrl", "rugby league"}) ||
+		got[rugbyID].Weight != 1.8 {
+		t.Errorf("unexpected updated Rugby node: %+v", got[rugbyID])
+	}
+	if got[abID].ParentID == nil || *got[abID].ParentID != rugbyID || got[abID].Path != "Sports > Rugby > NZ All Blacks" {
+		t.Errorf("expected child NZ All Blacks preserved after parent edit, got %+v", got[abID])
+	}
+
+	// 2. Rename root parent -> cascades path updates atomically to children and grandchildren.
+	if err := st.UpdateInterest(ctx, sportsID, "Athletics", []string{"world cup", "test match"}, []string{"esports"}, 1.2); err != nil {
+		t.Fatalf("UpdateInterest root rename failed: %v", err)
+	}
+	got = byID()
+	if got[sportsID].Name != "Athletics" || got[sportsID].Slug != "athletics" || got[sportsID].Path != "Athletics" {
+		t.Errorf("unexpected renamed root: %+v", got[sportsID])
+	}
+	if got[rugbyID].Path != "Athletics > Rugby" {
+		t.Errorf("expected child path %q, got %q", "Athletics > Rugby", got[rugbyID].Path)
+	}
+	if got[abID].Path != "Athletics > Rugby > NZ All Blacks" {
+		t.Errorf("expected grandchild path %q, got %q", "Athletics > Rugby > NZ All Blacks", got[abID].Path)
+	}
+	if got[linuxID].Path != "Technology > Linux" {
+		t.Errorf("unrelated branch path should be unchanged, got %q", got[linuxID].Path)
+	}
+
+	// 3. Rename middle node -> updates middle node and its grandchild while leaving root intact.
+	if err := st.UpdateInterest(ctx, rugbyID, "Rugby Union", []string{"rugby union"}, nil, 1.9); err != nil {
+		t.Fatalf("UpdateInterest middle rename failed: %v", err)
+	}
+	got = byID()
+	if got[rugbyID].Path != "Athletics > Rugby Union" || got[rugbyID].Slug != "rugby-union" || len(got[rugbyID].Exclude) != 0 {
+		t.Errorf("unexpected renamed middle node: %+v", got[rugbyID])
+	}
+	if got[abID].Path != "Athletics > Rugby Union > NZ All Blacks" {
+		t.Errorf("expected grandchild path updated after middle rename, got %q", got[abID].Path)
+	}
+
+	// 4. Conflicting rename rolls back atomically with ErrInterestConflict.
+	if err := st.UpdateInterest(ctx, sportsID, "Technology", []string{"conflict"}, nil, 3.0); !errors.Is(err, ErrInterestConflict) {
+		t.Fatalf("expected ErrInterestConflict on duplicate path, got %v", err)
+	}
+	got = byID()
+	if got[sportsID].Path != "Athletics" || got[rugbyID].Path != "Athletics > Rugby Union" || got[abID].Path != "Athletics > Rugby Union > NZ All Blacks" {
+		t.Errorf("failed rename must roll back parent and descendants atomically: sports=%q rugby=%q ab=%q",
+			got[sportsID].Path, got[rugbyID].Path, got[abID].Path)
+	}
+
+	// 5. Editing a paused interest preserves Enabled=false.
+	if found, err := st.SetInterestEnabled(ctx, sportsID, false); err != nil || !found {
+		t.Fatalf("SetInterestEnabled(false): found=%v err=%v", found, err)
+	}
+	if err := st.UpdateInterest(ctx, sportsID, "World Athletics", []string{"track"}, nil, 1.3); err != nil {
+		t.Fatalf("UpdateInterest on paused node failed: %v", err)
+	}
+	got = byID()
+	if got[sportsID].Enabled {
+		t.Error("expected UpdateInterest to preserve paused state (Enabled=false)")
+	}
+	if got[abID].Path != "World Athletics > Rugby Union > NZ All Blacks" {
+		t.Errorf("expected grandchild path updated on paused parent rename, got %q", got[abID].Path)
+	}
+
+	// 6. Names containing SQL LIKE metacharacters (% and _) only update their actual parent_id descendants.
+	pctID, err := st.AddInterest(ctx, nil, "100% C_Sharp", []string{"csharp"}, nil, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pctChildID, err := st.AddInterest(ctx, &pctID, "ASP.NET", []string{"aspnet"}, nil, 1.2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateInterest(ctx, pctID, "C#", []string{"C#", ".NET"}, nil, 1.5); err != nil {
+		t.Fatalf("rename with LIKE metacharacters failed: %v", err)
+	}
+	got = byID()
+	if got[pctChildID].Path != "C# > ASP.NET" {
+		t.Errorf("expected child path %q, got %q", "C# > ASP.NET", got[pctChildID].Path)
+	}
+
+	// 7. Validation & not-found errors.
+	if err := st.UpdateInterest(ctx, 999999, "Ghost", nil, nil, 1.0); !errors.Is(err, ErrInterestNotFound) {
+		t.Errorf("expected ErrInterestNotFound for missing ID, got %v", err)
+	}
+	for _, badName := range []string{"   ", "Sports > Rugby", "Bad\x00Name"} {
+		if _, err := st.AddInterest(ctx, nil, badName, nil, nil, 1.0); !errors.Is(err, ErrInvalidInterest) {
+			t.Errorf("AddInterest(%q): expected ErrInvalidInterest, got %v", badName, err)
+		}
+		if err := st.UpdateInterest(ctx, techID, badName, nil, nil, 1.0); !errors.Is(err, ErrInvalidInterest) {
+			t.Errorf("UpdateInterest(%q): expected ErrInvalidInterest, got %v", badName, err)
+		}
+	}
+}
+
+func TestSetInterestEnabledAndParentSuppression(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, nil, 1.4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks"}, nil, 2.0); err != nil {
+		t.Fatal(err)
+	}
+	techID, err := st.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddInterest(ctx, &techID, "Go", []string{"golang"}, nil, 1.5); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown ID returns found=false cleanly.
+	if found, err := st.SetInterestEnabled(ctx, 999999, false); err != nil || found {
+		t.Fatalf("expected (false, nil) for unknown ID, got (%v, %v)", found, err)
+	}
+
+	// Pausing root Sports must suppress Rugby and NZ All Blacks in enabled-only queries
+	// (never promoting orphaned children to root nodes).
+	if found, err := st.SetInterestEnabled(ctx, sportsID, false); err != nil || !found {
+		t.Fatalf("SetInterestEnabled(sports, false): found=%v err=%v", found, err)
+	}
+
+	enabledFlat, err := st.ListInterestsFlat(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enabledFlat) != 2 || enabledFlat[0].Path != "Technology" || enabledFlat[1].Path != "Technology > Go" {
+		t.Fatalf("expected only Technology branch in enabled flat list, got %+v", enabledFlat)
+	}
+
+	enabledTree, err := st.ListInterestTree(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enabledTree) != 1 || enabledTree[0].Path != "Technology" || len(enabledTree[0].Children) != 1 || enabledTree[0].Children[0].Path != "Technology > Go" {
+		t.Fatalf("expected disabled parent to suppress descendants in ListInterestTree(true), got %+v", enabledTree)
+	}
+
+	// Full tree still retains the paused node and its enabled descendants for UI and matcher inspection.
+	fullTree, err := st.ListInterestTree(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fullTree) != 2 || fullTree[0].Enabled || len(fullTree[0].Children) != 1 || !fullTree[0].Children[0].Enabled {
+		t.Fatalf("expected full tree to preserve disabled parent with intact children, got %+v", fullTree)
+	}
+
+	// Re-enable Sports and pause middle node Rugby -> Sports stays active, NZ All Blacks is suppressed.
+	if found, err := st.SetInterestEnabled(ctx, sportsID, true); err != nil || !found {
+		t.Fatalf("SetInterestEnabled(sports, true): found=%v err=%v", found, err)
+	}
+	if found, err := st.SetInterestEnabled(ctx, rugbyID, false); err != nil || !found {
+		t.Fatalf("SetInterestEnabled(rugby, false): found=%v err=%v", found, err)
+	}
+	enabledTree, err = st.ListInterestTree(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enabledTree) != 2 || enabledTree[0].Path != "Sports" || len(enabledTree[0].Children) != 0 {
+		t.Fatalf("expected Sports active with paused Rugby branch suppressed, got %+v", enabledTree)
 	}
 }

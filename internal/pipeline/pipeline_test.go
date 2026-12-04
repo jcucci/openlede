@@ -1057,3 +1057,120 @@ func TestRunIfTriggeredDoesNotClaimWhileBusy(t *testing.T) {
 		t.Errorf("expected refresh_requested cleared after RunIfTriggered, got (%+v, %v)", req, err)
 	}
 }
+
+func TestPipelinePausedParentSuppressesChildMatchingAndRenameApplies(t *testing.T) {
+	ctx := context.Background()
+	pubDate := time.Now().UTC().Format(time.RFC1123Z)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Open Sport</title>
+<item>
+  <title>All Blacks prepare for Eden Park test match</title>
+  <link>%s/all-blacks</link>
+  <description>New Zealand All Blacks train in Auckland ahead of Saturday rugby test.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, pubDate)
+		case "/all-blacks":
+			fmt.Fprint(w, `<html><body><article><p>New Zealand All Blacks held a sharp rugby training session at Eden Park ahead of Saturday's test match.</p></article></body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{{Name: "Open Sport", URL: srv.URL + "/feed.xml"}}
+	cfg.Interests = []config.InterestConfig{
+		{
+			Name:     "Sports",
+			Keywords: []string{"test match"},
+			Weight:   1.0,
+			Children: []config.InterestConfig{
+				{
+					Name:     "Rugby",
+					Keywords: []string{"rugby"},
+					Weight:   1.4,
+					Children: []config.InterestConfig{
+						{Name: "NZ All Blacks", Keywords: []string{"all blacks", "eden park"}, Weight: 2.0},
+					},
+				},
+			},
+		},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+
+	// Pass 1: active hierarchy matches leaf topic.
+	stats, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("pass 1 RunOnce: %v", err)
+	}
+	if stats.StoriesBuilt != 1 {
+		t.Fatalf("expected 1 story on active hierarchy, got %d", stats.StoriesBuilt)
+	}
+
+	flat, err := st.ListInterestsFlat(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sportsID int64
+	for _, it := range flat {
+		if it.Path == "Sports" {
+			sportsID = it.ID
+			break
+		}
+	}
+	if sportsID == 0 {
+		t.Fatalf("Sports interest not found in %+v", flat)
+	}
+
+	// Pass 2: pause parent Sports -> child NZ All Blacks is suppressed and does NOT fall back to General.
+	if found, err := st.SetInterestEnabled(ctx, sportsID, false); err != nil || !found {
+		t.Fatalf("SetInterestEnabled(false): found=%v err=%v", found, err)
+	}
+	stats, err = pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("pass 2 RunOnce: %v", err)
+	}
+	if stats.StoriesBuilt != 0 {
+		t.Fatalf("expected 0 stories when root parent is paused, got %d", stats.StoriesBuilt)
+	}
+
+	// Pass 3: re-enable and rename parent Sports -> Athletics -> story resurfaces under updated descendant path.
+	if found, err := st.SetInterestEnabled(ctx, sportsID, true); err != nil || !found {
+		t.Fatalf("SetInterestEnabled(true): found=%v err=%v", found, err)
+	}
+	if err := st.UpdateInterest(ctx, sportsID, "Athletics", []string{"test match"}, nil, 1.0); err != nil {
+		t.Fatalf("UpdateInterest rename: %v", err)
+	}
+	stats, err = pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("pass 3 RunOnce: %v", err)
+	}
+	if stats.StoriesBuilt != 1 {
+		t.Fatalf("expected 1 story after re-enabling and renaming parent, got %d", stats.StoriesBuilt)
+	}
+	ed, err := st.GetLatestEdition(ctx)
+	if err != nil || ed == nil || len(ed.Stories) != 1 {
+		t.Fatalf("GetLatestEdition: ed=%+v err=%v", ed, err)
+	}
+	if ed.Stories[0].PrimaryTopic != "Athletics > Rugby > NZ All Blacks" {
+		t.Errorf("expected renamed primary topic %q, got %q", "Athletics > Rugby > NZ All Blacks", ed.Stories[0].PrimaryTopic)
+	}
+}

@@ -49,6 +49,9 @@ func NewServer(siteTitle string, st *store.Store, pipe *pipeline.Pipeline, lifec
 	}
 	funcs := template.FuncMap{
 		"join": strings.Join,
+		"formatWeight": func(w float64) string {
+			return strconv.FormatFloat(w, 'f', -1, 64)
+		},
 		"outboundURL": func(a store.Article) string {
 			if u := ingest.SanitizeOutboundURL(a.OriginalURL); u != "" {
 				return u
@@ -97,6 +100,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /interests", s.handleInterestsPage)
 	mux.HandleFunc("POST /interests", s.handleAddInterest)
+	mux.HandleFunc("POST /interests/{id}", s.handleUpdateInterest)
+	mux.HandleFunc("POST /interests/{id}/toggle", s.handleToggleInterest)
 	mux.HandleFunc("POST /interests/{id}/delete", s.handleDeleteInterest)
 
 	mux.HandleFunc("POST /ingest", s.handleRunIngest)
@@ -716,18 +721,60 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/sources", http.StatusSeeOther)
 }
 
+type interestRowView struct {
+	store.Interest
+	ParentPath     string
+	AncestorPaused bool
+}
+
 func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
 	interests, err := s.Store.ListInterestsFlat(r.Context(), false)
 	if err != nil {
 		s.internalError(w, "list interests", err)
 		return
 	}
+	byID := make(map[int64]store.Interest, len(interests))
+	for _, it := range interests {
+		byID[it.ID] = it
+	}
+	rows := make([]interestRowView, 0, len(interests))
+	for _, it := range interests {
+		var parentPath string
+		if it.ParentID != nil {
+			if p, ok := byID[*it.ParentID]; ok {
+				parentPath = p.Path
+			}
+		}
+		ancestorPaused := false
+		cur := it.ParentID
+		visited := make(map[int64]struct{})
+		for cur != nil {
+			if _, seen := visited[*cur]; seen {
+				break
+			}
+			visited[*cur] = struct{}{}
+			p, ok := byID[*cur]
+			if !ok {
+				break
+			}
+			if !p.Enabled {
+				ancestorPaused = true
+				break
+			}
+			cur = p.ParentID
+		}
+		rows = append(rows, interestRowView{
+			Interest:       it,
+			ParentPath:     parentPath,
+			AncestorPaused: ancestorPaused,
+		})
+	}
 	data := struct {
 		baseView
-		Interests []store.Interest
+		Interests []interestRowView
 	}{
 		baseView:  s.buildBaseView(r.Context(), "Interests", "interests", ""),
-		Interests: interests,
+		Interests: rows,
 	}
 	s.render(w, "interests.html", data)
 }
@@ -750,7 +797,7 @@ func (s *Server) handleAddInterest(w http.ResponseWriter, r *http.Request) {
 	weight := 1.0
 	if rawWeight := strings.TrimSpace(r.FormValue("weight")); rawWeight != "" {
 		wVal, err := strconv.ParseFloat(rawWeight, 64)
-		if err != nil || wVal <= 0 || wVal > 20 {
+		if err != nil || !(wVal > 0 && wVal <= 20) {
 			http.Error(w, "weight must be a positive number up to 20", http.StatusBadRequest)
 			return
 		}
@@ -761,6 +808,74 @@ func (s *Server) handleAddInterest(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.Store.AddInterest(r.Context(), parentID, r.FormValue("name"), keywords, exclude, weight); err != nil {
 		log.Printf("add interest failed: %v", err)
 		http.Error(w, "unable to add interest (check name, parent, and uniqueness)", http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/interests", http.StatusSeeOther)
+}
+
+func (s *Server) handleUpdateInterest(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		http.Error(w, "interest name is required", http.StatusBadRequest)
+		return
+	}
+	rawWeight := strings.TrimSpace(r.FormValue("weight"))
+	weight, err := strconv.ParseFloat(rawWeight, 64)
+	if err != nil || !(weight > 0 && weight <= 20) {
+		http.Error(w, "weight must be a positive number up to 20", http.StatusBadRequest)
+		return
+	}
+	keywords := splitCSV(r.FormValue("keywords"))
+	exclude := splitCSV(r.FormValue("exclude"))
+	if err := s.Store.UpdateInterest(r.Context(), id, name, keywords, exclude, weight); err != nil {
+		switch {
+		case errors.Is(err, store.ErrInterestNotFound):
+			http.NotFound(w, r)
+		case errors.Is(err, store.ErrInterestConflict):
+			http.Error(w, "an interest with that topic path already exists", http.StatusBadRequest)
+		case errors.Is(err, store.ErrInvalidInterest):
+			http.Error(w, "invalid interest fields", http.StatusBadRequest)
+		default:
+			s.internalError(w, "update interest", err)
+		}
+		return
+	}
+	http.Redirect(w, r, "/interests", http.StatusSeeOther)
+}
+
+func (s *Server) handleToggleInterest(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	enabled, ok := parseBoolFormValue(r.FormValue("enabled"))
+	if !ok {
+		http.Error(w, "enabled must be 0 or 1", http.StatusBadRequest)
+		return
+	}
+	found, err := s.Store.SetInterestEnabled(r.Context(), id, enabled)
+	if err != nil {
+		s.internalError(w, "toggle interest", err)
+		return
+	}
+	if !found {
+		http.NotFound(w, r)
 		return
 	}
 	http.Redirect(w, r, "/interests", http.StatusSeeOther)

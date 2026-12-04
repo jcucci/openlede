@@ -540,3 +540,80 @@ th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: u
 
 .muted { color: var(--muted); }
 .inline-form { display: inline; }
+
+.interest-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.interest-item {
+  border-top: 1px solid var(--border);
+  padding: 0.9rem 0;
+}
+
+.interest-item:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.interest-item:last-child {
+  padding-bottom: 0;
+}
+
+.interest-item.is-paused {
+  opacity: 0.78;
+}
+
+.interest-item.is-paused:hover,
+.interest-item.is-paused:focus-within {
+  opacity: 1;
+}
+
+.interest-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.interest-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.interest-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.interest-meta {
+  margin-top: 0.35rem;
+  font-size: 0.88rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.interest-edit {
+  margin-top: 0.55rem;
+}
+
+.interest-edit-toggle {
+  display: inline-block;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.interest-edit-form {
+  margin-top: 0.65rem;
+  padding: 0.85rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}

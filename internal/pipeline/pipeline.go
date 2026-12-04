@@ -151,7 +151,10 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	if err != nil {
 		return stats, fmt.Errorf("list sources: %w", err)
 	}
-	interestTree, err := p.Store.ListInterestTree(ctx, true)
+	// Load the full interest hierarchy (including disabled nodes) so topics.Match
+	// cleanly suppresses children under paused parents and distinguishes "all interests paused"
+	// from "no interests configured yet".
+	interestTree, err := p.Store.ListInterestTree(ctx, false)
 	if err != nil {
 		return stats, fmt.Errorf("list interests: %w", err)
 	}

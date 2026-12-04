@@ -715,3 +715,158 @@ func TestWebRemoteRefreshOfflineAggregatorWarning(t *testing.T) {
 		t.Errorf("expected offline aggregator warning flash banner")
 	}
 }
+
+func TestWebInterestsEditToggleAndCSRF(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, []string{"nrl"}, 1.4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abID, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks", "eden park"}, nil, 2.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddInterest(ctx, nil, "Technology", []string{"golang"}, nil, 1.2); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	postForm := func(path string, form url.Values, crossSite bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if crossSite {
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			req.Header.Set("Origin", "https://evil.example")
+		} else {
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. GET /interests renders edit and toggle forms with current values.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /interests returned %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		fmt.Sprintf(`action="/interests/%d"`, sportsID),
+		fmt.Sprintf(`action="/interests/%d/toggle"`, sportsID),
+		"Sports &gt; Rugby &gt; NZ All Blacks",
+		"Active",
+		"Save Changes",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected GET /interests HTML to contain %q", want)
+		}
+	}
+
+	// 2. Cross-origin POSTs to edit and toggle endpoints are blocked by CSRF protection.
+	editPath := fmt.Sprintf("/interests/%d", sportsID)
+	togglePath := fmt.Sprintf("/interests/%d/toggle", sportsID)
+	if rec := postForm(editPath, url.Values{"name": {"Hacked"}, "keywords": {"x"}, "weight": {"1.0"}}, true); rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for cross-origin POST %s, got %d", editPath, rec.Code)
+	}
+	if rec := postForm(togglePath, url.Values{"enabled": {"0"}}, true); rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for cross-origin POST %s, got %d", togglePath, rec.Code)
+	}
+
+	// 3. Invalid submissions and missing IDs return 400 / 404.
+	for name, form := range map[string]url.Values{
+		"empty name":        {"name": {"   "}, "keywords": {"rugby"}, "weight": {"1.5"}},
+		"delimiter in name": {"name": {"Sports > Fake"}, "keywords": {"rugby"}, "weight": {"1.5"}},
+		"missing weight":    {"name": {"Sports"}, "keywords": {"rugby"}, "weight": {""}},
+		"zero weight":       {"name": {"Sports"}, "keywords": {"rugby"}, "weight": {"0"}},
+		"excessive weight":  {"name": {"Sports"}, "keywords": {"rugby"}, "weight": {"25"}},
+		"NaN weight":        {"name": {"Sports"}, "keywords": {"rugby"}, "weight": {"NaN"}},
+		"path conflict":     {"name": {"Technology"}, "keywords": {"rugby"}, "weight": {"1.5"}},
+	} {
+		if rec := postForm(editPath, form, false); rec.Code != http.StatusBadRequest {
+			t.Errorf("edit %s: expected 400, got %d (%s)", name, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := postForm("/interests/999999", url.Values{"name": {"Missing"}, "weight": {"1.0"}}, false); rec.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for editing unknown interest, got %d", rec.Code)
+	}
+	if rec := postForm(togglePath, url.Values{"enabled": {"maybe"}}, false); rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for invalid toggle value, got %d", rec.Code)
+	}
+	if rec := postForm("/interests/999999/toggle", url.Values{"enabled": {"0"}}, false); rec.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for toggling unknown interest, got %d", rec.Code)
+	}
+
+	// 4. Valid POST /interests/{id} edits name, keywords, exclude, weight and cascades child paths atomically.
+	rec = postForm(editPath, url.Values{
+		"name":     {"Athletics"},
+		"keywords": {"world cup, test match"},
+		"exclude":  {"esports"},
+		"weight":   {"1.75"},
+	}, false)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/interests" {
+		t.Fatalf("expected 303 -> /interests on valid edit, got %d -> %q (%s)", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+
+	flat, err := st.ListInterestsFlat(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[int64]store.Interest, len(flat))
+	for _, it := range flat {
+		byID[it.ID] = it
+	}
+	if byID[sportsID].Path != "Athletics" || byID[sportsID].Weight != 1.75 || len(byID[sportsID].Keywords) != 2 || len(byID[sportsID].Exclude) != 1 {
+		t.Errorf("unexpected edited parent: %+v", byID[sportsID])
+	}
+	if byID[rugbyID].Path != "Athletics > Rugby" || byID[abID].Path != "Athletics > Rugby > NZ All Blacks" {
+		t.Errorf("expected descendant paths updated after parent rename: rugby=%q ab=%q", byID[rugbyID].Path, byID[abID].Path)
+	}
+
+	// 5. Valid POST /interests/{id}/toggle pauses parent; UI reflects Paused & Paused via parent.
+	rec = postForm(togglePath, url.Values{"enabled": {"0"}}, false)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/interests" {
+		t.Fatalf("expected 303 -> /interests on toggle pause, got %d -> %q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	body = rec.Body.String()
+	for _, want := range []string{
+		"Athletics &gt; Rugby &gt; NZ All Blacks",
+		"Paused",
+		"Paused via parent",
+		">Enable<",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected paused /interests HTML to contain %q", want)
+		}
+	}
+
+	// 6. Re-enable parent restores active state across the hierarchy.
+	rec = postForm(togglePath, url.Values{"enabled": {"1"}}, false)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/interests" {
+		t.Fatalf("expected 303 -> /interests on toggle enable, got %d -> %q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	body = rec.Body.String()
+	if strings.Contains(body, "Paused via parent") {
+		t.Error("expected Paused via parent badge cleared after re-enabling parent")
+	}
+}
