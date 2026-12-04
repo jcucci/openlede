@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/jcucci/openlede/internal/config"
+	"github.com/jcucci/openlede/internal/ingest"
 	"github.com/jcucci/openlede/internal/pipeline"
 	"github.com/jcucci/openlede/internal/schedule"
 	"github.com/jcucci/openlede/internal/store"
@@ -71,7 +73,7 @@ Commands:
   daemon       Run continuous scheduled ingestion only (for systemd / Docker aggregator container)
   serve        Serve the daily edition web UI only (for Docker web container)
   sync-config  Upsert sources & interests from config.yaml into SQLite
-  source       Manage news sources via CLI (openlede source list | add)
+  source       Manage news sources via CLI (openlede source list | add | import | export)
 
 Flags (for run, ingest, daemon, serve, sync-config):
   -config <path>   Path to YAML config file (default: config.yaml if present)`)
@@ -194,6 +196,7 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	srv.Fetcher = ingest.NewFetcher(cfg.Ingest.UserAgent, time.Duration(cfg.Ingest.TimeoutSeconds)*time.Second)
 	return serveHTTP(ctx, addr, srv.Handler())
 }
 
@@ -250,7 +253,7 @@ func cmdRun(args []string) error {
 
 func cmdSource(args []string) error {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "Usage: openlede source [list | add -name <name> -url <url> [-license <lic>] [-allow-copy]]")
+		fmt.Fprintln(os.Stderr, "Usage: openlede source [list | add -url <url> [-name <name>] [-license <lic>] [-allow-copy] | import [-file] <path|-> | export [-out <path>]]")
 		os.Exit(1)
 	}
 	sub := args[0]
@@ -284,11 +287,37 @@ func cmdSource(args []string) error {
 	case "add":
 		fs := flag.NewFlagSet("source add", flag.ExitOnError)
 		cfgPath := fs.String("config", "", "path to config.yaml")
-		name := fs.String("name", "", "source display name")
-		url := fs.String("url", "", "RSS/Atom/JSON Feed URL")
+		name := fs.String("name", "", "source display name (auto-filled from feed if omitted)")
+		rawURL := fs.String("url", "", "RSS/Atom/JSON Feed URL or website URL for auto-discovery")
 		license := fs.String("license", "", "optional content license (e.g. CC-BY-4.0)")
 		allowCopy := fs.Bool("allow-copy", false, "allow storing local full-text copies")
 		_ = fs.Parse(rest)
+
+		cfg, st, err := loadApp(*cfgPath, true)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+
+		fetcher := ingest.NewFetcher(cfg.Ingest.UserAgent, time.Duration(cfg.Ingest.TimeoutSeconds)*time.Second)
+		return runSourceAdd(ctx, st, fetcher, os.Stdout, *name, *rawURL, *license, *allowCopy)
+
+	case "import":
+		fs := flag.NewFlagSet("source import", flag.ExitOnError)
+		cfgPath := fs.String("config", "", "path to config.yaml")
+		filePath := fs.String("file", "", "path to OPML 2.0 file (or '-' for stdin)")
+		_ = fs.Parse(rest)
+
+		target := strings.TrimSpace(*filePath)
+		if target == "" && fs.NArg() > 0 {
+			target = strings.TrimSpace(fs.Arg(0))
+		}
+		if target == "" {
+			return errors.New("missing OPML file path (use -file <path> or pass <path> / '-')")
+		}
 
 		_, st, err := loadApp(*cfgPath, true)
 		if err != nil {
@@ -296,22 +325,148 @@ func cmdSource(args []string) error {
 		}
 		defer st.Close()
 
-		id, err := st.AddSource(context.Background(), store.Source{
-			Name:          *name,
-			URL:           *url,
-			License:       *license,
-			AllowFullCopy: *allowCopy,
-			Enabled:       true,
-		})
+		var r io.Reader
+		if target == "-" {
+			r = os.Stdin
+		} else {
+			f, err := os.Open(target)
+			if err != nil {
+				return fmt.Errorf("open OPML file %q: %w", target, err)
+			}
+			defer f.Close()
+			r = f
+		}
+		return runSourceImport(context.Background(), st, r, os.Stdout)
+
+	case "export":
+		fs := flag.NewFlagSet("source export", flag.ExitOnError)
+		cfgPath := fs.String("config", "", "path to config.yaml")
+		outPath := fs.String("out", "", "optional output file path (writes to stdout if omitted)")
+		_ = fs.Parse(rest)
+
+		cfg, st, err := loadApp(*cfgPath, false)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("added source #%d: %s (%s)\n", id, *name, *url)
-		return nil
+		defer st.Close()
+
+		if p := strings.TrimSpace(*outPath); p != "" {
+			f, err := os.Create(p)
+			if err != nil {
+				return fmt.Errorf("create OPML output %q: %w", p, err)
+			}
+			exportErr := runSourceExport(context.Background(), st, cfg.Server.Title, f)
+			closeErr := f.Close()
+			if exportErr != nil {
+				return exportErr
+			}
+			if closeErr != nil {
+				return fmt.Errorf("close OPML output %q: %w", p, closeErr)
+			}
+			return nil
+		}
+		return runSourceExport(context.Background(), st, cfg.Server.Title, os.Stdout)
 
 	default:
-		return fmt.Errorf("unknown source subcommand %q (expected list or add)", sub)
+		return fmt.Errorf("unknown source subcommand %q (expected list, add, import, or export)", sub)
 	}
+}
+
+const maxOPMLCLIBytes = 10 << 20 // 10 MiB safety cap for CLI OPML import
+
+func runSourceAdd(ctx context.Context, st *store.Store, fetcher *ingest.Fetcher, out io.Writer, name, rawURL, license string, allowCopy bool) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if _, err := ingest.ValidateHTTPURL(rawURL); err != nil {
+		return fmt.Errorf("invalid source URL: %w", err)
+	}
+
+	discovered, err := fetcher.DiscoverFeed(ctx, rawURL)
+	if err != nil {
+		return fmt.Errorf("discover feed for %q: %w", rawURL, err)
+	}
+
+	srcName := strings.TrimSpace(name)
+	if srcName == "" {
+		srcName = discovered.Title
+	}
+	if srcName == "" {
+		srcName = discovered.URL
+	}
+
+	id, err := st.AddSource(ctx, store.Source{
+		Name:          srcName,
+		URL:           discovered.URL,
+		Kind:          discovered.Kind,
+		License:       license,
+		AllowFullCopy: allowCopy,
+		Enabled:       true,
+	})
+	if err != nil {
+		return err
+	}
+	if discovered.Discovered {
+		fmt.Fprintf(out, "discovered feed %s from %s\n", discovered.URL, rawURL)
+	}
+	fmt.Fprintf(out, "added source #%d: %s (%s)\n", id, srcName, discovered.URL)
+	return nil
+}
+
+func runSourceImport(ctx context.Context, st *store.Store, in io.Reader, out io.Writer) error {
+	data, err := io.ReadAll(io.LimitReader(in, maxOPMLCLIBytes+1))
+	if err != nil {
+		return fmt.Errorf("read OPML: %w", err)
+	}
+	if len(data) > maxOPMLCLIBytes {
+		return fmt.Errorf("OPML input exceeds maximum size of %d bytes", maxOPMLCLIBytes)
+	}
+	parsed, err := ingest.ParseOPML(data)
+	if err != nil {
+		return err
+	}
+
+	toImport := make([]store.Source, 0, len(parsed.Entries))
+	for _, entry := range parsed.Entries {
+		toImport = append(toImport, store.Source{
+			Name:    entry.Name,
+			URL:     entry.URL,
+			Kind:    entry.Kind,
+			Enabled: true,
+		})
+	}
+
+	res, err := st.ImportSources(ctx, toImport)
+	if err != nil {
+		return err
+	}
+	skipped := parsed.DuplicateInFile + res.Duplicate
+	invalid := parsed.InvalidURLs + res.Invalid
+	fmt.Fprintf(out, "imported %d sources (%d duplicates skipped, %d invalid URLs ignored)\n", res.Added, skipped, invalid)
+	return nil
+}
+
+func runSourceExport(ctx context.Context, st *store.Store, siteTitle string, out io.Writer) error {
+	sources, err := st.ListSources(ctx, false)
+	if err != nil {
+		return err
+	}
+	entries := make([]ingest.OPMLEntry, 0, len(sources))
+	for _, src := range sources {
+		entries = append(entries, ingest.OPMLEntry{
+			Name: src.Name,
+			URL:  src.URL,
+			Kind: src.Kind,
+		})
+	}
+	title := strings.TrimSpace(siteTitle)
+	if title == "" {
+		title = "OpenLede Daily"
+	}
+	data, err := ingest.MarshalOPML(title+" Sources", entries, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	_, err = out.Write(data)
+	return err
 }
 
 func persistSchedulerState(ctx context.Context, st *store.Store, sched *schedule.Schedule, next time.Time) {

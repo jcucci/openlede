@@ -1,17 +1,22 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jcucci/openlede/internal/ingest"
 	"github.com/jcucci/openlede/internal/store"
 )
 
@@ -22,10 +27,17 @@ func TestWebSecurityCSRFAndForms(t *testing.T) {
 	}
 	defer st.Close()
 
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Local Feed</title></channel></rss>`)
+	}))
+	defer feedSrv.Close()
+
 	srv, err := NewServer("OpenLede Test", st, nil, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv.Fetcher.AllowPrivateNetworks = true
 	h := srv.Handler()
 
 	// Security headers + flash allowlist (arbitrary ?msg= must NOT render).
@@ -43,7 +55,7 @@ func TestWebSecurityCSRFAndForms(t *testing.T) {
 	}
 
 	// Cross-origin POST must be blocked by CSRF protection.
-	form := url.Values{"name": {"Evil"}, "url": {"https://example.org/rss.xml"}}
+	form := url.Values{"name": {"Evil"}, "url": {feedSrv.URL + "/rss.xml"}}
 	req = httptest.NewRequest(http.MethodPost, "/sources", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
@@ -868,5 +880,282 @@ func TestWebInterestsEditToggleAndCSRF(t *testing.T) {
 	body = rec.Body.String()
 	if strings.Contains(body, "Paused via parent") {
 		t.Error("expected Paused via parent badge cleared after re-enabling parent")
+	}
+}
+
+type webRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn webRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestWebFeedAutoDiscoveryAndSSRF(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	siteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, `<!doctype html><html><head>
+				<title>Example Portal</title>
+				<link rel="alternate" type="application/rss+xml" title="Example RSS" href="/feeds/rss.xml">
+			</head><body>Home</body></html>`)
+		case "/feeds/rss.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Example Daily</title>
+				<item><title>Story</title><link>https://example.org/story</link></item>
+			</channel></rss>`)
+		case "/json-site":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<html><head><link rel="alternate" type="application/feed+json" href="/feeds/feed.json"></head></html>`)
+		case "/feeds/feed.json":
+			w.Header().Set("Content-Type", "application/feed+json")
+			fmt.Fprint(w, `{"version":"https://jsonfeed.org/version/1.1","title":"JSON Wire","items":[]}`)
+		case "/no-feed":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<html><head><title>Plain Site</title></head><body>Nothing here</body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer siteSrv.Close()
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Fetcher.AllowPrivateNetworks = true
+	h := srv.Handler()
+
+	postSource := func(form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/sources", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Pasting homepage URL with empty name auto-discovers RSS feed and fills title.
+	rec := postSource(url.Values{"url": {siteSrv.URL + "/"}})
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/sources?status=source_discovered" {
+		t.Fatalf("expected 303 -> /sources?status=source_discovered, got %d -> %q (%s)", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+
+	// 2. Pasting HTML URL with JSON Feed link and explicit name stores discovered JSON Feed URL.
+	rec = postSource(url.Values{"name": {"Custom JSON"}, "url": {siteSrv.URL + "/json-site"}})
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/sources?status=source_discovered" {
+		t.Fatalf("expected 303 -> /sources?status=source_discovered for JSON feed, got %d -> %q (%s)", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+
+	// 3. Plain HTML with no advertised feed returns 400.
+	rec = postSource(url.Values{"url": {siteSrv.URL + "/no-feed"}})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for HTML page without feeds, got %d", rec.Code)
+	}
+
+	sources, err := st.ListSources(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 2 {
+		t.Fatalf("expected 2 discovered sources, got %d: %+v", len(sources), sources)
+	}
+	byURL := make(map[string]store.Source, len(sources))
+	for _, s := range sources {
+		byURL[s.URL] = s
+	}
+	if got, ok := byURL[siteSrv.URL+"/feeds/rss.xml"]; !ok || got.Name != "Example Daily" || got.Kind != "rss" {
+		t.Errorf("unexpected discovered RSS source: %+v", got)
+	}
+	if got, ok := byURL[siteSrv.URL+"/feeds/feed.json"]; !ok || got.Name != "Custom JSON" || got.Kind != "jsonfeed" {
+		t.Errorf("unexpected discovered JSON source: %+v", got)
+	}
+
+	// 4. SSRF protection applies to auto-discovered URLs when AllowPrivateNetworks is false (production default).
+	var secretHits atomic.Int32
+	secretSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secretHits.Add(1)
+		w.Header().Set("Content-Type", "application/rss+xml")
+		fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Secret</title></channel></rss>`)
+	}))
+	defer secretSrv.Close()
+
+	strictSrv, err := NewServer("OpenLede Strict", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origTransport := strictSrv.Fetcher.Client.Transport
+	strictSrv.Fetcher.Client.Transport = webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "untrusted.example" {
+			htmlBody := fmt.Sprintf(`<html><head><link rel="alternate" type="application/rss+xml" href="%s/secret.xml"></head></html>`, secretSrv.URL)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(htmlBody)),
+				Request:    req,
+			}, nil
+		}
+		return origTransport.RoundTrip(req)
+	})
+	strictH := strictSrv.Handler()
+
+	req := httptest.NewRequest(http.MethodPost, "/sources", strings.NewReader(url.Values{"url": {"https://untrusted.example/"}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec = httptest.NewRecorder()
+	strictH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 when discovered feed points to loopback, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if secretHits.Load() != 0 {
+		t.Errorf("internal server should never be contacted, got %d hits", secretHits.Load())
+	}
+}
+
+func TestWebOPMLImportExportAndCSRF(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.AddSource(ctx, store.Source{
+		Name:    "Existing Feed",
+		URL:     "https://existing.example/rss.xml",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Cross-origin POST /sources/import must be blocked by CSRF protection.
+	crossReq := httptest.NewRequest(http.MethodPost, "/sources/import", strings.NewReader("<opml version=\"2.0\"><body></body></opml>"))
+	crossReq.Header.Set("Content-Type", "text/x-opml")
+	crossReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossReq.Header.Set("Origin", "https://evil.example")
+	crossRec := httptest.NewRecorder()
+	h.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for cross-origin POST /sources/import, got %d", crossRec.Code)
+	}
+
+	// 2. Multipart OPML upload imports non-duplicate HTTP/HTTPS feeds and skips duplicates + invalid schemes.
+	opmlPayload := `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>Imported Feeds</title></head>
+  <body>
+    <outline text="News">
+      <outline type="rss" text="Existing Dup" xmlUrl="https://existing.example/rss.xml"/>
+      <outline type="rss" text="RNZ Sport" xmlUrl="https://www.rnz.co.nz/rss/sport.xml"/>
+      <outline type="atom" text="Go Blog" xmlUrl="https://go.dev/blog/feed.atom"/>
+      <outline type="rss" text="Bad JS" xmlUrl="javascript:alert(1)"/>
+    </outline>
+  </body>
+</opml>`
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("opml", "feeds.opml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte(opmlPayload))
+	_ = mw.Close()
+
+	importReq := httptest.NewRequest(http.MethodPost, "/sources/import", &body)
+	importReq.Header.Set("Content-Type", mw.FormDataContentType())
+	importReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	importRec := httptest.NewRecorder()
+	h.ServeHTTP(importRec, importReq)
+	wantLoc := "/sources?status=opml_imported&added=2&skipped=1&invalid=1"
+	if importRec.Code != http.StatusSeeOther || importRec.Header().Get("Location") != wantLoc {
+		t.Fatalf("POST /sources/import expected 303 -> %q, got %d -> %q (%s)", wantLoc, importRec.Code, importRec.Header().Get("Location"), importRec.Body.String())
+	}
+
+	// 3. Following redirect renders safe flash message; arbitrary query params do not spoof flash.
+	pageRec := httptest.NewRecorder()
+	h.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, wantLoc, nil))
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET %s returned %d", wantLoc, pageRec.Code)
+	}
+	if !strings.Contains(pageRec.Body.String(), "OPML import complete: 2 sources added, 1 duplicate skipped, 1 invalid URL ignored.") {
+		t.Errorf("expected OPML import flash summary in /sources HTML")
+	}
+
+	spoofRec := httptest.NewRecorder()
+	h.ServeHTTP(spoofRec, httptest.NewRequest(http.MethodGet, "/sources?status=SPOOFED&added=EVIL", nil))
+	if strings.Contains(spoofRec.Body.String(), "SPOOFED") || strings.Contains(spoofRec.Body.String(), "EVIL") {
+		t.Errorf("unexpected spoofed flash content rendered on /sources")
+	}
+
+	// 4. Malformed OPML upload returns 400.
+	badReq := httptest.NewRequest(http.MethodPost, "/sources/import", strings.NewReader("<html>not opml</html>"))
+	badReq.Header.Set("Content-Type", "text/xml")
+	badReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for malformed OPML upload, got %d", badRec.Code)
+	}
+
+	// 4b. Oversized OPML uploads (raw and multipart) return 413 Request Entity Too Large.
+	oversized := bytes.Repeat([]byte("a"), maxOPMLUploadBytes+1024)
+	bigRawReq := httptest.NewRequest(http.MethodPost, "/sources/import", bytes.NewReader(oversized))
+	bigRawReq.Header.Set("Content-Type", "text/x-opml")
+	bigRawReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	bigRawRec := httptest.NewRecorder()
+	h.ServeHTTP(bigRawRec, bigRawReq)
+	if bigRawRec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413 for oversized raw OPML upload, got %d (%s)", bigRawRec.Code, bigRawRec.Body.String())
+	}
+
+	var bigMultipart bytes.Buffer
+	bigMW := multipart.NewWriter(&bigMultipart)
+	bigPart, err := bigMW.CreateFormFile("opml", "huge.opml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bigPart.Write(oversized)
+	_ = bigMW.Close()
+	bigMPReq := httptest.NewRequest(http.MethodPost, "/sources/import", &bigMultipart)
+	bigMPReq.Header.Set("Content-Type", bigMW.FormDataContentType())
+	bigMPReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	bigMPRec := httptest.NewRecorder()
+	h.ServeHTTP(bigMPRec, bigMPReq)
+	if bigMPRec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413 for oversized multipart OPML upload, got %d (%s)", bigMPRec.Code, bigMPRec.Body.String())
+	}
+
+	// 5. GET /sources/export.opml downloads all 3 configured sources as valid OPML 2.0.
+	exportRec := httptest.NewRecorder()
+	h.ServeHTTP(exportRec, httptest.NewRequest(http.MethodGet, "/sources/export.opml", nil))
+	if exportRec.Code != http.StatusOK {
+		t.Fatalf("GET /sources/export.opml returned %d", exportRec.Code)
+	}
+	if ct := exportRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/x-opml") {
+		t.Errorf("unexpected Content-Type: %q", ct)
+	}
+	if cd := exportRec.Header().Get("Content-Disposition"); !strings.Contains(cd, "openlede-sources.opml") {
+		t.Errorf("unexpected Content-Disposition: %q", cd)
+	}
+
+	exported, err := ingest.ParseOPML(exportRec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("exported OPML failed to parse: %v\n%s", err, exportRec.Body.String())
+	}
+	if len(exported.Entries) != 3 {
+		t.Fatalf("expected 3 exported OPML entries, got %d: %+v", len(exported.Entries), exported.Entries)
 	}
 }

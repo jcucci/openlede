@@ -1794,3 +1794,55 @@ func TestSetInterestEnabledAndParentSuppression(t *testing.T) {
 		t.Fatalf("expected Sports active with paused Rugby branch suppressed, got %+v", enabledTree)
 	}
 }
+
+func TestImportSourcesDeduplicationAndValidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.AddSource(ctx, Source{
+		Name:    "Existing Feed",
+		URL:     "https://existing.example/rss.xml",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.ImportSources(ctx, []Source{
+		{Name: "Existing Duplicate", URL: "https://existing.example/rss.xml", Enabled: true},
+		{Name: "New RSS", URL: "https://new1.example/rss.xml", Kind: "rss", Enabled: true},
+		{Name: "In-Batch Duplicate", URL: "https://new1.example/rss.xml", Enabled: true},
+		{Name: "", URL: "http://new2.example/atom.xml", Enabled: true},
+		{Name: "Bad Scheme", URL: "file:///etc/passwd", Enabled: true},
+		{Name: "Empty URL", URL: "   ", Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("ImportSources: %v", err)
+	}
+	if res.Added != 2 || res.Duplicate != 2 || res.Invalid != 2 {
+		t.Fatalf("unexpected ImportSourcesResult: %+v (want Added=2 Duplicate=2 Invalid=2)", res)
+	}
+
+	all, err := st.ListSources(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("expected 3 total sources after import, got %d: %+v", len(all), all)
+	}
+
+	// Verify existing source name was NOT overwritten by duplicate import entry.
+	byURL := make(map[string]Source, len(all))
+	for _, s := range all {
+		byURL[s.URL] = s
+	}
+	if byURL["https://existing.example/rss.xml"].Name != "Existing Feed" {
+		t.Errorf("existing source name should be preserved, got %q", byURL["https://existing.example/rss.xml"].Name)
+	}
+	if byURL["http://new2.example/atom.xml"].Name != "http://new2.example/atom.xml" {
+		t.Errorf("blank name should fall back to URL, got %q", byURL["http://new2.example/atom.xml"].Name)
+	}
+}

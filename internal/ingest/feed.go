@@ -24,9 +24,13 @@ import (
 )
 
 const (
-	AcceptFeed = "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, */*;q=0.5"
-	AcceptHTML = "text/html, application/xhtml+xml;q=0.9, */*;q=0.5"
+	AcceptFeed     = "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, */*;q=0.5"
+	AcceptHTML     = "text/html, application/xhtml+xml;q=0.9, */*;q=0.5"
+	AcceptDiscover = "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, text/html;q=0.8, application/xhtml+xml;q=0.8, */*;q=0.5"
 )
+
+// ErrBlockedAddress is returned when SSRF protection blocks a connection to a non-public IP address.
+var ErrBlockedAddress = errors.New("blocked connection to non-public address")
 
 // FeedItem is a normalized article entry parsed from RSS, Atom, or JSON Feed.
 type FeedItem struct {
@@ -70,7 +74,7 @@ func NewFetcher(userAgent string, timeout time.Duration) *Fetcher {
 				return fmt.Errorf("invalid resolved IP %q", host)
 			}
 			if isDisallowedIP(ip) {
-				return fmt.Errorf("blocked connection to non-public address %s", ip)
+				return fmt.Errorf("%w: %s", ErrBlockedAddress, ip)
 			}
 			return nil
 		},
@@ -154,13 +158,25 @@ func (f *Fetcher) Get(ctx context.Context, targetURL string) ([]byte, int, strin
 	return f.getWithAccept(ctx, targetURL, AcceptHTML)
 }
 
+type httpResponse struct {
+	Body        []byte
+	StatusCode  int
+	ContentType string
+	FinalURL    string
+}
+
 func (f *Fetcher) getWithAccept(ctx context.Context, targetURL, accept string) ([]byte, int, string, error) {
+	resp, err := f.fetchResponse(ctx, targetURL, accept)
+	return resp.Body, resp.StatusCode, resp.FinalURL, err
+}
+
+func (f *Fetcher) fetchResponse(ctx context.Context, targetURL, accept string) (httpResponse, error) {
 	if _, err := ValidateHTTPURL(targetURL); err != nil {
-		return nil, 0, "", err
+		return httpResponse{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, 0, "", err
+		return httpResponse{}, err
 	}
 	if f.UserAgent != "" {
 		req.Header.Set("User-Agent", f.UserAgent)
@@ -171,7 +187,7 @@ func (f *Fetcher) getWithAccept(ctx context.Context, targetURL, accept string) (
 
 	resp, err := f.Client.Do(req)
 	if err != nil {
-		return nil, 0, "", err
+		return httpResponse{}, err
 	}
 	defer resp.Body.Close()
 
@@ -185,35 +201,62 @@ func (f *Fetcher) getWithAccept(ctx context.Context, targetURL, accept string) (
 		limit = 4 << 20
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	out := httpResponse{
+		Body:        data,
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		FinalURL:    finalURL,
+	}
 	if err != nil {
-		return nil, resp.StatusCode, finalURL, err
+		return out, err
 	}
 	if resp.StatusCode >= 400 {
-		return data, resp.StatusCode, finalURL, fmt.Errorf("http %d fetching %s", resp.StatusCode, targetURL)
+		return out, fmt.Errorf("http %d fetching %s", resp.StatusCode, targetURL)
 	}
-	return data, resp.StatusCode, finalURL, nil
+	return out, nil
+}
+
+type parsedFeed struct {
+	Kind    string
+	Title   string
+	Version string
+	Items   []FeedItem
 }
 
 // ParseFeed auto-detects and parses JSON Feed 1.1, RSS 2.0, or Atom 1.0, resolving relative URLs against baseURL.
 func ParseFeed(data []byte, baseURL string) ([]FeedItem, error) {
-	trimmed := bytes.TrimSpace(data)
+	pf, err := parseFeedWithMeta(data, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	return pf.Items, nil
+}
+
+func parseFeedWithMeta(data []byte, baseURL string) (parsedFeed, error) {
+	trimmed := bytes.TrimSpace(stripUTF8BOM(data))
 	if len(trimmed) == 0 {
-		return nil, fmt.Errorf("empty feed response")
+		return parsedFeed{}, fmt.Errorf("empty feed response")
 	}
 	var base *url.URL
 	if baseURL != "" {
 		base, _ = url.Parse(baseURL)
 	}
 	if trimmed[0] == '{' {
-		return parseJSONFeed(trimmed, base)
+		return parseJSONFeedWithMeta(trimmed, base)
 	}
-	return parseXMLFeed(trimmed, base)
+	return parseXMLFeedWithMeta(trimmed, base)
+}
+
+func stripUTF8BOM(data []byte) []byte {
+	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 }
 
 // --- JSON Feed 1.1 ---
 
 type jsonFeedDoc struct {
-	Items []struct {
+	Version string `json:"version"`
+	Title   string `json:"title"`
+	Items   []struct {
 		URL           string `json:"url"`
 		ExternalURL   string `json:"external_url"`
 		Title         string `json:"title"`
@@ -228,10 +271,10 @@ type jsonFeedDoc struct {
 	} `json:"items"`
 }
 
-func parseJSONFeed(data []byte, base *url.URL) ([]FeedItem, error) {
+func parseJSONFeedWithMeta(data []byte, base *url.URL) (parsedFeed, error) {
 	var doc jsonFeedDoc
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, err
+		return parsedFeed{}, err
 	}
 	out := make([]FeedItem, 0, len(doc.Items))
 	for _, it := range doc.Items {
@@ -265,7 +308,12 @@ func parseJSONFeed(data []byte, base *url.URL) ([]FeedItem, error) {
 			Content:     content,
 		})
 	}
-	return out, nil
+	return parsedFeed{
+		Kind:    "jsonfeed",
+		Title:   CleanWhitespace(html.UnescapeString(doc.Title)),
+		Version: strings.TrimSpace(doc.Version),
+		Items:   out,
+	}, nil
 }
 
 // --- Namespace-safe RSS 2.0 & Atom 1.0 XML Decoder ---
@@ -276,16 +324,16 @@ const (
 	nsDC      = "http://purl.org/dc/elements/1.1/"
 )
 
-func parseXMLFeed(data []byte, base *url.URL) ([]FeedItem, error) {
+func parseXMLFeedWithMeta(data []byte, base *url.URL) (parsedFeed, error) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.Strict = false
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("no root XML element found")
+			return parsedFeed{}, fmt.Errorf("no root XML element found")
 		}
 		if err != nil {
-			return nil, err
+			return parsedFeed{}, err
 		}
 		se, ok := tok.(xml.StartElement)
 		if !ok {
@@ -294,36 +342,73 @@ func parseXMLFeed(data []byte, base *url.URL) ([]FeedItem, error) {
 		local := strings.ToLower(se.Name.Local)
 		switch {
 		case local == "rss" || local == "rdf":
-			return decodeRSS(dec, base)
+			title, items, err := decodeRSS(dec, base)
+			if err != nil {
+				return parsedFeed{}, err
+			}
+			return parsedFeed{Kind: "rss", Title: title, Items: items}, nil
 		case local == "feed":
-			return decodeAtom(dec, base)
+			title, items, err := decodeAtom(dec, base)
+			if err != nil {
+				return parsedFeed{}, err
+			}
+			return parsedFeed{Kind: "atom", Title: title, Items: items}, nil
 		default:
-			return nil, fmt.Errorf("unsupported XML root element <%s>", se.Name.Local)
+			return parsedFeed{}, fmt.Errorf("unsupported XML root element <%s>", se.Name.Local)
 		}
 	}
 }
 
-func decodeRSS(dec *xml.Decoder, base *url.URL) ([]FeedItem, error) {
-	var items []FeedItem
+func isRSSSpace(space string) bool {
+	return space == "" || strings.Contains(space, "rss")
+}
+
+func decodeRSS(dec *xml.Decoder, base *url.URL) (string, []FeedItem, error) {
+	var (
+		feedTitle    string
+		items        []FeedItem
+		inChannel    bool
+		channelDepth int
+	)
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
-			return items, nil
+			return feedTitle, items, nil
 		}
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		if se.Name.Local == "item" && (se.Name.Space == "" || strings.Contains(se.Name.Space, "rss")) {
-			it, err := decodeRSSItem(dec, base)
-			if err != nil {
-				return nil, err
+		switch t := tok.(type) {
+		case xml.StartElement:
+			local := strings.ToLower(t.Name.Local)
+			switch {
+			case !inChannel && local == "channel" && isRSSSpace(t.Name.Space):
+				inChannel = true
+				channelDepth = 1
+			case local == "item" && isRSSSpace(t.Name.Space):
+				it, err := decodeRSSItem(dec, base)
+				if err != nil {
+					return "", nil, err
+				}
+				if it.URL != "" && it.Title != "" {
+					items = append(items, it)
+				}
+			case inChannel && channelDepth == 1 && feedTitle == "" && local == "title" && isRSSSpace(t.Name.Space):
+				raw, err := readElementText(dec)
+				if err != nil {
+					return "", nil, err
+				}
+				feedTitle = CleanWhitespace(html.UnescapeString(raw))
+			case inChannel:
+				channelDepth++
 			}
-			if it.URL != "" && it.Title != "" {
-				items = append(items, it)
+		case xml.EndElement:
+			if inChannel {
+				channelDepth--
+				if channelDepth <= 0 {
+					inChannel = false
+					channelDepth = 0
+				}
 			}
 		}
 	}
@@ -419,27 +504,44 @@ func decodeRSSItem(dec *xml.Decoder, base *url.URL) (FeedItem, error) {
 	}
 }
 
-func decodeAtom(dec *xml.Decoder, base *url.URL) ([]FeedItem, error) {
-	var items []FeedItem
+func decodeAtom(dec *xml.Decoder, base *url.URL) (string, []FeedItem, error) {
+	var (
+		feedTitle string
+		items     []FeedItem
+		depth     = 1
+	)
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
-			return items, nil
+			return feedTitle, items, nil
 		}
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		if se.Name.Local == "entry" && (se.Name.Space == "" || se.Name.Space == nsAtom) {
-			it, err := decodeAtomEntry(dec, base)
-			if err != nil {
-				return nil, err
+		switch t := tok.(type) {
+		case xml.StartElement:
+			isAtom := t.Name.Space == "" || t.Name.Space == nsAtom
+			switch {
+			case t.Name.Local == "entry" && isAtom:
+				it, err := decodeAtomEntry(dec, base)
+				if err != nil {
+					return "", nil, err
+				}
+				if it.URL != "" && it.Title != "" {
+					items = append(items, it)
+				}
+			case depth == 1 && feedTitle == "" && t.Name.Local == "title" && isAtom:
+				raw, err := readInnerTextOrHTML(dec)
+				if err != nil {
+					return "", nil, err
+				}
+				feedTitle = CleanWhitespace(html.UnescapeString(raw))
+			default:
+				depth++
 			}
-			if it.URL != "" && it.Title != "" {
-				items = append(items, it)
+		case xml.EndElement:
+			if depth > 1 {
+				depth--
 			}
 		}
 	}
