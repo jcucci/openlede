@@ -11,6 +11,8 @@ func TestOPMLMarshalAndParseRoundTrip(t *testing.T) {
 	entries := []OPMLEntry{
 		{Name: `RNZ Sport & "News"`, URL: "https://www.rnz.co.nz/rss/sport.xml?a=1&b=2"},
 		{Name: "The Go Blog", URL: "https://go.dev/blog/feed.atom", HTMLURL: "https://go.dev/blog/"},
+		{Name: "OpenLede Releases", URL: "https://github.com/jcucci/openlede/releases", Kind: SourceKindGitHubReleases},
+		{Name: "Lemmy Linux", URL: "https://lemmy.world/c/linux", Kind: SourceKindLemmy},
 	}
 
 	raw, err := MarshalOPML("OpenLede Daily Sources", entries, created)
@@ -38,14 +40,20 @@ func TestOPMLMarshalAndParseRoundTrip(t *testing.T) {
 	if parsed.DuplicateInFile != 0 || parsed.InvalidURLs != 0 {
 		t.Errorf("expected 0 duplicates/invalid on roundtrip, got dup=%d invalid=%d", parsed.DuplicateInFile, parsed.InvalidURLs)
 	}
-	if len(parsed.Entries) != 2 {
-		t.Fatalf("expected 2 entries, got %d", len(parsed.Entries))
+	if len(parsed.Entries) != 4 {
+		t.Fatalf("expected 4 entries, got %d", len(parsed.Entries))
 	}
-	if parsed.Entries[0].Name != `RNZ Sport & "News"` || parsed.Entries[0].URL != "https://www.rnz.co.nz/rss/sport.xml?a=1&b=2" {
+	if parsed.Entries[0].Name != `RNZ Sport & "News"` || parsed.Entries[0].URL != "https://www.rnz.co.nz/rss/sport.xml?a=1&b=2" || parsed.Entries[0].Kind != SourceKindRSS {
 		t.Errorf("entry[0] mismatch: %+v", parsed.Entries[0])
 	}
 	if parsed.Entries[1].Name != "The Go Blog" || parsed.Entries[1].URL != "https://go.dev/blog/feed.atom" || parsed.Entries[1].HTMLURL != "https://go.dev/blog/" {
 		t.Errorf("entry[1] mismatch: %+v", parsed.Entries[1])
+	}
+	if parsed.Entries[2].Kind != SourceKindGitHubReleases {
+		t.Errorf("expected github-releases kind preserved across OPML roundtrip, got %+v", parsed.Entries[2])
+	}
+	if parsed.Entries[3].Kind != SourceKindLemmy {
+		t.Errorf("expected lemmy kind preserved across OPML roundtrip, got %+v", parsed.Entries[3])
 	}
 }
 

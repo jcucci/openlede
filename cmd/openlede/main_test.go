@@ -385,3 +385,52 @@ func TestCLISourceImportAndExport(t *testing.T) {
 		t.Errorf("expected explicit size-limit error for oversized CLI OPML, got %v", err)
 	}
 }
+
+func TestCLISourceAddWithAdapterKind(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	lemmySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v3/post/list" && r.URL.Query().Get("community_name") == "golang" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"posts":[{"post":{"id":1,"name":"Go Post","url":"https://go.dev/blog/1"},"creator":{"name":"alice"}}]}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer lemmySrv.Close()
+
+	f := ingest.NewFetcher("TestCLI", 5*time.Second)
+	f.AllowPrivateNetworks = true
+
+	var out bytes.Buffer
+	if err := runSourceAddWithKind(ctx, st, f, &out, "", lemmySrv.URL+"/c/golang", "lemmy", "", false); err != nil {
+		t.Fatalf("runSourceAddWithKind(lemmy): %v", err)
+	}
+	if !strings.Contains(out.String(), "[lemmy]") {
+		t.Errorf("expected CLI output to include [lemmy], got %q", out.String())
+	}
+
+	sources, err := st.ListSources(ctx, false)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("expected 1 source, got %+v err=%v", sources, err)
+	}
+	if sources[0].Kind != ingest.SourceKindLemmy || !strings.HasPrefix(sources[0].Name, "!golang@") {
+		t.Errorf("unexpected saved Lemmy source: %+v", sources[0])
+	}
+
+	// Unknown kind fails with ErrUnknownSourceKind.
+	if err := runSourceAddWithKind(ctx, st, f, &out, "", lemmySrv.URL+"/c/golang", "bogus-kind", "", false); !errors.Is(err, ingest.ErrUnknownSourceKind) {
+		t.Errorf("expected ErrUnknownSourceKind, got %v", err)
+	}
+
+	// SSRF protection blocks loopback when AllowPrivateNetworks is false.
+	strictFetcher := ingest.NewFetcher("TestCLI", 5*time.Second)
+	if err := runSourceAddWithKind(ctx, st, strictFetcher, &out, "", lemmySrv.URL+"/c/golang", "lemmy", "", false); !errors.Is(err, ingest.ErrBlockedAddress) {
+		t.Errorf("expected ErrBlockedAddress, got %v", err)
+	}
+}

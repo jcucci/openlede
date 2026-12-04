@@ -770,6 +770,7 @@ func (s *Server) fetcher() *ingest.Fetcher {
 
 type sourceRowView struct {
 	store.Source
+	KindLabel      string
 	Health         string
 	HealthLabel    string
 	InBackoff      bool
@@ -882,6 +883,7 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 		inBackoff := src.InBackoff(now)
 		row := sourceRowView{
 			Source:      src,
+			KindLabel:   ingest.SourceKindLabel(src.Kind),
 			Health:      health,
 			HealthLabel: sourceHealthLabel(health),
 			InBackoff:   src.Enabled && inBackoff,
@@ -920,6 +922,7 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 	data := struct {
 		baseView
 		Sources              []sourceRowView
+		SourceKinds          []ingest.SourceKindOption
 		HealthyCount         int
 		WarningCount         int
 		FailingCount         int
@@ -929,6 +932,7 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 	}{
 		baseView:             base,
 		Sources:              rows,
+		SourceKinds:          ingest.BuiltinSourceKindOptions(),
 		HealthyCount:         healthyCount,
 		WarningCount:         warningCount,
 		FailingCount:         failingCount,
@@ -1090,19 +1094,22 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "source URL must be a valid http:// or https:// address", http.StatusBadRequest)
 		return
 	}
+	kind := ingest.NormalizeSourceKind(r.FormValue("kind"))
 
 	discoverCtx, cancel := context.WithTimeout(r.Context(), discoveryRequestTimeout)
 	defer cancel()
-	discovered, err := s.fetcher().DiscoverFeed(discoverCtx, rawURL)
+	discovered, err := s.fetcher().ValidateSource(discoverCtx, rawURL, kind)
 	if err != nil {
-		log.Printf("feed discovery failed for %q: %v", rawURL, err)
+		log.Printf("source validation failed for %q (kind=%q): %v", rawURL, kind, err)
 		switch {
+		case errors.Is(err, ingest.ErrUnknownSourceKind):
+			http.Error(w, "unsupported source adapter type", http.StatusBadRequest)
 		case errors.Is(err, ingest.ErrBlockedAddress):
 			http.Error(w, "source URL or discovered feed points to a blocked non-public address", http.StatusBadRequest)
 		case errors.Is(err, ingest.ErrNoFeedFound):
 			http.Error(w, "no RSS, Atom, or JSON feed found at that URL", http.StatusBadRequest)
 		default:
-			http.Error(w, "unable to fetch or validate feed URL", http.StatusBadRequest)
+			http.Error(w, "unable to fetch or validate source URL", http.StatusBadRequest)
 		}
 		return
 	}
@@ -1278,9 +1285,14 @@ func (s *Server) handleRetrySource(w http.ResponseWriter, r *http.Request) {
 	retryCtx, cancel := context.WithTimeout(r.Context(), retryRequestTimeout)
 	defer cancel()
 
-	// Bypass conditional headers on manual retry so we validate full feed parsing,
+	// Bypass conditional headers on manual retry so we validate full source parsing,
 	// and clear cached validators on recovery so the next pipeline pass ingests missed items.
-	_, fetchErr := s.fetcher().FetchFeedConditional(retryCtx, src.URL, 1, ingest.ConditionalHeaders{})
+	_, fetchErr := s.fetcher().FetchSourceConditional(retryCtx, ingest.SourceSpec{
+		Name:     src.Name,
+		URL:      src.URL,
+		Kind:     src.Kind,
+		MaxItems: 1,
+	})
 	if r.Context().Err() != nil {
 		return
 	}

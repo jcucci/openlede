@@ -141,7 +141,7 @@ type EditionConfig struct {
 type SourceConfig struct {
 	Name          string `yaml:"name"`
 	URL           string `yaml:"url"`
-	Kind          string `yaml:"kind"` // rss, atom, jsonfeed (auto-detected if empty)
+	Kind          string `yaml:"kind"` // auto (rss/atom/jsonfeed), reddit, lemmy, github-releases, mastodon, bluesky
 	License       string `yaml:"license"`
 	AllowFullCopy bool   `yaml:"allow_full_copy"`
 	Enabled       *bool  `yaml:"enabled,omitempty"`

@@ -9,12 +9,20 @@
   <form method="post" action="/sources">
     <div class="form-grid">
       <div>
-        <label for="url">Feed or Website URL</label>
+        <label for="url">Feed or Source URL</label>
         <input id="url" name="url" type="url" placeholder="https://example.org or https://example.org/rss.xml" required>
       </div>
       <div>
+        <label for="kind">Source Type</label>
+        <select id="kind" name="kind">
+          {{range .SourceKinds}}
+          <option value="{{.Kind}}">{{.Label}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div>
         <label for="name">Name (optional)</label>
-        <input id="name" name="name" type="text" placeholder="Auto-filled from feed if blank">
+        <input id="name" name="name" type="text" placeholder="Auto-filled from source if blank">
       </div>
       <div>
         <label for="license">License (optional)</label>
@@ -22,7 +30,7 @@
       </div>
     </div>
     <p class="muted" style="font-size:0.84rem;margin:0.6rem 0 0;">
-      Paste a direct RSS, Atom, or JSON Feed URL, or a website homepage to auto-discover its feed.
+      Paste an RSS, Atom, JSON Feed, or website URL to auto-discover its feed, or choose a built-in adapter (Reddit, Lemmy, GitHub Releases, Mastodon, Bluesky).
     </p>
     <p style="margin:0.85rem 0 0;">
       <label style="display:inline-flex;align-items:center;gap:0.45rem;color:var(--text);">
@@ -74,7 +82,7 @@
       {{range .Sources}}
       <tr class="source-row-{{.Health}}{{if not .Enabled}} is-paused{{end}}">
         <td>
-          <strong>{{.Name}}</strong><br>
+          <strong>{{.Name}}</strong>{{if .KindLabel}} <span class="pill read-badge">{{.KindLabel}}</span>{{end}}<br>
           <span class="muted" style="font-size:0.8rem;word-break:break-all;">{{.URL}}</span>
         </td>
         <td>
