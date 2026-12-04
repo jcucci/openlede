@@ -1739,3 +1739,170 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+func TestPipelineIngestsNonRSSSourceAdaptersAndConditional304(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+
+	const (
+		ghETag    = `"gh-v1"`
+		lemmyETag = `"lemmy-v1"`
+	)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/openlede/openlede/releases":
+			if r.Header.Get("If-None-Match") == ghETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", ghETag)
+			fmt.Fprintf(w, `[
+  {
+    "html_url": "%s/articles/gh-release",
+    "tag_name": "v2.0.0",
+    "name": "OpenLede v2.0.0 adds Golang adapter architecture",
+    "body": "Major Golang and SQLite release with pluggable non-RSS adapters.",
+    "published_at": "%s",
+    "author": {"login": "jcucci"}
+  }
+]`, srv.URL, now.Add(-1*time.Hour).Format(time.RFC3339))
+
+		case "/api/v3/post/list":
+			if r.Header.Get("If-None-Match") == lemmyETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", lemmyETag)
+			fmt.Fprintf(w, `{
+  "posts": [
+    {
+      "post": {
+        "id": 77,
+        "name": "Linux Wayland compositor performance guide",
+        "url": "%s/articles/lemmy-wayland",
+        "body": "Deep dive into Linux Wayland frame pacing and latency.",
+        "published": "%s"
+      },
+      "creator": {"name": "linuxfan"}
+    }
+  ]
+}`, srv.URL, now.Add(-2*time.Hour).Format(time.RFC3339))
+
+		case "/r/golang/.json":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{
+  "kind": "Listing",
+  "data": {
+    "children": [
+      {
+        "kind": "t3",
+        "data": {
+          "title": "Self-hosted Docker stack patterns in Golang",
+          "url": "%s/articles/reddit-docker",
+          "author": "gopher",
+          "selftext": "Practical Docker and Golang homelab architecture.",
+          "created_utc": %d
+        }
+      }
+    ]
+  }
+}`, srv.URL, now.Add(-90*time.Minute).Unix())
+
+		case "/api/v1/accounts/lookup":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"500","username":"dev"}`)
+
+		case "/api/v1/accounts/500/statuses":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `[
+  {
+    "id": "5001",
+    "url": "%s/articles/masto-post",
+    "created_at": "%s",
+    "content": "<p>Shipping new SQLite full-text search improvements for self-hosted apps.</p>",
+    "account": {"username": "dev", "display_name": "Dev Maintainer"}
+  }
+]`, srv.URL, now.Add(-45*time.Minute).Format(time.RFC3339))
+
+		case "/xrpc/app.bsky.feed.getAuthorFeed":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{
+  "feed": [
+    {
+      "post": {
+        "uri": "%s/articles/bsky-post",
+        "author": {"handle": "kernel.bsky.social", "displayName": "Kernel News"},
+        "record": {
+          "text": "Linux kernel 6.18 scheduler improvements land in mainline.",
+          "createdAt": "%s"
+        }
+      }
+    }
+  ]
+}`, srv.URL, now.Add(-30*time.Minute).Format(time.RFC3339))
+
+		default:
+			if strings.HasPrefix(r.URL.Path, "/articles/") {
+				fmt.Fprintf(w, `<html><body><article><p>Open access technical article for %s covering Linux, Golang, Docker, and SQLite.</p></article></body></html>`, r.URL.Path)
+				return
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{
+		{Name: "OpenLede Releases", URL: srv.URL + "/repos/openlede/openlede/releases", Kind: "github-releases"},
+		{Name: "Lemmy Linux", URL: srv.URL + "/c/linux", Kind: "lemmy"},
+		{Name: "r/golang", URL: srv.URL + "/r/golang/.json", Kind: "reddit"},
+		{Name: "Mastodon Dev", URL: srv.URL + "/@dev", Kind: "mastodon"},
+		{Name: "Bluesky Kernel", URL: srv.URL + "/xrpc/app.bsky.feed.getAuthorFeed?actor=kernel.bsky.social", Kind: "bluesky"},
+	}
+	cfg.Interests = []config.InterestConfig{
+		{
+			Name:     "Technology",
+			Keywords: []string{"linux", "golang", "docker", "sqlite", "wayland"},
+			Weight:   1.5,
+		},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+
+	// Pass 1: all 5 non-RSS adapters fetch and ingest cleanly.
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("pass 1 RunOnce: %v", err)
+	}
+	if stats1.SourcesFetched != 5 || stats1.SourcesFailed != 0 {
+		t.Fatalf("pass 1 expected 5 sources ok / 0 failed, got %+v", stats1)
+	}
+	if stats1.ArticlesIngest != 5 || stats1.StoriesBuilt == 0 {
+		t.Fatalf("pass 1 expected 5 articles ingested and stories built, got %+v", stats1)
+	}
+
+	// Pass 2: conditional GET returns 304 for GitHub Releases and Lemmy sources.
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("pass 2 RunOnce: %v", err)
+	}
+	if stats2.SourcesFetched != 5 || stats2.SourcesFailed != 0 || stats2.SourcesNotModified != 2 {
+		t.Fatalf("pass 2 expected 5 fetched, 0 failed, 2 not modified, got %+v", stats2)
+	}
+}

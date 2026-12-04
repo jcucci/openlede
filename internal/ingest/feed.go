@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,9 +25,11 @@ import (
 )
 
 const (
-	AcceptFeed     = "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, */*;q=0.5"
-	AcceptHTML     = "text/html, application/xhtml+xml;q=0.9, */*;q=0.5"
-	AcceptDiscover = "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, text/html;q=0.8, application/xhtml+xml;q=0.8, */*;q=0.5"
+	AcceptFeed       = "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, */*;q=0.5"
+	AcceptHTML       = "text/html, application/xhtml+xml;q=0.9, */*;q=0.5"
+	AcceptDiscover   = "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, text/html;q=0.8, application/xhtml+xml;q=0.8, */*;q=0.5"
+	AcceptJSON       = "application/json, */*;q=0.5"
+	AcceptGitHubJSON = "application/vnd.github+json, application/json;q=0.9, */*;q=0.5"
 )
 
 // ErrBlockedAddress is returned when SSRF protection blocks a connection to a non-public IP address.
@@ -47,7 +50,11 @@ type Fetcher struct {
 	Client               *http.Client
 	UserAgent            string
 	MaxBytes             int64
-	AllowPrivateNetworks bool // false in production; set true in tests using httptest.Server
+	AllowPrivateNetworks bool             // false in production; set true in tests using httptest.Server
+	Adapters             *AdapterRegistry // source adapter registry bound to this SSRF-safe Fetcher
+
+	defaultAdaptersOnce sync.Once
+	defaultAdapters     *AdapterRegistry
 }
 
 func NewFetcher(userAgent string, timeout time.Duration) *Fetcher {
@@ -99,6 +106,7 @@ func NewFetcher(userAgent string, timeout time.Duration) *Fetcher {
 			return nil
 		},
 	}
+	f.Adapters = NewAdapterRegistry(f)
 	return f
 }
 
@@ -947,6 +955,8 @@ var timeLayouts = []string{
 	"Mon, 2 Jan 2006 15:04:05 -0700",
 	"Mon, 2 Jan 2006 15:04:05 MST",
 	"2006-01-02T15:04:05-0700",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02T15:04:05",
 	"2006-01-02 15:04:05",
 	"2006-01-02",
 }

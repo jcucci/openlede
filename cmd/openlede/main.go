@@ -254,7 +254,7 @@ func cmdRun(args []string) error {
 
 func cmdSource(args []string) error {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "Usage: openlede source [list | add -url <url> [-name <name>] [-license <lic>] [-allow-copy] | import [-file] <path|-> | export [-out <path>]]")
+		fmt.Fprintln(os.Stderr, "Usage: openlede source [list | add -url <url> [-kind <kind>] [-name <name>] [-license <lic>] [-allow-copy] | import [-file] <path|-> | export [-out <path>]]")
 		os.Exit(1)
 	}
 	sub := args[0]
@@ -281,11 +281,12 @@ func cmdSource(args []string) error {
 			if !src.Enabled {
 				status = "paused"
 			}
+			kind := ingest.NormalizeSourceKind(src.Kind)
 			health := src.HealthStatus()
 			if src.ConsecutiveFailures > 0 {
-				fmt.Printf("[%d] %-24s %-8s %-8s (%d failures) %s\n", src.ID, src.Name, status, health, src.ConsecutiveFailures, src.URL)
+				fmt.Printf("[%d] %-24s %-15s %-8s %-8s (%d failures) %s\n", src.ID, src.Name, kind, status, health, src.ConsecutiveFailures, src.URL)
 			} else {
-				fmt.Printf("[%d] %-24s %-8s %-8s %s\n", src.ID, src.Name, status, health, src.URL)
+				fmt.Printf("[%d] %-24s %-15s %-8s %-8s %s\n", src.ID, src.Name, kind, status, health, src.URL)
 			}
 		}
 		return nil
@@ -293,8 +294,9 @@ func cmdSource(args []string) error {
 	case "add":
 		fs := flag.NewFlagSet("source add", flag.ExitOnError)
 		cfgPath := fs.String("config", "", "path to config.yaml")
-		name := fs.String("name", "", "source display name (auto-filled from feed if omitted)")
-		rawURL := fs.String("url", "", "RSS/Atom/JSON Feed URL or website URL for auto-discovery")
+		name := fs.String("name", "", "source display name (auto-filled from source if omitted)")
+		rawURL := fs.String("url", "", "feed, website, or adapter source URL")
+		kind := fs.String("kind", ingest.SourceKindAuto, "source adapter kind (auto, rss, atom, jsonfeed, reddit, lemmy, github-releases, mastodon, bluesky)")
 		license := fs.String("license", "", "optional content license (e.g. CC-BY-4.0)")
 		allowCopy := fs.Bool("allow-copy", false, "allow storing local full-text copies")
 		_ = fs.Parse(rest)
@@ -309,7 +311,7 @@ func cmdSource(args []string) error {
 		defer stop()
 
 		fetcher := ingest.NewFetcher(cfg.Ingest.UserAgent, time.Duration(cfg.Ingest.TimeoutSeconds)*time.Second)
-		return runSourceAdd(ctx, st, fetcher, os.Stdout, *name, *rawURL, *license, *allowCopy)
+		return runSourceAddWithKind(ctx, st, fetcher, os.Stdout, *name, *rawURL, *kind, *license, *allowCopy)
 
 	case "import":
 		fs := flag.NewFlagSet("source import", flag.ExitOnError)
@@ -381,14 +383,18 @@ func cmdSource(args []string) error {
 const maxOPMLCLIBytes = 10 << 20 // 10 MiB safety cap for CLI OPML import
 
 func runSourceAdd(ctx context.Context, st *store.Store, fetcher *ingest.Fetcher, out io.Writer, name, rawURL, license string, allowCopy bool) error {
+	return runSourceAddWithKind(ctx, st, fetcher, out, name, rawURL, ingest.SourceKindAuto, license, allowCopy)
+}
+
+func runSourceAddWithKind(ctx context.Context, st *store.Store, fetcher *ingest.Fetcher, out io.Writer, name, rawURL, kind, license string, allowCopy bool) error {
 	rawURL = strings.TrimSpace(rawURL)
 	if _, err := ingest.ValidateHTTPURL(rawURL); err != nil {
 		return fmt.Errorf("invalid source URL: %w", err)
 	}
 
-	discovered, err := fetcher.DiscoverFeed(ctx, rawURL)
+	discovered, err := fetcher.ValidateSource(ctx, rawURL, kind)
 	if err != nil {
-		return fmt.Errorf("discover feed for %q: %w", rawURL, err)
+		return fmt.Errorf("validate source %q: %w", rawURL, err)
 	}
 
 	srcName := strings.TrimSpace(name)
@@ -413,7 +419,7 @@ func runSourceAdd(ctx context.Context, st *store.Store, fetcher *ingest.Fetcher,
 	if discovered.Discovered {
 		fmt.Fprintf(out, "discovered feed %s from %s\n", discovered.URL, rawURL)
 	}
-	fmt.Fprintf(out, "added source #%d: %s (%s)\n", id, srcName, discovered.URL)
+	fmt.Fprintf(out, "added source #%d: %s [%s] (%s)\n", id, srcName, discovered.Kind, discovered.URL)
 	return nil
 }
 

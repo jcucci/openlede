@@ -166,15 +166,25 @@ func ParseOPML(data []byte) (OPMLParseResult, error) {
 }
 
 func normalizeOPMLKind(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "rss":
-		return "rss"
-	case "atom":
-		return "atom"
-	case "json", "jsonfeed":
-		return "jsonfeed"
+	switch NormalizeSourceKind(raw) {
+	case SourceKindRSS:
+		return SourceKindRSS
+	case SourceKindAtom:
+		return SourceKindAtom
+	case SourceKindJSONFeed:
+		return SourceKindJSONFeed
+	case SourceKindReddit:
+		return SourceKindReddit
+	case SourceKindLemmy:
+		return SourceKindLemmy
+	case SourceKindGitHubReleases:
+		return SourceKindGitHubReleases
+	case SourceKindMastodon:
+		return SourceKindMastodon
+	case SourceKindBluesky:
+		return SourceKindBluesky
 	default:
-		return "auto"
+		return SourceKindAuto
 	}
 }
 
@@ -222,8 +232,12 @@ func MarshalOPML(title string, entries []OPMLEntry, createdAt time.Time) ([]byte
 		if name == "" {
 			name = u
 		}
+		outlineType := "rss"
+		if normKind := NormalizeSourceKind(entry.Kind); !IsStandardFeedKind(normKind) {
+			outlineType = normKind
+		}
 		outlines = append(outlines, opmlOutline{
-			Type:    "rss",
+			Type:    outlineType,
 			Text:    name,
 			Title:   name,
 			XMLURL:  u,

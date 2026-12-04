@@ -118,3 +118,20 @@ sources:
 
   - name: "Hacker News (Frontpage)"
     url: "https://hnrss.org/frontpage"
+
+  # Optional non-RSS source adapters (set kind: reddit | lemmy | github-releases | mastodon | bluesky):
+  # - name: "r/selfhosted"
+  #   url: "https://www.reddit.com/r/selfhosted/.json"
+  #   kind: "reddit"
+  # - name: "Lemmy Linux"
+  #   url: "https://lemmy.world/c/linux"
+  #   kind: "lemmy"
+  # - name: "Go Releases"
+  #   url: "https://github.com/golang/go/releases"
+  #   kind: "github-releases"
+  # - name: "Mastodon #golang"
+  #   url: "https://mastodon.social/tags/golang"
+  #   kind: "mastodon"
+  # - name: "Bluesky Account"
+  #   url: "https://bsky.app/profile/bsky.app"
+  #   kind: "bluesky"

@@ -1619,3 +1619,131 @@ func TestWebBlockedDomainsManagementAndStoryMarkPaywalled(t *testing.T) {
 		t.Errorf("expected removal flash on /sources")
 	}
 }
+
+func TestWebAddAndRetryNonRSSSourceAdapter(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var failGH atomic.Bool
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failGH.Load() {
+			http.Error(w, "upstream rate limit", http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `[{"html_url":"https://github.com/openlede/openlede/releases/tag/v1.0.0","tag_name":"v1.0.0","name":"v1.0.0"}]`)
+	}))
+	defer apiSrv.Close()
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Fetcher.AllowPrivateNetworks = true
+	h := srv.Handler()
+
+	// 1. GET /sources exposes adapter selector options.
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/sources", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /sources returned %d", getRec.Code)
+	}
+	for _, want := range []string{`name="kind"`, `value="github-releases"`, `value="reddit"`, `value="lemmy"`, `value="mastodon"`, `value="bluesky"`} {
+		if !strings.Contains(getRec.Body.String(), want) {
+			t.Errorf("expected /sources form to contain %s", want)
+		}
+	}
+
+	// 2. Unsupported adapter kind returns 400 Bad Request.
+	badForm := url.Values{
+		"url":  {apiSrv.URL + "/repos/openlede/openlede/releases"},
+		"kind": {"unknown-adapter"},
+	}
+	badReq := httptest.NewRequest(http.MethodPost, "/sources", strings.NewReader(badForm.Encode()))
+	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for unknown adapter kind, got %d", badRec.Code)
+	}
+
+	// 3. Valid POST /sources with kind=github-releases validates via adapter and stores Kind.
+	addForm := url.Values{
+		"url":  {apiSrv.URL + "/repos/openlede/openlede/releases"},
+		"kind": {"github-releases"},
+	}
+	addReq := httptest.NewRequest(http.MethodPost, "/sources", strings.NewReader(addForm.Encode()))
+	addReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	addRec := httptest.NewRecorder()
+	h.ServeHTTP(addRec, addReq)
+	if addRec.Code != http.StatusSeeOther || addRec.Header().Get("Location") != "/sources?status=source_added" {
+		t.Fatalf("POST /sources (github-releases) got %d -> %q (%s)", addRec.Code, addRec.Header().Get("Location"), addRec.Body.String())
+	}
+
+	sources, err := st.ListSources(ctx, false)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("expected 1 stored source, got %+v err=%v", sources, err)
+	}
+	src := sources[0]
+	if src.Kind != ingest.SourceKindGitHubReleases || src.Name != "openlede/openlede Releases" {
+		t.Errorf("unexpected stored non-RSS source: %+v", src)
+	}
+
+	// Rendered table shows GitHub Releases badge.
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/sources", nil))
+	if !strings.Contains(listRec.Body.String(), "GitHub Releases") {
+		t.Errorf("expected GitHub Releases badge in /sources table")
+	}
+
+	// 4. Failing retry increments failure count; subsequent healthy retry recovers through github-releases adapter.
+	if _, _, err := st.RecordSourceFetchError(ctx, src.ID, time.Now().UTC(), "temporary 429"); err != nil {
+		t.Fatal(err)
+	}
+	failGH.Store(true)
+	failRetryReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/sources/%d/retry", src.ID), nil)
+	failRetryReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	failRetryRec := httptest.NewRecorder()
+	h.ServeHTTP(failRetryRec, failRetryReq)
+	if failRetryRec.Code != http.StatusSeeOther || failRetryRec.Header().Get("Location") != "/sources?status=source_retry_failed" {
+		t.Fatalf("failing POST /sources/%d/retry got %d -> %q", src.ID, failRetryRec.Code, failRetryRec.Header().Get("Location"))
+	}
+	afterFail, err := st.GetSource(ctx, src.ID)
+	if err != nil || afterFail == nil || afterFail.ConsecutiveFailures != 2 {
+		t.Fatalf("expected 2 consecutive failures after failed retry, got %+v err=%v", afterFail, err)
+	}
+
+	failGH.Store(false)
+	retryReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/sources/%d/retry", src.ID), nil)
+	retryReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	retryRec := httptest.NewRecorder()
+	h.ServeHTTP(retryRec, retryReq)
+	if retryRec.Code != http.StatusSeeOther || retryRec.Header().Get("Location") != "/sources?status=source_retry_ok" {
+		t.Fatalf("POST /sources/%d/retry got %d -> %q", src.ID, retryRec.Code, retryRec.Header().Get("Location"))
+	}
+	updated, err := st.GetSource(ctx, src.ID)
+	if err != nil || updated == nil || updated.ConsecutiveFailures != 0 || updated.HealthStatus() != store.SourceHealthHealthy {
+		t.Errorf("expected recovered healthy source after retry, got %+v err=%v", updated, err)
+	}
+
+	// 5. SSRF protection blocks loopback non-RSS source with default strict Fetcher.
+	srv.Fetcher = ingest.NewFetcher("TestAgent", 5*time.Second)
+	ssrfForm := url.Values{
+		"url":  {apiSrv.URL + "/repos/other/repo/releases"},
+		"kind": {"github-releases"},
+	}
+	ssrfReq := httptest.NewRequest(http.MethodPost, "/sources", strings.NewReader(ssrfForm.Encode()))
+	ssrfReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ssrfReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	ssrfRec := httptest.NewRecorder()
+	h.ServeHTTP(ssrfRec, ssrfReq)
+	if ssrfRec.Code != http.StatusBadRequest || !strings.Contains(ssrfRec.Body.String(), "blocked non-public address") {
+		t.Errorf("expected 400 SSRF error for loopback non-RSS source, got %d (%q)", ssrfRec.Code, ssrfRec.Body.String())
+	}
+}

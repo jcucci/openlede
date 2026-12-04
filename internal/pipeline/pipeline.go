@@ -213,7 +213,11 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				feedResults[idx] = fetchResult{source: s, err: ctx.Err()}
 				return
 			}
-			res, err := p.Fetcher.FetchFeedConditional(ctx, s.URL, p.Cfg.Ingest.MaxItemsPerFeed, ingest.ConditionalHeaders{
+			res, err := p.Fetcher.FetchSourceConditional(ctx, ingest.SourceSpec{
+				Name:         s.Name,
+				URL:          s.URL,
+				Kind:         s.Kind,
+				MaxItems:     p.Cfg.Ingest.MaxItemsPerFeed,
 				ETag:         s.ETag,
 				LastModified: s.LastModified,
 			})
