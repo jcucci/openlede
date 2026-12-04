@@ -1846,3 +1846,275 @@ func TestImportSourcesDeduplicationAndValidation(t *testing.T) {
 		t.Errorf("blank name should fall back to URL, got %q", byURL["http://new2.example/atom.xml"].Name)
 	}
 }
+
+func TestSourceHealthTrackingBackoffAndReset(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Verify exponential backoff schedule, cap, and overflow safety.
+	backoffCases := []struct {
+		failures int
+		want     time.Duration
+	}{
+		{0, 0},
+		{-1, 0},
+		{1, 30 * time.Minute},
+		{2, 1 * time.Hour},
+		{3, 2 * time.Hour},
+		{4, 4 * time.Hour},
+		{5, 8 * time.Hour},
+		{6, 16 * time.Hour},
+		{7, 24 * time.Hour},
+		{50, 24 * time.Hour},
+		{1000, 24 * time.Hour},
+	}
+	for _, tc := range backoffCases {
+		if got := SourceBackoffDuration(tc.failures); got != tc.want {
+			t.Errorf("SourceBackoffDuration(%d) = %v, want %v", tc.failures, got, tc.want)
+		}
+	}
+
+	id, err := st.AddSource(ctx, Source{
+		Name:    "Health Test Feed",
+		URL:     "https://health.example/rss.xml",
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Brand-new source starts as pending with no errors or backoff.
+	src, err := st.GetSource(ctx, id)
+	if err != nil || src == nil {
+		t.Fatalf("GetSource(%d): src=%+v err=%v", id, src, err)
+	}
+	if src.HealthStatus() != SourceHealthPending {
+		t.Errorf("new source HealthStatus = %q, want %q", src.HealthStatus(), SourceHealthPending)
+	}
+
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	if err := st.RecordSourceFetchSuccess(ctx, id, t0, `"etag-v1"`, "Fri, 04 Dec 2026 10:00:00 GMT"); err != nil {
+		t.Fatalf("RecordSourceFetchSuccess: %v", err)
+	}
+	src, err = st.GetSource(ctx, id)
+	if err != nil || src == nil {
+		t.Fatal(err)
+	}
+	if src.HealthStatus() != SourceHealthHealthy {
+		t.Errorf("expected healthy after success, got %q", src.HealthStatus())
+	}
+	if src.ETag != `"etag-v1"` || src.LastModified != "Fri, 04 Dec 2026 10:00:00 GMT" {
+		t.Errorf("validators not persisted: etag=%q lm=%q", src.ETag, src.LastModified)
+	}
+	if src.LastFetchedAt == nil || !src.LastFetchedAt.Equal(t0) {
+		t.Errorf("unexpected LastFetchedAt: %v", src.LastFetchedAt)
+	}
+
+	// Failure 1 -> warning, 30m backoff, whitespace-normalized error, validators preserved.
+	t1 := t0.Add(10 * time.Minute)
+	n, nextRetry, err := st.RecordSourceFetchError(ctx, id, t1, "http 404\n\tfetching feed")
+	if err != nil {
+		t.Fatalf("RecordSourceFetchError #1: %v", err)
+	}
+	if n != 1 || !nextRetry.Equal(t1.Add(30*time.Minute)) {
+		t.Errorf("failure #1: count=%d nextRetry=%v want 1, %v", n, nextRetry, t1.Add(30*time.Minute))
+	}
+	src, _ = st.GetSource(ctx, id)
+	if src.HealthStatus() != SourceHealthWarning {
+		t.Errorf("expected warning after 1 failure, got %q", src.HealthStatus())
+	}
+	if src.LastError != "http 404 fetching feed" {
+		t.Errorf("expected normalized LastError, got %q", src.LastError)
+	}
+	if !src.InBackoff(t1.Add(15 * time.Minute)) {
+		t.Error("expected source to be in backoff 15m after failure #1")
+	}
+	if src.InBackoff(t1.Add(30 * time.Minute)) {
+		t.Error("expected source backoff to expire at exact nextRetryAt")
+	}
+	if src.ETag != `"etag-v1"` {
+		t.Errorf("expected ETag preserved on fetch error, got %q", src.ETag)
+	}
+
+	// Failure 2 -> still warning (1h backoff); failure 3 -> failing (2h backoff).
+	t2 := t1.Add(35 * time.Minute)
+	if n, _, err = st.RecordSourceFetchError(ctx, id, t2, "http 503"); err != nil || n != 2 {
+		t.Fatalf("failure #2: n=%d err=%v", n, err)
+	}
+	src, _ = st.GetSource(ctx, id)
+	if src.HealthStatus() != SourceHealthWarning {
+		t.Errorf("expected warning after 2 failures, got %q", src.HealthStatus())
+	}
+
+	t3 := t2.Add(65 * time.Minute)
+	longErr := strings.Repeat("x", maxSourceErrorRunes+100)
+	if n, nextRetry, err = st.RecordSourceFetchError(ctx, id, t3, longErr); err != nil || n != 3 {
+		t.Fatalf("failure #3: n=%d err=%v", n, err)
+	}
+	if !nextRetry.Equal(t3.Add(2 * time.Hour)) {
+		t.Errorf("failure #3 nextRetry=%v want %v", nextRetry, t3.Add(2*time.Hour))
+	}
+	src, _ = st.GetSource(ctx, id)
+	if src.HealthStatus() != SourceHealthFailing {
+		t.Errorf("expected failing after 3 failures, got %q", src.HealthStatus())
+	}
+	if len([]rune(src.LastError)) != maxSourceErrorRunes {
+		t.Errorf("expected LastError truncated to %d runes, got %d", maxSourceErrorRunes, len([]rune(src.LastError)))
+	}
+
+	// ResetSourceBackoff clears next_retry_at without wiping failure history.
+	if err := st.ResetSourceBackoff(ctx, id); err != nil {
+		t.Fatalf("ResetSourceBackoff: %v", err)
+	}
+	src, _ = st.GetSource(ctx, id)
+	if src.NextRetryAt != nil || src.ConsecutiveFailures != 3 {
+		t.Errorf("after ResetSourceBackoff: nextRetry=%v failures=%d", src.NextRetryAt, src.ConsecutiveFailures)
+	}
+
+	// Re-enabling a paused source clears backoff too.
+	_, _, _ = st.RecordSourceFetchError(ctx, id, t3.Add(time.Minute), "timeout")
+	if err := st.SetSourceEnabled(ctx, id, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSourceEnabled(ctx, id, true); err != nil {
+		t.Fatal(err)
+	}
+	src, _ = st.GetSource(ctx, id)
+	if !src.Enabled || src.NextRetryAt != nil {
+		t.Errorf("re-enabling should clear backoff: enabled=%v nextRetry=%v", src.Enabled, src.NextRetryAt)
+	}
+
+	// Control-character validator injection (CRLF, BEL, DEL) is rejected cleanly; recovery resets failures and errors.
+	t4 := t3.Add(3 * time.Hour)
+	if err := st.RecordSourceFetchSuccess(ctx, id, t4, "bad\x07header", "bad\x7flm"); err != nil {
+		t.Fatal(err)
+	}
+	src, _ = st.GetSource(ctx, id)
+	if src.ETag != "" || src.LastModified != "" {
+		t.Errorf("expected BEL/DEL control chars rejected in validators: etag=%q lm=%q", src.ETag, src.LastModified)
+	}
+	if err := st.RecordSourceFetchSuccess(ctx, id, t4, "bad\r\nheader", "valid-lm"); err != nil {
+		t.Fatal(err)
+	}
+	src, _ = st.GetSource(ctx, id)
+	if src.HealthStatus() != SourceHealthHealthy || src.ConsecutiveFailures != 0 || src.LastError != "" || src.LastErrorAt != nil || src.NextRetryAt != nil {
+		t.Errorf("expected clean recovery, got %+v", src)
+	}
+	if src.ETag != "" || src.LastModified != "valid-lm" {
+		t.Errorf("expected CRLF ETag rejected and valid LastModified kept: etag=%q lm=%q", src.ETag, src.LastModified)
+	}
+
+	// Non-existent source returns (nil, nil).
+	missing, err := st.GetSource(ctx, 999999)
+	if err != nil || missing != nil {
+		t.Errorf("GetSource(missing) = (%+v, %v), want (nil, nil)", missing, err)
+	}
+}
+
+func TestMigrateLegacySourcesHealthColumns(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-sources.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.Exec(`
+CREATE TABLE sources (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	url TEXT NOT NULL UNIQUE,
+	kind TEXT NOT NULL DEFAULT 'auto',
+	license TEXT NOT NULL DEFAULT '',
+	allow_full_copy INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_fetched_at TEXT,
+	created_at TEXT NOT NULL
+);
+INSERT INTO sources (id, name, url, last_fetched_at, created_at)
+VALUES (1, 'Old Wire', 'https://old.example/rss.xml', '2026-12-01T08:00:00Z', '2026-12-01T07:00:00Z');`)
+	if err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	src, err := st.GetSource(ctx, 1)
+	if err != nil || src == nil {
+		t.Fatalf("GetSource(1) after migration: src=%+v err=%v", src, err)
+	}
+	if src.Name != "Old Wire" || src.HealthStatus() != SourceHealthHealthy || src.ConsecutiveFailures != 0 || src.ETag != "" {
+		t.Errorf("unexpected migrated source: %+v", src)
+	}
+	if _, _, err := st.RecordSourceFetchError(ctx, 1, time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC), "http 403"); err != nil {
+		t.Fatalf("RecordSourceFetchError on migrated source: %v", err)
+	}
+	src, _ = st.GetSource(ctx, 1)
+	if src.ConsecutiveFailures != 1 || src.LastError != "http 403" || src.NextRetryAt == nil {
+		t.Errorf("migrated health columns did not persist: %+v", src)
+	}
+}
+
+func TestRecordSourceFetchErrorConcurrentWriters(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent-errors.db")
+
+	st1, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st1.Close()
+
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	id, err := st1.AddSource(ctx, Source{Name: "Shared Feed", URL: "https://shared.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const perStore = 10
+	start := make(chan struct{})
+	errCh := make(chan error, perStore*2)
+	var wg sync.WaitGroup
+	when := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+	for _, st := range []*Store{st1, st2} {
+		for i := 0; i < perStore; i++ {
+			wg.Add(1)
+			go func(s *Store) {
+				defer wg.Done()
+				<-start
+				if _, _, err := s.RecordSourceFetchError(ctx, id, when, "http 503"); err != nil {
+					errCh <- err
+				}
+			}(st)
+		}
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent RecordSourceFetchError failed: %v", err)
+	}
+	src, err := st1.GetSource(ctx, id)
+	if err != nil || src == nil {
+		t.Fatalf("GetSource: src=%+v err=%v", src, err)
+	}
+	if src.ConsecutiveFailures != perStore*2 {
+		t.Errorf("ConsecutiveFailures = %d, want %d", src.ConsecutiveFailures, perStore*2)
+	}
+}

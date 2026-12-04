@@ -1159,3 +1159,195 @@ func TestWebOPMLImportExportAndCSRF(t *testing.T) {
 		t.Fatalf("expected 3 exported OPML entries, got %d: %+v", len(exported.Entries), exported.Entries)
 	}
 }
+
+func TestWebSourcesHealthBadgesAndManualRetry(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var flakyHealthy atomic.Bool
+	var flakyHits atomic.Int32
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/flaky.xml":
+			flakyHits.Add(1)
+			if !flakyHealthy.Load() {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/rss+xml")
+			w.Header().Set("ETag", `"ignored-on-retry"`)
+			fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Recovered Wire</title>
+<item><title>Back Online</title><link>https://recovered.example/1</link></item>
+</channel></rss>`)
+		default:
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Healthy</title></channel></rss>`)
+		}
+	}))
+	defer feedSrv.Close()
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+	healthyID, err := st.AddSource(ctx, store.Source{Name: "Alpha Healthy", URL: feedSrv.URL + "/healthy.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordSourceFetchSuccess(ctx, healthyID, now.Add(-15*time.Minute), `"ok-etag"`, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	warnID, err := st.AddSource(ctx, store.Source{Name: "Beta Warning", URL: feedSrv.URL + "/warn.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.RecordSourceFetchError(ctx, warnID, now.Add(-5*time.Minute), "http 503 fetching feed"); err != nil {
+		t.Fatal(err)
+	}
+
+	failID, err := st.AddSource(ctx, store.Source{Name: "Gamma Failing", URL: feedSrv.URL + "/flaky.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed an old ETag before failures to confirm manual retry clears validators on recovery.
+	if err := st.RecordSourceFetchSuccess(ctx, failID, now.Add(-4*time.Hour), `"stale-etag"`, "Thu, 03 Dec 2026 00:00:00 GMT"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, _, err := st.RecordSourceFetchError(ctx, failID, now.Add(-10*time.Minute), `parse feed: <script>alert("xss")</script>`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := st.AddSource(ctx, store.Source{Name: "Delta Pending", URL: feedSrv.URL + "/pending.xml", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.nowFunc = func() time.Time { return now }
+	srv.Fetcher.AllowPrivateNetworks = true
+	h := srv.Handler()
+
+	// 1. GET /sources displays health summary, badges, escaped error detail, backoff notice, and Retry button.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sources", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /sources returned %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"1 Healthy",
+		"1 Warning",
+		"1 Failing",
+		"1 Pending",
+		"health-healthy",
+		"health-warning",
+		"health-failing",
+		"health-pending",
+		"1 failure",
+		"3 consecutive failures",
+		"http 503 fetching feed",
+		html.EscapeString(`parse feed: <script>alert("xss")</script>`),
+		"Backing off until",
+		fmt.Sprintf(`/sources/%d/retry`, failID),
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /sources body missing %q", want)
+		}
+	}
+	if strings.Contains(body, `<script>alert("xss")</script>`) {
+		t.Fatal("raw unescaped script tag rendered in source error detail")
+	}
+
+	// 2. Cross-origin POST /sources/{id}/retry must be blocked by CSRF protection.
+	crossReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/sources/%d/retry", failID), nil)
+	crossReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossReq.Header.Set("Origin", "https://evil.example")
+	crossRec := httptest.NewRecorder()
+	h.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for cross-origin POST /sources/{id}/retry, got %d", crossRec.Code)
+	}
+
+	// 3. Unknown source ID returns 404.
+	missingReq := httptest.NewRequest(http.MethodPost, "/sources/999999/retry", nil)
+	missingReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	missingRec := httptest.NewRecorder()
+	h.ServeHTTP(missingRec, missingReq)
+	if missingRec.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for unknown source retry, got %d", missingRec.Code)
+	}
+
+	// 4. Manual retry while feed is still broken records updated 404 error and flashes retry failed.
+	retryFailReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/sources/%d/retry", failID), nil)
+	retryFailReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	retryFailRec := httptest.NewRecorder()
+	h.ServeHTTP(retryFailRec, retryFailReq)
+	if retryFailRec.Code != http.StatusSeeOther || retryFailRec.Header().Get("Location") != "/sources?status=source_retry_failed" {
+		t.Fatalf("failed retry: got %d -> %q", retryFailRec.Code, retryFailRec.Header().Get("Location"))
+	}
+	srcAfterFail, err := st.GetSource(ctx, failID)
+	if err != nil || srcAfterFail == nil {
+		t.Fatal(err)
+	}
+	if srcAfterFail.ConsecutiveFailures != 4 || !strings.Contains(srcAfterFail.LastError, "http 404") {
+		t.Errorf("expected 4 consecutive failures with http 404 error, got %+v", srcAfterFail)
+	}
+
+	// Verify retry-failed flash renders cleanly.
+	flashRec := httptest.NewRecorder()
+	h.ServeHTTP(flashRec, httptest.NewRequest(http.MethodGet, "/sources?status=source_retry_failed", nil))
+	if !strings.Contains(flashRec.Body.String(), "Source retry failed") {
+		t.Errorf("expected source_retry_failed flash on /sources")
+	}
+
+	// 5. Fix feed and manually retry -> transitions immediately to Healthy and clears backoff + stale validators.
+	flakyHealthy.Store(true)
+	retryOKReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/sources/%d/retry", failID), nil)
+	retryOKReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	retryOKRec := httptest.NewRecorder()
+	h.ServeHTTP(retryOKRec, retryOKReq)
+	if retryOKRec.Code != http.StatusSeeOther || retryOKRec.Header().Get("Location") != "/sources?status=source_retry_ok" {
+		t.Fatalf("successful retry: got %d -> %q", retryOKRec.Code, retryOKRec.Header().Get("Location"))
+	}
+	srcAfterOK, err := st.GetSource(ctx, failID)
+	if err != nil || srcAfterOK == nil {
+		t.Fatal(err)
+	}
+	if srcAfterOK.HealthStatus() != store.SourceHealthHealthy || srcAfterOK.ConsecutiveFailures != 0 || srcAfterOK.LastError != "" || srcAfterOK.NextRetryAt != nil {
+		t.Errorf("expected healthy source after successful retry, got %+v", srcAfterOK)
+	}
+	if srcAfterOK.ETag != "" || srcAfterOK.LastModified != "" {
+		t.Errorf("expected validators cleared on manual retry so next ingest fetches articles, got etag=%q lm=%q", srcAfterOK.ETag, srcAfterOK.LastModified)
+	}
+
+	flashOKRec := httptest.NewRecorder()
+	h.ServeHTTP(flashOKRec, httptest.NewRequest(http.MethodGet, "/sources?status=source_retry_ok", nil))
+	if !strings.Contains(flashOKRec.Body.String(), "Source retry succeeded") {
+		t.Errorf("expected source_retry_ok flash on /sources")
+	}
+
+	// 6. SSRF protection: a default fetcher (AllowPrivateNetworks=false) must block loopback and never hit server.
+	hitsBeforeSSRF := flakyHits.Load()
+	srv.Fetcher = ingest.NewFetcher("TestAgent", 5*time.Second)
+	ssrfReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/sources/%d/retry", failID), nil)
+	ssrfReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	ssrfRec := httptest.NewRecorder()
+	h.ServeHTTP(ssrfRec, ssrfReq)
+	if ssrfRec.Code != http.StatusSeeOther || ssrfRec.Header().Get("Location") != "/sources?status=source_retry_failed" {
+		t.Fatalf("SSRF retry expected 303 -> source_retry_failed, got %d -> %q", ssrfRec.Code, ssrfRec.Header().Get("Location"))
+	}
+	if flakyHits.Load() != hitsBeforeSSRF {
+		t.Errorf("loopback server must not be contacted when SSRF protection is enabled")
+	}
+	srcAfterSSRF, _ := st.GetSource(ctx, failID)
+	if !strings.Contains(srcAfterSSRF.LastError, ingest.ErrBlockedAddress.Error()) {
+		t.Errorf("expected blocked address error recorded, got %q", srcAfterSSRF.LastError)
+	}
+}

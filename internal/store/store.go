@@ -36,16 +36,75 @@ func (s *Store) now() time.Time {
 	return time.Now()
 }
 
+const (
+	SourceHealthPending = "pending"
+	SourceHealthHealthy = "healthy"
+	SourceHealthWarning = "warning"
+	SourceHealthFailing = "failing"
+
+	// SourceFailingThreshold is the number of consecutive fetch failures after which
+	// a source transitions from "warning" to "failing".
+	SourceFailingThreshold = 3
+
+	// SourceBackoffBase and SourceBackoffMax bound exponential backoff for failing feeds.
+	SourceBackoffBase = 30 * time.Minute
+	SourceBackoffMax  = 24 * time.Hour
+)
+
 type Source struct {
-	ID            int64
-	Name          string
-	URL           string
-	Kind          string
-	License       string
-	AllowFullCopy bool
-	Enabled       bool
-	LastFetchedAt *time.Time
-	CreatedAt     time.Time
+	ID                  int64
+	Name                string
+	URL                 string
+	Kind                string
+	License             string
+	AllowFullCopy       bool
+	Enabled             bool
+	LastFetchedAt       *time.Time
+	LastError           string
+	LastErrorAt         *time.Time
+	ConsecutiveFailures int
+	ETag                string
+	LastModified        string
+	NextRetryAt         *time.Time
+	CreatedAt           time.Time
+}
+
+// HealthStatus classifies a source's current fetch health: "healthy", "warning", "failing", or "pending".
+func (s Source) HealthStatus() string {
+	switch {
+	case s.ConsecutiveFailures >= SourceFailingThreshold:
+		return SourceHealthFailing
+	case s.ConsecutiveFailures > 0:
+		return SourceHealthWarning
+	case s.LastFetchedAt != nil:
+		return SourceHealthHealthy
+	default:
+		return SourceHealthPending
+	}
+}
+
+// InBackoff reports whether the source is currently waiting for its exponential backoff window to expire.
+func (s Source) InBackoff(now time.Time) bool {
+	return s.NextRetryAt != nil && now.Before(*s.NextRetryAt)
+}
+
+// SourceBackoffDuration computes the exponential backoff delay for consecutiveFailures,
+// doubling from SourceBackoffBase up to SourceBackoffMax without integer overflow.
+func SourceBackoffDuration(consecutiveFailures int) time.Duration {
+	if consecutiveFailures <= 0 {
+		return 0
+	}
+	d := SourceBackoffBase
+	for i := 1; i < consecutiveFailures; i++ {
+		if d >= SourceBackoffMax/2 {
+			return SourceBackoffMax
+		}
+		d *= 2
+	}
+	if d > SourceBackoffMax {
+		return SourceBackoffMax
+	}
+	return d
 }
 
 type Interest struct {
@@ -191,17 +250,19 @@ func (r *RefreshRequest) IsFresh(now time.Time) bool {
 // LastRunStats captures the outcome of the most recent ingestion & edition build pass
 // so both single-process and split-container deployments can display run status in the Web UI.
 type LastRunStats struct {
-	CompletedAt     time.Time `json:"completed_at"`
-	EditionDate     string    `json:"edition_date"`
-	StoriesBuilt    int       `json:"stories_built"`
-	ArticlesIngest  int       `json:"articles_ingested"`
-	SourcesOK       int       `json:"sources_ok"`
-	SourcesFailed   int       `json:"sources_failed"`
-	PaywalledSkip   int       `json:"paywalled_skipped"`
-	FetchErrorSkip  int       `json:"fetch_error_skipped"`
-	SummariesReused int       `json:"summaries_reused"`
-	DurationMs      int64     `json:"duration_ms"`
-	Error           string    `json:"error,omitempty"`
+	CompletedAt        time.Time `json:"completed_at"`
+	EditionDate        string    `json:"edition_date"`
+	StoriesBuilt       int       `json:"stories_built"`
+	ArticlesIngest     int       `json:"articles_ingested"`
+	SourcesOK          int       `json:"sources_ok"`
+	SourcesNotModified int       `json:"sources_not_modified,omitempty"`
+	SourcesBackedOff   int       `json:"sources_backed_off,omitempty"`
+	SourcesFailed      int       `json:"sources_failed"`
+	PaywalledSkip      int       `json:"paywalled_skipped"`
+	FetchErrorSkip     int       `json:"fetch_error_skipped"`
+	SummariesReused    int       `json:"summaries_reused"`
+	DurationMs         int64     `json:"duration_ms"`
+	Error              string    `json:"error,omitempty"`
 }
 
 // RuntimeStatus bundles scheduler, refresh coordination, and last-run metadata
@@ -272,6 +333,12 @@ CREATE TABLE IF NOT EXISTS sources (
 	allow_full_copy INTEGER NOT NULL DEFAULT 0,
 	enabled INTEGER NOT NULL DEFAULT 1,
 	last_fetched_at TEXT,
+	last_error TEXT NOT NULL DEFAULT '',
+	last_error_at TEXT,
+	consecutive_failures INTEGER NOT NULL DEFAULT 0,
+	etag TEXT NOT NULL DEFAULT '',
+	last_modified TEXT NOT NULL DEFAULT '',
+	next_retry_at TEXT,
 	created_at TEXT NOT NULL
 );
 
@@ -394,6 +461,10 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 		}
 	}()
 
+	if err := ensureSourceColumnsTx(ctx, conn); err != nil {
+		return err
+	}
+
 	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(stories)`)
 	if err != nil {
 		return fmt.Errorf("inspect stories table: %w", err)
@@ -483,6 +554,51 @@ FROM stories`); err != nil {
 		return fmt.Errorf("commit migration transaction: %w", err)
 	}
 	committed = true
+	return nil
+}
+
+func ensureSourceColumnsTx(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(sources)`)
+	if err != nil {
+		return fmt.Errorf("inspect sources table: %w", err)
+	}
+	existing := make(map[string]struct{})
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan sources table_info: %w", err)
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	migrations := []struct {
+		column string
+		ddl    string
+	}{
+		{"last_error", `ALTER TABLE sources ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`},
+		{"last_error_at", `ALTER TABLE sources ADD COLUMN last_error_at TEXT`},
+		{"consecutive_failures", `ALTER TABLE sources ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0`},
+		{"etag", `ALTER TABLE sources ADD COLUMN etag TEXT NOT NULL DEFAULT ''`},
+		{"last_modified", `ALTER TABLE sources ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''`},
+		{"next_retry_at", `ALTER TABLE sources ADD COLUMN next_retry_at TEXT`},
+	}
+	for _, m := range migrations {
+		if _, ok := existing[m.column]; ok {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
+			return fmt.Errorf("add sources.%s: %w", m.column, err)
+		}
+	}
 	return nil
 }
 
@@ -1180,8 +1296,57 @@ ON CONFLICT(path) DO UPDATE SET
 
 // --- Sources ---
 
+const sourceSelectColumns = `id, name, url, kind, license, allow_full_copy, enabled, last_fetched_at, last_error, last_error_at, consecutive_failures, etag, last_modified, next_retry_at, created_at`
+
+func scanSource(scanner interface{ Scan(...any) error }) (Source, error) {
+	var src Source
+	var allowCopy, enabled int
+	var lastFetched, lastErrorAt, nextRetryAt sql.NullString
+	var createdAt string
+	if err := scanner.Scan(
+		&src.ID, &src.Name, &src.URL, &src.Kind, &src.License,
+		&allowCopy, &enabled, &lastFetched,
+		&src.LastError, &lastErrorAt, &src.ConsecutiveFailures,
+		&src.ETag, &src.LastModified, &nextRetryAt,
+		&createdAt,
+	); err != nil {
+		return Source{}, err
+	}
+	src.AllowFullCopy = allowCopy != 0
+	src.Enabled = enabled != 0
+	if lastFetched.Valid && lastFetched.String != "" {
+		if t, err := time.Parse(time.RFC3339, lastFetched.String); err == nil {
+			src.LastFetchedAt = &t
+		}
+	}
+	if lastErrorAt.Valid && lastErrorAt.String != "" {
+		if t, err := time.Parse(time.RFC3339, lastErrorAt.String); err == nil {
+			src.LastErrorAt = &t
+		}
+	}
+	if nextRetryAt.Valid && nextRetryAt.String != "" {
+		if t, err := time.Parse(time.RFC3339, nextRetryAt.String); err == nil {
+			src.NextRetryAt = &t
+		}
+	}
+	src.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+	return src, nil
+}
+
+func (s *Store) GetSource(ctx context.Context, id int64) (*Source, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources WHERE id = ?`, id)
+	src, err := scanSource(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &src, nil
+}
+
 func (s *Store) ListSources(ctx context.Context, onlyEnabled bool) ([]Source, error) {
-	query := `SELECT id, name, url, kind, license, allow_full_copy, enabled, last_fetched_at, created_at FROM sources`
+	query := `SELECT ` + sourceSelectColumns + ` FROM sources`
 	if onlyEnabled {
 		query += ` WHERE enabled = 1`
 	}
@@ -1195,21 +1360,10 @@ func (s *Store) ListSources(ctx context.Context, onlyEnabled bool) ([]Source, er
 
 	var out []Source
 	for rows.Next() {
-		var src Source
-		var allowCopy, enabled int
-		var lastFetched sql.NullString
-		var createdAt string
-		if err := rows.Scan(&src.ID, &src.Name, &src.URL, &src.Kind, &src.License, &allowCopy, &enabled, &lastFetched, &createdAt); err != nil {
+		src, err := scanSource(rows)
+		if err != nil {
 			return nil, err
 		}
-		src.AllowFullCopy = allowCopy != 0
-		src.Enabled = enabled != 0
-		if lastFetched.Valid && lastFetched.String != "" {
-			if t, err := time.Parse(time.RFC3339, lastFetched.String); err == nil {
-				src.LastFetchedAt = &t
-			}
-		}
-		src.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
 		out = append(out, src)
 	}
 	return out, rows.Err()
@@ -1313,7 +1467,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`)
 }
 
 func (s *Store) SetSourceEnabled(ctx context.Context, id int64, enabled bool) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = ? WHERE id = ?`, boolToInt(enabled), id)
+	if enabled {
+		_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = 1, next_retry_at = NULL WHERE id = ?`, id)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = 0 WHERE id = ?`, id)
 	return err
 }
 
@@ -1450,8 +1608,129 @@ WHERE a.source_id = ?`, sourceID)
 }
 
 func (s *Store) MarkSourceFetched(ctx context.Context, id int64, when time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sources SET last_fetched_at = ? WHERE id = ?`, when.UTC().Format(time.RFC3339), id)
+	_, err := s.db.ExecContext(ctx, `
+UPDATE sources
+SET last_fetched_at = ?,
+    last_error = '',
+    last_error_at = NULL,
+    consecutive_failures = 0,
+    next_retry_at = NULL
+WHERE id = ?`, when.UTC().Format(time.RFC3339), id)
 	return err
+}
+
+// RecordSourceFetchSuccess marks a source as freshly fetched, clears any recorded error
+// and backoff state, and updates its conditional HTTP validators (ETag / Last-Modified).
+func (s *Store) RecordSourceFetchSuccess(ctx context.Context, id int64, when time.Time, etag, lastModified string) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE sources
+SET last_fetched_at = ?,
+    last_error = '',
+    last_error_at = NULL,
+    consecutive_failures = 0,
+    etag = ?,
+    last_modified = ?,
+    next_retry_at = NULL
+WHERE id = ?`,
+		when.UTC().Format(time.RFC3339),
+		sanitizeHTTPValidator(etag),
+		sanitizeHTTPValidator(lastModified),
+		id,
+	)
+	return err
+}
+
+// RecordSourceFetchError increments a source's consecutive failure count, records the sanitized
+// error message and timestamp, and schedules the next retry using exponential backoff.
+func (s *Store) RecordSourceFetchError(ctx context.Context, id int64, when time.Time, errMsg string) (int, time.Time, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("acquire connection for source fetch error: %w", err)
+	}
+	defer conn.Close()
+
+	// Use BEGIN IMMEDIATE so concurrent containers (aggregator + web retry) serialize
+	// under busy_timeout instead of failing on a deferred read-to-write lock upgrade.
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return 0, time.Time{}, fmt.Errorf("begin source fetch error tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var prevFailures int
+	err = conn.QueryRowContext(ctx, `SELECT consecutive_failures FROM sources WHERE id = ?`, id).Scan(&prevFailures)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, time.Time{}, nil
+	}
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+
+	failures := prevFailures + 1
+	whenUTC := when.UTC()
+	nextRetry := whenUTC.Add(SourceBackoffDuration(failures))
+
+	if _, err := conn.ExecContext(ctx, `
+UPDATE sources
+SET last_error = ?,
+    last_error_at = ?,
+    consecutive_failures = ?,
+    next_retry_at = ?
+WHERE id = ?`,
+		sanitizeSourceError(errMsg),
+		whenUTC.Format(time.RFC3339),
+		failures,
+		nextRetry.Format(time.RFC3339),
+		id,
+	); err != nil {
+		return 0, time.Time{}, err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return 0, time.Time{}, fmt.Errorf("commit source fetch error: %w", err)
+	}
+	committed = true
+	return failures, nextRetry, nil
+}
+
+// ResetSourceBackoff clears a source's backoff window so it will be attempted on the next run.
+func (s *Store) ResetSourceBackoff(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sources SET next_retry_at = NULL WHERE id = ?`, id)
+	return err
+}
+
+const (
+	maxHTTPValidatorBytes = 512
+	maxSourceErrorRunes   = 500
+)
+
+func sanitizeHTTPValidator(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > maxHTTPValidatorBytes {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		b := v[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return ""
+		}
+	}
+	return v
+}
+
+func sanitizeSourceError(msg string) string {
+	msg = strings.Join(strings.Fields(msg), " ")
+	if msg == "" {
+		return "unknown fetch error"
+	}
+	runes := []rune(msg)
+	if len(runes) <= maxSourceErrorRunes {
+		return msg
+	}
+	return strings.TrimRight(string(runes[:maxSourceErrorRunes-1]), " ") + "…"
 }
 
 // --- Interests ---

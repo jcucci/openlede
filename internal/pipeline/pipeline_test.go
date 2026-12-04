@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1172,5 +1174,398 @@ func TestPipelinePausedParentSuppressesChildMatchingAndRenameApplies(t *testing.
 	}
 	if ed.Stories[0].PrimaryTopic != "Athletics > Rugby > NZ All Blacks" {
 		t.Errorf("expected renamed primary topic %q, got %q", "Athletics > Rugby > NZ All Blacks", ed.Stories[0].PrimaryTopic)
+	}
+}
+
+func TestPipelineConditionalGetAndExponentialBackoff(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+
+	const (
+		healthyETag = `"healthy-etag-1"`
+		healthyLM   = "Fri, 04 Dec 2026 07:30:00 GMT"
+	)
+
+	var (
+		mu                 sync.Mutex
+		healthyFeedHits    int
+		healthy304Count    int
+		healthyArticleHits int
+		flakyFeedHits      int
+		flakyMode          = "403"
+		srv                *httptest.Server
+	)
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		mode := flakyMode
+		curNow := now
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/healthy.xml":
+			mu.Lock()
+			healthyFeedHits++
+			mu.Unlock()
+			if r.Header.Get("If-None-Match") == healthyETag && r.Header.Get("If-Modified-Since") == healthyLM {
+				mu.Lock()
+				healthy304Count++
+				mu.Unlock()
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/rss+xml")
+			w.Header().Set("ETag", healthyETag)
+			w.Header().Set("Last-Modified", healthyLM)
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Healthy Wire</title>
+<item>
+  <title>Linux kernel improves SQLite I/O performance</title>
+  <link>%s/healthy-article</link>
+  <description>Benchmark results show lower latency for SQLite workloads on Linux.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, curNow.Add(-30*time.Minute).Format(time.RFC1123Z))
+
+		case "/healthy-article":
+			mu.Lock()
+			healthyArticleHits++
+			mu.Unlock()
+			fmt.Fprint(w, `<html><body><article><p>New Linux kernel optimizations reduce SQLite write latency across NVMe storage devices.</p></article></body></html>`)
+
+		case "/flaky.xml":
+			mu.Lock()
+			flakyFeedHits++
+			mu.Unlock()
+			switch mode {
+			case "403":
+				http.Error(w, "forbidden", http.StatusForbidden)
+			case "malformed":
+				w.Header().Set("Content-Type", "application/rss+xml")
+				fmt.Fprint(w, `<html><body>not xml feed</body></html>`)
+			case "500":
+				http.Error(w, "upstream down", http.StatusInternalServerError)
+			case "ok":
+				w.Header().Set("Content-Type", "application/rss+xml")
+				w.Header().Set("ETag", `"flaky-recovered"`)
+				fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Flaky Wire</title>
+<item>
+  <title>Wayland compositor release adds HDR support on Linux</title>
+  <link>%s/flaky-article</link>
+  <description>The latest Wayland compositor release brings HDR output to Linux desktops.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, curNow.Add(-15*time.Minute).Format(time.RFC1123Z))
+			}
+
+		case "/flaky-article":
+			fmt.Fprint(w, `<html><body><article><p>Wayland desktop compositors on Linux now ship improved HDR tone mapping.</p></article></body></html>`)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{
+		{Name: "Healthy Wire", URL: srv.URL + "/healthy.xml"},
+		{Name: "Flaky Wire", URL: srv.URL + "/flaky.xml"},
+	}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Technology", Keywords: []string{"linux", "sqlite", "wayland"}, Weight: 1.5},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+
+	findSource := func(name string) store.Source {
+		t.Helper()
+		srcs, err := st.ListSources(ctx, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range srcs {
+			if s.Name == name {
+				return s
+			}
+		}
+		t.Fatalf("source %q not found", name)
+		return store.Source{}
+	}
+
+	// Run 1 (T0): healthy succeeds (200) and stores ETag/Last-Modified; flaky fails #1 (403 -> warning, 30m backoff).
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if stats1.SourcesFetched != 1 || stats1.SourcesNotModified != 0 || stats1.SourcesFailed != 1 || stats1.SourcesBackedOff != 0 {
+		t.Fatalf("unexpected run 1 stats: %+v", stats1)
+	}
+	if healthyArticleHits != 1 || flakyFeedHits != 1 {
+		t.Fatalf("run 1 hits: healthyArticle=%d flakyFeed=%d", healthyArticleHits, flakyFeedHits)
+	}
+	healthySrc := findSource("Healthy Wire")
+	if healthySrc.HealthStatus() != store.SourceHealthHealthy || healthySrc.ETag != healthyETag || healthySrc.LastModified != healthyLM {
+		t.Errorf("unexpected healthy source state after run 1: %+v", healthySrc)
+	}
+	flakySrc := findSource("Flaky Wire")
+	if flakySrc.HealthStatus() != store.SourceHealthWarning || flakySrc.ConsecutiveFailures != 1 || !strings.Contains(flakySrc.LastError, "http 403") {
+		t.Errorf("unexpected flaky source state after run 1: %+v", flakySrc)
+	}
+	if flakySrc.NextRetryAt == nil || !flakySrc.NextRetryAt.Equal(now.Add(30*time.Minute)) {
+		t.Errorf("expected 30m backoff after failure #1, got %v", flakySrc.NextRetryAt)
+	}
+
+	// Run 2 (T0 + 10m): healthy receives 304 Not Modified (no article re-fetch); flaky is skipped in backoff (zero hits!).
+	now = now.Add(10 * time.Minute)
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if stats2.SourcesFetched != 1 || stats2.SourcesNotModified != 1 || stats2.SourcesBackedOff != 1 || stats2.SourcesFailed != 0 {
+		t.Fatalf("unexpected run 2 stats: %+v", stats2)
+	}
+	if healthy304Count != 1 || healthyArticleHits != 1 {
+		t.Errorf("expected 304 bandwidth savings (no article re-fetch): 304s=%d articleHits=%d", healthy304Count, healthyArticleHits)
+	}
+	if flakyFeedHits != 1 {
+		t.Errorf("backed-off failing feed must not be contacted during backoff, got %d hits", flakyFeedHits)
+	}
+	if stats2.StoriesBuilt != 1 {
+		t.Errorf("expected existing story preserved on 304 run, got %d", stats2.StoriesBuilt)
+	}
+
+	// Run 3 (T0 + 35m): backoff expired; flaky returns malformed XML -> failure #2 (1h backoff).
+	now = now.Add(25 * time.Minute)
+	flakyMode = "malformed"
+	stats3, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("run 3: %v", err)
+	}
+	if stats3.SourcesFailed != 1 || flakyFeedHits != 2 {
+		t.Fatalf("run 3: stats=%+v flakyFeedHits=%d", stats3, flakyFeedHits)
+	}
+	flakySrc = findSource("Flaky Wire")
+	if flakySrc.HealthStatus() != store.SourceHealthWarning || flakySrc.ConsecutiveFailures != 2 || !strings.Contains(flakySrc.LastError, "parse feed") {
+		t.Errorf("unexpected flaky state after malformed XML: %+v", flakySrc)
+	}
+	if flakySrc.NextRetryAt == nil || !flakySrc.NextRetryAt.Equal(now.Add(1*time.Hour)) {
+		t.Errorf("expected 1h backoff after failure #2, got %v", flakySrc.NextRetryAt)
+	}
+
+	// Run 4 (after 1h backoff): failure #3 -> failing status (2h backoff).
+	now = now.Add(65 * time.Minute)
+	flakyMode = "500"
+	if _, err := pipe.RunOnce(ctx); err != nil {
+		t.Fatalf("run 4: %v", err)
+	}
+	flakySrc = findSource("Flaky Wire")
+	if flakySrc.HealthStatus() != store.SourceHealthFailing || flakySrc.ConsecutiveFailures != 3 {
+		t.Errorf("expected failing state after 3 failures: %+v", flakySrc)
+	}
+	if flakySrc.NextRetryAt == nil || !flakySrc.NextRetryAt.Equal(now.Add(2*time.Hour)) {
+		t.Errorf("expected 2h backoff after failure #3, got %v", flakySrc.NextRetryAt)
+	}
+
+	// Run 5 (manual backoff reset + feed recovers): flaky is fetched immediately, resets to healthy, and ingests its story.
+	now = now.Add(5 * time.Minute) // still well inside the 2h backoff window
+	flakyMode = "ok"
+	if err := st.ResetSourceBackoff(ctx, flakySrc.ID); err != nil {
+		t.Fatalf("ResetSourceBackoff: %v", err)
+	}
+	stats5, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("run 5: %v", err)
+	}
+	if stats5.SourcesFetched != 2 || stats5.SourcesFailed != 0 || stats5.SourcesBackedOff != 0 {
+		t.Fatalf("unexpected run 5 recovery stats: %+v", stats5)
+	}
+	flakySrc = findSource("Flaky Wire")
+	if flakySrc.HealthStatus() != store.SourceHealthHealthy || flakySrc.ConsecutiveFailures != 0 || flakySrc.LastError != "" || flakySrc.NextRetryAt != nil {
+		t.Errorf("expected full recovery on flaky source: %+v", flakySrc)
+	}
+	if flakySrc.ETag != `"flaky-recovered"` {
+		t.Errorf("expected recovered ETag persisted, got %q", flakySrc.ETag)
+	}
+	if stats5.StoriesBuilt != 2 {
+		t.Errorf("expected both healthy and recovered stories in edition, got %d", stats5.StoriesBuilt)
+	}
+}
+
+func TestPipelineBackedOffTimeoutFeedDoesNotSlowHealthyFeeds(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+
+	var slowHits atomic.Int32
+	releaseSlow := make(chan struct{})
+	defer close(releaseSlow)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow.xml":
+			slowHits.Add(1)
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
+		case "/fast.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Fast</title></channel></rss>`)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Ingest.Concurrency = 1 // Single worker: a hanging feed would block healthy feeds if not backed off.
+	cfg.Ingest.TimeoutSeconds = 1
+	cfg.Sources = []config.SourceConfig{
+		{Name: "Slow Feed", URL: srv.URL + "/slow.xml"},
+		{Name: "Fast Feed", URL: srv.URL + "/fast.xml"},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Fetcher.Client.Timeout = 120 * time.Millisecond
+	pipe.Now = func() time.Time { return now }
+
+	// Run 1: slow feed times out and enters backoff; fast feed still succeeds.
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if stats1.SourcesFetched != 1 || stats1.SourcesFailed != 1 || slowHits.Load() != 1 {
+		t.Fatalf("run 1: stats=%+v slowHits=%d", stats1, slowHits.Load())
+	}
+
+	// Run 2 (5m later): slow feed is skipped before acquiring the single worker, so run completes rapidly!
+	now = now.Add(5 * time.Minute)
+	start := time.Now()
+	stats2, err := pipe.RunOnce(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if stats2.SourcesFetched != 1 || stats2.SourcesBackedOff != 1 || stats2.SourcesFailed != 0 {
+		t.Fatalf("run 2: unexpected stats %+v", stats2)
+	}
+	if slowHits.Load() != 1 {
+		t.Errorf("expected slow feed skipped during backoff, got %d hits", slowHits.Load())
+	}
+	if elapsed >= 100*time.Millisecond {
+		t.Errorf("backed-off slow feed should not delay healthy run (elapsed %v)", elapsed)
+	}
+}
+
+func TestPipelineCancelledDuringArticleFetchDoesNotAdvanceETag(t *testing.T) {
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+
+	const feedETag = `"etag-interrupt-v1"`
+	var (
+		cancelOnce atomic.Bool
+		cancelRun  context.CancelFunc
+		srv        *httptest.Server
+	)
+	cancelOnce.Store(true)
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			if r.Header.Get("If-None-Match") == feedETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/rss+xml")
+			w.Header().Set("ETag", feedETag)
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Wire</title>
+<item>
+  <title>Linux kernel improves SQLite durability</title>
+  <link>%s/article-1</link>
+  <description>Detailed benchmarks on Linux SQLite durability.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, now.Add(-15*time.Minute).Format(time.RFC1123Z))
+		case "/article-1":
+			if cancelOnce.Swap(false) {
+				cancelRun()
+				<-r.Context().Done()
+				return
+			}
+			fmt.Fprint(w, `<html><body><article><p>Linux kernel storage engineers verified SQLite durability improvements under power loss.</p></article></body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{
+		{Name: "Wire", URL: srv.URL + "/feed.xml"},
+	}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Technology", Keywords: []string{"linux", "sqlite"}, Weight: 1.5},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+
+	// Pass 1: cancelled mid-article-fetch (Step 2) -> must NOT persist ETag yet.
+	runCtx, cancel := context.WithCancel(context.Background())
+	cancelRun = cancel
+	defer cancel()
+
+	if _, err := pipe.RunOnce(runCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on interrupted run, got %v", err)
+	}
+	srcs, err := st.ListSources(context.Background(), false)
+	if err != nil || len(srcs) != 1 {
+		t.Fatalf("ListSources: srcs=%+v err=%v", srcs, err)
+	}
+	if srcs[0].ETag != "" {
+		t.Fatalf("ETag must not advance when run is cancelled before Step 3, got %q", srcs[0].ETag)
+	}
+
+	// Pass 2: normal run fetches 200 OK, ingests the article, and persists ETag.
+	stats, err := pipe.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("recovery RunOnce: %v", err)
+	}
+	if stats.ArticlesIngest != 1 || stats.StoriesBuilt != 1 {
+		t.Fatalf("expected interrupted article to be ingested on next run, got %+v", stats)
+	}
+	srcs, _ = st.ListSources(context.Background(), false)
+	if srcs[0].ETag != feedETag {
+		t.Errorf("expected ETag %q persisted after completed Step 3, got %q", feedETag, srcs[0].ETag)
 	}
 }

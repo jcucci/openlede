@@ -25,6 +25,8 @@ var ErrAlreadyRunning = errors.New("ingestion run already in progress")
 type RunStats struct {
 	EditionDate          string
 	SourcesFetched       int
+	SourcesNotModified   int
+	SourcesBackedOff     int
 	SourcesFailed        int
 	ArticlesIngest       int
 	PaywalledSkip        int
@@ -121,16 +123,18 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				stats.Duration = time.Since(wallStart)
 			}
 			rec := store.LastRunStats{
-				CompletedAt:     p.now().UTC(),
-				EditionDate:     stats.EditionDate,
-				StoriesBuilt:    stats.StoriesBuilt,
-				ArticlesIngest:  stats.ArticlesIngest,
-				SourcesOK:       stats.SourcesFetched,
-				SourcesFailed:   stats.SourcesFailed,
-				PaywalledSkip:   stats.PaywalledSkip,
-				FetchErrorSkip:  stats.FetchErrorSkip,
-				SummariesReused: stats.SummariesReused,
-				DurationMs:      stats.Duration.Milliseconds(),
+				CompletedAt:        p.now().UTC(),
+				EditionDate:        stats.EditionDate,
+				StoriesBuilt:       stats.StoriesBuilt,
+				ArticlesIngest:     stats.ArticlesIngest,
+				SourcesOK:          stats.SourcesFetched,
+				SourcesNotModified: stats.SourcesNotModified,
+				SourcesBackedOff:   stats.SourcesBackedOff,
+				SourcesFailed:      stats.SourcesFailed,
+				PaywalledSkip:      stats.PaywalledSkip,
+				FetchErrorSkip:     stats.FetchErrorSkip,
+				SummariesReused:    stats.SummariesReused,
+				DurationMs:         stats.Duration.Milliseconds(),
 			}
 			if err != nil {
 				rec.Error = err.Error()
@@ -164,19 +168,33 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		concurrency = 1
 	}
 
-	cutoff := now.UTC().Add(-time.Duration(p.Cfg.Ingest.MaxArticleAgeHours) * time.Hour)
+	nowUTC := now.UTC()
+	cutoff := nowUTC.Add(-time.Duration(p.Cfg.Ingest.MaxArticleAgeHours) * time.Hour)
+
+	// Filter out feeds currently in exponential backoff before acquiring fetch workers
+	// so repeatedly failing feeds never slow down healthy feeds.
+	dueSources := make([]store.Source, 0, len(sources))
+	for _, src := range sources {
+		if src.InBackoff(nowUTC) {
+			stats.SourcesBackedOff++
+			log.Printf("source %q (%s) skipped: backing off until %s (%d consecutive failures)",
+				src.Name, src.URL, src.NextRetryAt.UTC().Format(time.RFC3339), src.ConsecutiveFailures)
+			continue
+		}
+		dueSources = append(dueSources, src)
+	}
 
 	type fetchResult struct {
 		source store.Source
-		items  []ingest.FeedItem
+		result ingest.FeedFetchResult
 		err    error
 	}
 
-	// Step 1: fetch feeds concurrently.
+	// Step 1: fetch due feeds concurrently with conditional HTTP GET headers.
 	sem := make(chan struct{}, concurrency)
-	feedResults := make([]fetchResult, len(sources))
+	feedResults := make([]fetchResult, len(dueSources))
 	var wg sync.WaitGroup
-	for i, src := range sources {
+	for i, src := range dueSources {
 		if ctx.Err() != nil {
 			break
 		}
@@ -190,8 +208,11 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				feedResults[idx] = fetchResult{source: s, err: ctx.Err()}
 				return
 			}
-			items, err := p.Fetcher.FetchFeed(ctx, s.URL, p.Cfg.Ingest.MaxItemsPerFeed)
-			feedResults[idx] = fetchResult{source: s, items: items, err: err}
+			res, err := p.Fetcher.FetchFeedConditional(ctx, s.URL, p.Cfg.Ingest.MaxItemsPerFeed, ingest.ConditionalHeaders{
+				ETag:         s.ETag,
+				LastModified: s.LastModified,
+			})
+			feedResults[idx] = fetchResult{source: s, result: res, err: err}
 		}(i, src)
 	}
 	wg.Wait()
@@ -204,15 +225,32 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		item   ingest.FeedItem
 	}
 	var candidates []candidateItem
+	var pendingSourceSuccess []fetchResult
 	for _, res := range feedResults {
 		if res.err != nil {
 			stats.SourcesFailed++
-			log.Printf("source %q (%s) failed: %v", res.source.Name, res.source.URL, res.err)
+			failures, nextRetry, recErr := p.Store.RecordSourceFetchError(ctx, res.source.ID, nowUTC, res.err.Error())
+			if recErr != nil {
+				log.Printf("warning: record source error for %q: %v", res.source.Name, recErr)
+				log.Printf("source %q (%s) failed: %v", res.source.Name, res.source.URL, res.err)
+			} else {
+				log.Printf("source %q (%s) failed (%d consecutive, next retry %s): %v",
+					res.source.Name, res.source.URL, failures, nextRetry.Format(time.RFC3339), res.err)
+			}
 			continue
 		}
 		stats.SourcesFetched++
-		_ = p.Store.MarkSourceFetched(ctx, res.source.ID, now.UTC())
-		for _, item := range res.items {
+		if res.result.NotModified {
+			stats.SourcesNotModified++
+			if err := p.Store.RecordSourceFetchSuccess(ctx, res.source.ID, nowUTC, res.result.ETag, res.result.LastModified); err != nil {
+				log.Printf("warning: record source success for %q: %v", res.source.Name, err)
+			}
+			continue
+		}
+		// Defer persisting new ETag/Last-Modified until after Steps 2–3 finish so an
+		// interrupted pass or article upsert failure cannot advance validators past uningested items.
+		pendingSourceSuccess = append(pendingSourceSuccess, res)
+		for _, item := range res.result.Items {
 			if !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
 				continue
 			}
@@ -247,7 +285,8 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	}
 
 	// Step 3: persist results sequentially into SQLite.
-	for _, a := range analyzed {
+	sourceUpsertFailed := make(map[int64]bool)
+	for i, a := range analyzed {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
 		}
@@ -264,10 +303,22 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			continue
 		}
 		if _, err := p.Store.UpsertArticle(ctx, *a.article); err != nil {
+			sourceUpsertFailed[candidates[i].source.ID] = true
 			log.Printf("upsert article %q: %v", a.article.CanonicalURL, err)
 			continue
 		}
 		stats.ArticlesIngest++
+	}
+
+	// Persist fetched timestamps and HTTP validators now that Steps 2–3 succeeded without cancellation.
+	for _, res := range pendingSourceSuccess {
+		etag, lastMod := res.result.ETag, res.result.LastModified
+		if sourceUpsertFailed[res.source.ID] {
+			etag, lastMod = res.source.ETag, res.source.LastModified
+		}
+		if err := p.Store.RecordSourceFetchSuccess(ctx, res.source.ID, nowUTC, etag, lastMod); err != nil {
+			log.Printf("warning: record source success for %q: %v", res.source.Name, err)
+		}
 	}
 
 	// Step 4: re-score all recent free articles against current interest tree (reflects Web UI edits).
