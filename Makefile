@@ -1,7 +1,7 @@
 BINARY := bin/openlede
 CONFIG ?= config.yaml
 
-.PHONY: build test run ingest clean docker-up docker-down
+.PHONY: build test test-integration run ingest clean docker-up docker-down
 
 build:
 	@mkdir -p bin
@@ -9,6 +9,9 @@ build:
 
 test:
 	go test -v ./...
+
+test-integration:
+	go test -v -count=1 -tags=integration ./internal/integration
 
 run: build
 	@test -f $(CONFIG) || cp config.example.yaml $(CONFIG)
