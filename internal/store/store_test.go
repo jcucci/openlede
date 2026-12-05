@@ -2264,3 +2264,166 @@ func TestBlockedDomainsAndMarkArticlesPaywalled(t *testing.T) {
 		t.Fatalf("expected empty blocked_domains after remove, got %+v (err=%v)", listAfter, err)
 	}
 }
+
+func TestArticleAndInterestEmbeddingsPersistenceAndCascade(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, Source{Name: "Wire", URL: "https://wire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	artID, err := st.UpsertArticle(ctx, Article{
+		SourceID:      srcID,
+		CanonicalURL:  "https://wire.example/a1",
+		OriginalURL:   "https://wire.example/a1",
+		Title:         "Central bank adjusts policy",
+		PublishedAt:   oldTime,
+		PaywallStatus: "free",
+		ContentHash:   "hash-a1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blob := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	if err := st.UpsertArticleEmbedding(ctx, ArticleEmbedding{
+		ArticleID:   artID,
+		Model:       "ollama:nomic-embed-text",
+		ContentHash: "hash-a1",
+		Dimensions:  2,
+		Vector:      blob,
+	}); err != nil {
+		t.Fatalf("UpsertArticleEmbedding: %v", err)
+	}
+
+	// Lookup by ID and by canonical URL matches model; other model returns empty.
+	byID, err := st.GetArticleEmbeddings(ctx, []int64{artID}, "ollama:nomic-embed-text")
+	if err != nil {
+		t.Fatalf("GetArticleEmbeddings: %v", err)
+	}
+	if got, ok := byID[artID]; !ok || !reflect.DeepEqual(got.Vector, blob) || got.ContentHash != "hash-a1" || got.Dimensions != 2 {
+		t.Fatalf("unexpected article embedding by ID: %+v", got)
+	}
+	byURL, err := st.GetArticleEmbeddingsByCanonicalURL(ctx, []string{"https://wire.example/a1"}, "ollama:nomic-embed-text")
+	if err != nil {
+		t.Fatalf("GetArticleEmbeddingsByCanonicalURL: %v", err)
+	}
+	if got, ok := byURL["https://wire.example/a1"]; !ok || !reflect.DeepEqual(got.Vector, blob) {
+		t.Fatalf("unexpected article embedding by URL: %+v", got)
+	}
+	otherModel, err := st.GetArticleEmbeddings(ctx, []int64{artID}, "openai:text-embedding-3-small")
+	if err != nil || len(otherModel) != 0 {
+		t.Fatalf("expected empty map for different model, got %+v err=%v", otherModel, err)
+	}
+
+	// Interest embedding upsert & cascade delete.
+	intID, err := st.AddInterest(ctx, nil, "Economics", []string{"inflation", "central bank"}, nil, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertInterestEmbedding(ctx, InterestEmbedding{
+		InterestID: intID,
+		Model:      "ollama:nomic-embed-text",
+		TextHash:   "th-1",
+		Dimensions: 2,
+		Vector:     blob,
+	}); err != nil {
+		t.Fatalf("UpsertInterestEmbedding: %v", err)
+	}
+	intEmbs, err := st.ListInterestEmbeddings(ctx, "ollama:nomic-embed-text")
+	if err != nil || len(intEmbs) != 1 || !reflect.DeepEqual(intEmbs[intID].Vector, blob) {
+		t.Fatalf("unexpected interest embeddings: %+v err=%v", intEmbs, err)
+	}
+	if err := st.DeleteInterest(ctx, intID); err != nil {
+		t.Fatal(err)
+	}
+	intEmbsAfter, err := st.ListInterestEmbeddings(ctx, "ollama:nomic-embed-text")
+	if err != nil || len(intEmbsAfter) != 0 {
+		t.Fatalf("expected interest_embeddings cascade deleted, got %+v err=%v", intEmbsAfter, err)
+	}
+
+	// Prior story embedding saved in SaveEdition and loaded in ListPriorStories.
+	ed := Edition{
+		Date:        "2026-01-01",
+		GeneratedAt: oldTime,
+		StoryCount:  1,
+		Stories: []Story{{
+			EditionDate:      "2026-01-01",
+			ClusterKey:       "ck-1",
+			PrimaryTopic:     "Economics",
+			Title:            "Rate decision",
+			BriefSummary:     "Central bank adjusts policy.",
+			DetailedSummary:  "Details.",
+			Score:            2.0,
+			Provider:         "extractive",
+			ClusterSignature: `{"articles":[]}`,
+			EmbeddingBlob:    blob,
+			EmbeddingModel:   "ollama:nomic-embed-text",
+		}},
+	}
+	if err := st.SaveEdition(ctx, ed); err != nil {
+		t.Fatalf("SaveEdition: %v", err)
+	}
+	priors, err := st.ListPriorStories(ctx, "2025-12-25", "2026-01-02")
+	if err != nil || len(priors) != 1 {
+		t.Fatalf("ListPriorStories: len=%d err=%v", len(priors), err)
+	}
+	if !reflect.DeepEqual(priors[0].EmbeddingBlob, blob) || priors[0].EmbeddingModel != "ollama:nomic-embed-text" {
+		t.Errorf("unexpected prior story embedding: blob=%v model=%q", priors[0].EmbeddingBlob, priors[0].EmbeddingModel)
+	}
+
+	// PruneOldArticles cascades deletion to article_embeddings.
+	pruned, err := st.PruneOldArticles(ctx, oldTime.Add(time.Hour))
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneOldArticles = %d, %v; want 1, nil", pruned, err)
+	}
+	byIDAfter, err := st.GetArticleEmbeddings(ctx, []int64{artID}, "ollama:nomic-embed-text")
+	if err != nil || len(byIDAfter) != 0 {
+		t.Fatalf("expected article_embeddings cascade deleted, got %+v err=%v", byIDAfter, err)
+	}
+}
+
+func TestMigrateLegacyPublishedStoriesAddsEmbeddingColumns(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+CREATE TABLE published_stories (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	edition_date TEXT NOT NULL,
+	primary_topic TEXT NOT NULL,
+	title TEXT NOT NULL,
+	brief_summary TEXT NOT NULL,
+	cluster_signature TEXT NOT NULL DEFAULT '',
+	score REAL NOT NULL DEFAULT 0,
+	UNIQUE(edition_date, title, cluster_signature)
+);
+INSERT INTO published_stories (edition_date, primary_topic, title, brief_summary, cluster_signature, score)
+VALUES ('2026-01-01', 'Tech', 'Legacy Story', 'Legacy summary.', '', 3.0);
+`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy DB failed: %v", err)
+	}
+	defer st.Close()
+
+	priors, err := st.ListPriorStories(context.Background(), "", "2026-01-02")
+	if err != nil || len(priors) != 1 || priors[0].Title != "Legacy Story" {
+		t.Fatalf("unexpected priors after migration: %+v err=%v", priors, err)
+	}
+}

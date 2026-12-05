@@ -203,3 +203,94 @@ edition:
 		t.Errorf("expected default min_update_articles=2, got %d", cfg.Edition.MinUpdateArticles)
 	}
 }
+
+func TestEmbeddingsConfigDefaultsNormalizationAndEnvOverrides(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load(\"\") failed: %v", err)
+	}
+	if cfg.Embeddings.Enabled {
+		t.Error("expected embeddings disabled by default")
+	}
+	if cfg.Embeddings.Endpoint != "" || cfg.Embeddings.Model != "" {
+		t.Errorf("expected empty default embedding endpoint/model, got endpoint=%q model=%q", cfg.Embeddings.Endpoint, cfg.Embeddings.Model)
+	}
+	if cfg.Embeddings.DedupThreshold != 0.82 || cfg.Embeddings.TopicThreshold != 0.62 {
+		t.Errorf("unexpected default embedding thresholds: dedup=%v topic=%v", cfg.Embeddings.DedupThreshold, cfg.Embeddings.TopicThreshold)
+	}
+	if cfg.Embeddings.TimeoutSeconds != 30 || cfg.Embeddings.APIKeyEnv != "OPENLEDE_EMBED_API_KEY" {
+		t.Errorf("unexpected default embedding timeout/key env: %+v", cfg.Embeddings)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	yaml := `
+embeddings:
+  enabled: true
+  provider: "ollama"
+  timeout_seconds: 0
+  dedup_threshold: 1.5
+  topic_threshold: -0.2
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load(yaml) failed: %v", err)
+	}
+	if !cfg.Embeddings.Enabled || cfg.Embeddings.Provider != "ollama" {
+		t.Errorf("unexpected YAML embeddings config: %+v", cfg.Embeddings)
+	}
+	if cfg.Embeddings.TimeoutSeconds != 30 || cfg.Embeddings.DedupThreshold != 0.82 || cfg.Embeddings.TopicThreshold != 0.62 {
+		t.Errorf("expected out-of-range embedding settings normalized, got %+v", cfg.Embeddings)
+	}
+
+	// OPENLEDE_EMBED_PROVIDER enables embeddings when OPENLEDE_EMBED_ENABLED is unset.
+	t.Setenv("OPENLEDE_EMBED_PROVIDER", "openai")
+	t.Setenv("OPENLEDE_EMBED_ENDPOINT", "http://127.0.0.1:8000/v1")
+	t.Setenv("OPENLEDE_EMBED_MODEL", "custom-embed")
+	cfg, err = Load("")
+	if err != nil {
+		t.Fatalf("Load with env overrides failed: %v", err)
+	}
+	if !cfg.Embeddings.Enabled || cfg.Embeddings.Provider != "openai" || cfg.Embeddings.Endpoint != "http://127.0.0.1:8000/v1" || cfg.Embeddings.Model != "custom-embed" {
+		t.Errorf("unexpected env override embeddings config: %+v", cfg.Embeddings)
+	}
+
+	// Explicit OPENLEDE_EMBED_ENABLED=false overrides OPENLEDE_EMBED_PROVIDER auto-enable.
+	t.Setenv("OPENLEDE_EMBED_ENABLED", "false")
+	cfg, err = Load("")
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_EMBED_ENABLED=false failed: %v", err)
+	}
+	if cfg.Embeddings.Enabled {
+		t.Errorf("expected OPENLEDE_EMBED_ENABLED=false to keep embeddings disabled")
+	}
+
+	// OPENLEDE_EMBED_PROVIDER=none must keep embeddings disabled even when OPENLEDE_EMBED_ENABLED=true.
+	t.Setenv("OPENLEDE_EMBED_ENABLED", "true")
+	t.Setenv("OPENLEDE_EMBED_PROVIDER", "none")
+	cfg, err = Load("")
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_EMBED_PROVIDER=none failed: %v", err)
+	}
+	if cfg.Embeddings.Enabled || cfg.Embeddings.Provider != "none" {
+		t.Errorf("expected provider=none to disable embeddings without falling back to ollama, got %+v", cfg.Embeddings)
+	}
+
+	// NaN YAML thresholds normalize cleanly to defaults.
+	nanPath := filepath.Join(dir, "nan.yaml")
+	if err := os.WriteFile(nanPath, []byte("embeddings:\n  dedup_threshold: .nan\n  topic_threshold: .nan\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENLEDE_EMBED_ENABLED", "")
+	t.Setenv("OPENLEDE_EMBED_PROVIDER", "")
+	cfg, err = Load(nanPath)
+	if err != nil {
+		t.Fatalf("Load(nan.yaml) failed: %v", err)
+	}
+	if cfg.Embeddings.DedupThreshold != 0.82 || cfg.Embeddings.TopicThreshold != 0.62 {
+		t.Errorf("expected NaN thresholds normalized to defaults, got dedup=%v topic=%v", cfg.Embeddings.DedupThreshold, cfg.Embeddings.TopicThreshold)
+	}
+}

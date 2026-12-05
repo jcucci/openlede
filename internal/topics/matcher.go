@@ -1,14 +1,26 @@
 package topics
 
 import (
+	"math"
 	"regexp"
 	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/jcucci/openlede/internal/embed"
 	"github.com/jcucci/openlede/internal/store"
 )
+
+const defaultSemanticThreshold = 0.62
+
+// SemanticOptions configures optional embedding-based cosine similarity scoring
+// that supplements keyword matching in MatchWithEmbeddings.
+type SemanticOptions struct {
+	ArticleEmbedding   []float32
+	InterestEmbeddings map[string][]float32 // keyed by Interest.Path
+	Threshold          float64              // minimum cosine similarity in (0, 1]; defaults to 0.62
+}
 
 // MatchResult summarizes how an article matches the user's interest hierarchy.
 type MatchResult struct {
@@ -27,6 +39,12 @@ type nodeMatch struct {
 // Deeper (more specific) nodes receive a specificity boost so e.g.
 // "Sports > Rugby > NZ All Blacks" outranks general "Sports".
 func Match(title, body string, tree []store.Interest) MatchResult {
+	return MatchWithEmbeddings(title, body, tree, nil)
+}
+
+// MatchWithEmbeddings evaluates an article against the hierarchical interest tree using keyword
+// hits supplemented by optional cosine similarity when sem is non-nil.
+func MatchWithEmbeddings(title, body string, tree []store.Interest, sem *SemanticOptions) MatchResult {
 	if len(tree) == 0 {
 		return MatchResult{
 			MatchedPaths: []string{"General"},
@@ -42,7 +60,7 @@ func Match(title, body string, tree []store.Interest) MatchResult {
 
 	var matches []nodeMatch
 	for _, root := range tree {
-		evalNode(root, 1, rawTitle, rawBody, normTitle, normBody, &matches)
+		evalNode(root, 1, rawTitle, rawBody, normTitle, normBody, sem, &matches)
 	}
 
 	if len(matches) == 0 {
@@ -84,7 +102,7 @@ func Match(title, body string, tree []store.Interest) MatchResult {
 	}
 }
 
-func evalNode(node store.Interest, depth int, rawTitle, rawBody, normTitle, normBody string, out *[]nodeMatch) {
+func evalNode(node store.Interest, depth int, rawTitle, rawBody, normTitle, normBody string, sem *SemanticOptions, out *[]nodeMatch) {
 	if !node.Enabled {
 		return
 	}
@@ -127,8 +145,26 @@ func evalNode(node store.Interest, depth int, rawTitle, rawBody, normTitle, norm
 		return
 	}
 
+	if sem != nil && len(sem.ArticleEmbedding) > 0 {
+		if vec, ok := sem.InterestEmbeddings[node.Path]; ok && len(vec) > 0 {
+			threshold := sem.Threshold
+			if math.IsNaN(threshold) || threshold <= 0 || threshold > 1 {
+				threshold = defaultSemanticThreshold
+			}
+			if sim := embed.CosineSimilarity(sem.ArticleEmbedding, vec); sim >= threshold {
+				// Map [threshold, 1.0] -> [1.0, 2.0] so a threshold semantic match meets
+				// MinRelevanceScore (1.0) while explicit title keywords (2.5) still outrank it.
+				norm := 1.0
+				if threshold < 1.0 {
+					norm = 1.0 + (sim-threshold)/(1.0-threshold)
+				}
+				score += norm * weight * specificity
+			}
+		}
+	}
+
 	for _, child := range node.Children {
-		evalNode(child, depth+1, rawTitle, rawBody, normTitle, normBody, out)
+		evalNode(child, depth+1, rawTitle, rawBody, normTitle, normBody, sem, out)
 	}
 
 	if score > 0 {

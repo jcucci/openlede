@@ -147,7 +147,28 @@ type Article struct {
 	ContentHash    string
 	MatchedTopics  []string
 	RelevanceScore float64
+	Embedding      []float32 // optional in-memory dense vector hydrated when embeddings are enabled
 	CreatedAt      time.Time
+}
+
+// ArticleEmbedding stores a compact little-endian float32 vector blob for an article and model.
+type ArticleEmbedding struct {
+	ArticleID   int64
+	Model       string
+	ContentHash string
+	Dimensions  int
+	Vector      []byte
+	UpdatedAt   time.Time
+}
+
+// InterestEmbedding caches a compact little-endian float32 vector blob for an interest node and model.
+type InterestEmbedding struct {
+	InterestID int64
+	Model      string
+	TextHash   string
+	Dimensions int
+	Vector     []byte
+	UpdatedAt  time.Time
 }
 
 type Story struct {
@@ -164,6 +185,8 @@ type Story struct {
 	IsUpdate            bool
 	PreviousEditionDate string
 	ClusterSignature    string
+	EmbeddingBlob       []byte
+	EmbeddingModel      string
 	ReadAt              *time.Time
 	Saved               bool
 	Articles            []Article
@@ -200,6 +223,9 @@ type PriorStoryRef struct {
 	Title            string
 	BriefSummary     string
 	ClusterSignature string
+	EmbeddingBlob    []byte
+	EmbeddingModel   string
+	Embedding        []float32 // optional decoded vector hydrated when matching the active embedding model
 }
 
 type Edition struct {
@@ -437,9 +463,31 @@ CREATE TABLE IF NOT EXISTS published_stories (
 	brief_summary TEXT NOT NULL,
 	cluster_signature TEXT NOT NULL DEFAULT '',
 	score REAL NOT NULL DEFAULT 0,
+	embedding BLOB,
+	embedding_model TEXT NOT NULL DEFAULT '',
 	UNIQUE(edition_date, title, cluster_signature)
 );
 CREATE INDEX IF NOT EXISTS idx_published_stories_edition ON published_stories(edition_date DESC, score DESC);
+
+CREATE TABLE IF NOT EXISTS article_embeddings (
+	article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+	model TEXT NOT NULL,
+	content_hash TEXT NOT NULL DEFAULT '',
+	dimensions INTEGER NOT NULL DEFAULT 0,
+	vector BLOB NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_article_embeddings_model ON article_embeddings(model);
+
+CREATE TABLE IF NOT EXISTS interest_embeddings (
+	interest_id INTEGER PRIMARY KEY REFERENCES interests(id) ON DELETE CASCADE,
+	model TEXT NOT NULL,
+	text_hash TEXT NOT NULL,
+	dimensions INTEGER NOT NULL DEFAULT 0,
+	vector BLOB NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_interest_embeddings_model ON interest_embeddings(model);
 
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
@@ -477,6 +525,9 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 	}()
 
 	if err := ensureSourceColumnsTx(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensurePublishedStoryColumnsTx(ctx, conn); err != nil {
 		return err
 	}
 
@@ -612,6 +663,47 @@ func ensureSourceColumnsTx(ctx context.Context, conn *sql.Conn) error {
 		}
 		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
 			return fmt.Errorf("add sources.%s: %w", m.column, err)
+		}
+	}
+	return nil
+}
+
+func ensurePublishedStoryColumnsTx(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(published_stories)`)
+	if err != nil {
+		return fmt.Errorf("inspect published_stories table: %w", err)
+	}
+	existing := make(map[string]struct{})
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan published_stories table_info: %w", err)
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	migrations := []struct {
+		column string
+		ddl    string
+	}{
+		{"embedding", `ALTER TABLE published_stories ADD COLUMN embedding BLOB`},
+		{"embedding_model", `ALTER TABLE published_stories ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, m := range migrations {
+		if _, ok := existing[m.column]; ok {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
+			return fmt.Errorf("add published_stories.%s: %w", m.column, err)
 		}
 	}
 	return nil
@@ -2344,6 +2436,171 @@ WHERE published_at < ?
 	return res.RowsAffected()
 }
 
+// --- Embeddings ---
+
+// UpsertArticleEmbedding stores or replaces the compact float32 embedding blob for an article.
+func (s *Store) UpsertArticleEmbedding(ctx context.Context, emb ArticleEmbedding) error {
+	if emb.ArticleID <= 0 || strings.TrimSpace(emb.Model) == "" || len(emb.Vector) == 0 {
+		return nil
+	}
+	nowStr := s.now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO article_embeddings (article_id, model, content_hash, dimensions, vector, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(article_id) DO UPDATE SET
+	model = excluded.model,
+	content_hash = excluded.content_hash,
+	dimensions = excluded.dimensions,
+	vector = excluded.vector,
+	updated_at = excluded.updated_at`,
+		emb.ArticleID, emb.Model, emb.ContentHash, emb.Dimensions, emb.Vector, nowStr,
+	)
+	return err
+}
+
+// GetArticleEmbeddings loads cached embeddings for articleIDs matching model.
+func (s *Store) GetArticleEmbeddings(ctx context.Context, articleIDs []int64, model string) (map[int64]ArticleEmbedding, error) {
+	out := make(map[int64]ArticleEmbedding)
+	if len(articleIDs) == 0 || strings.TrimSpace(model) == "" {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(articleIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(articleIDs) {
+			end = len(articleIDs)
+		}
+		chunk := articleIDs[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, model)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		query := fmt.Sprintf(`
+SELECT article_id, model, content_hash, dimensions, vector, updated_at
+FROM article_embeddings
+WHERE model = ? AND article_id IN (%s)`, placeholders)
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var emb ArticleEmbedding
+			var updated string
+			if err := rows.Scan(&emb.ArticleID, &emb.Model, &emb.ContentHash, &emb.Dimensions, &emb.Vector, &updated); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			emb.UpdatedAt, _ = time.Parse(time.RFC3339, updated)
+			out[emb.ArticleID] = emb
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// GetArticleEmbeddingsByCanonicalURL loads cached embeddings for canonical URLs matching model.
+func (s *Store) GetArticleEmbeddingsByCanonicalURL(ctx context.Context, urls []string, model string) (map[string]ArticleEmbedding, error) {
+	out := make(map[string]ArticleEmbedding)
+	if len(urls) == 0 || strings.TrimSpace(model) == "" {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(urls); start += chunkSize {
+		end := start + chunkSize
+		if end > len(urls) {
+			end = len(urls)
+		}
+		chunk := urls[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, model)
+		for _, u := range chunk {
+			args = append(args, u)
+		}
+		query := fmt.Sprintf(`
+SELECT a.canonical_url, ae.article_id, ae.model, ae.content_hash, ae.dimensions, ae.vector, ae.updated_at
+FROM article_embeddings ae
+JOIN articles a ON a.id = ae.article_id
+WHERE ae.model = ? AND a.canonical_url IN (%s)`, placeholders)
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var canonicalURL string
+			var emb ArticleEmbedding
+			var updated string
+			if err := rows.Scan(&canonicalURL, &emb.ArticleID, &emb.Model, &emb.ContentHash, &emb.Dimensions, &emb.Vector, &updated); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			emb.UpdatedAt, _ = time.Parse(time.RFC3339, updated)
+			out[canonicalURL] = emb
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// UpsertInterestEmbedding stores or replaces the cached embedding blob for an interest node.
+func (s *Store) UpsertInterestEmbedding(ctx context.Context, emb InterestEmbedding) error {
+	if emb.InterestID <= 0 || strings.TrimSpace(emb.Model) == "" || len(emb.Vector) == 0 {
+		return nil
+	}
+	nowStr := s.now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO interest_embeddings (interest_id, model, text_hash, dimensions, vector, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(interest_id) DO UPDATE SET
+	model = excluded.model,
+	text_hash = excluded.text_hash,
+	dimensions = excluded.dimensions,
+	vector = excluded.vector,
+	updated_at = excluded.updated_at`,
+		emb.InterestID, emb.Model, emb.TextHash, emb.Dimensions, emb.Vector, nowStr,
+	)
+	return err
+}
+
+// ListInterestEmbeddings loads all cached interest embeddings matching model.
+func (s *Store) ListInterestEmbeddings(ctx context.Context, model string) (map[int64]InterestEmbedding, error) {
+	out := make(map[int64]InterestEmbedding)
+	if strings.TrimSpace(model) == "" {
+		return out, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT interest_id, model, text_hash, dimensions, vector, updated_at
+FROM interest_embeddings
+WHERE model = ?`, model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var emb InterestEmbedding
+		var updated string
+		if err := rows.Scan(&emb.InterestID, &emb.Model, &emb.TextHash, &emb.Dimensions, &emb.Vector, &updated); err != nil {
+			return nil, err
+		}
+		emb.UpdatedAt, _ = time.Parse(time.RFC3339, updated)
+		out[emb.InterestID] = emb
+	}
+	return out, rows.Err()
+}
+
 // --- Editions & Stories ---
 
 type existingEditionStory struct {
@@ -2438,13 +2695,15 @@ INSERT INTO stories (
 
 		// Record durable story signature history so same-day replacements never forget displaced stories.
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO published_stories (edition_date, primary_topic, title, brief_summary, cluster_signature, score)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO published_stories (edition_date, primary_topic, title, brief_summary, cluster_signature, score, embedding, embedding_model)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(edition_date, title, cluster_signature) DO UPDATE SET
 	primary_topic = excluded.primary_topic,
 	brief_summary = excluded.brief_summary,
-	score = MAX(published_stories.score, excluded.score)`,
-			ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.ClusterSignature, st.Score,
+	score = MAX(published_stories.score, excluded.score),
+	embedding = CASE WHEN excluded.embedding IS NOT NULL AND length(excluded.embedding) > 0 THEN excluded.embedding ELSE published_stories.embedding END,
+	embedding_model = CASE WHEN excluded.embedding IS NOT NULL AND length(excluded.embedding) > 0 THEN excluded.embedding_model ELSE published_stories.embedding_model END`,
+			ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.ClusterSignature, st.Score, st.EmbeddingBlob, st.EmbeddingModel,
 		); err != nil {
 			return err
 		}
@@ -3282,7 +3541,7 @@ WHERE pa.edition_date < ?`,
 // beforeEditionDate and on or after sinceEditionDate (when non-empty), ordered newest edition first.
 func (s *Store) ListPriorStories(ctx context.Context, sinceEditionDate, beforeEditionDate string) ([]PriorStoryRef, error) {
 	query := `
-SELECT id, edition_date, primary_topic, title, brief_summary, cluster_signature
+SELECT id, edition_date, primary_topic, title, brief_summary, cluster_signature, embedding, embedding_model
 FROM published_stories
 WHERE edition_date < ?`
 	args := []any{beforeEditionDate}
@@ -3301,7 +3560,7 @@ WHERE edition_date < ?`
 	var out []PriorStoryRef
 	for rows.Next() {
 		var ref PriorStoryRef
-		if err := rows.Scan(&ref.ID, &ref.EditionDate, &ref.PrimaryTopic, &ref.Title, &ref.BriefSummary, &ref.ClusterSignature); err != nil {
+		if err := rows.Scan(&ref.ID, &ref.EditionDate, &ref.PrimaryTopic, &ref.Title, &ref.BriefSummary, &ref.ClusterSignature, &ref.EmbeddingBlob, &ref.EmbeddingModel); err != nil {
 			return nil, err
 		}
 		out = append(out, ref)

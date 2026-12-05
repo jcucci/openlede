@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/dedup"
+	"github.com/jcucci/openlede/internal/embed"
 	"github.com/jcucci/openlede/internal/ingest"
 	"github.com/jcucci/openlede/internal/paywall"
 	"github.com/jcucci/openlede/internal/store"
@@ -46,6 +48,7 @@ type Pipeline struct {
 	Fetcher    *ingest.Fetcher
 	Detector   *paywall.Detector
 	Summarizer summarize.Summarizer
+	Embedder   embed.Embedder // optional; nil when embeddings are disabled
 	Now        func() time.Time // optional clock override; defaults to time.Now
 
 	mu sync.Mutex
@@ -65,6 +68,7 @@ func New(cfg *config.Config, st *store.Store) *Pipeline {
 		Fetcher:    ingest.NewFetcher(cfg.Ingest.UserAgent, time.Duration(cfg.Ingest.TimeoutSeconds)*time.Second),
 		Detector:   paywall.NewDetector(cfg.Paywall.EffectiveBlockedDomains(), cfg.Paywall.AllowedCopyLicenses),
 		Summarizer: summarize.New(cfg.Summarizer),
+		Embedder:   embed.New(cfg.Embeddings),
 	}
 }
 
@@ -168,6 +172,21 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		return stats, fmt.Errorf("load blocked domains: %w", err)
 	}
 
+	activeEmbedder := p.Embedder
+	var interestVecs map[string][]float32
+	if activeEmbedder != nil && len(interestTree) > 0 {
+		var embErr error
+		interestVecs, embErr = p.ensureInterestEmbeddings(ctx, activeEmbedder, interestTree)
+		if embErr != nil {
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			log.Printf("warning: embedding provider %s unavailable (%v); falling back to keyword + Jaccard pipeline", activeEmbedder.Name(), embErr)
+			activeEmbedder = nil
+			interestVecs = nil
+		}
+	}
+
 	concurrency := p.Cfg.Ingest.Concurrency
 	if concurrency < 1 {
 		concurrency = 1
@@ -268,6 +287,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	}
 
 	// Step 2: fetch & analyze candidate article pages concurrently with a bounded worker pool.
+	retainZeroMatch := activeEmbedder != nil && len(interestVecs) > 0
 	analyzed := make([]analyzedItem, len(candidates))
 	pageSem := make(chan struct{}, concurrency)
 	var pageWG sync.WaitGroup
@@ -285,12 +305,28 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			case <-ctx.Done():
 				return
 			}
-			analyzed[idx] = p.analyzeCandidate(ctx, detector, c.source, c.item, interestTree)
+			analyzed[idx] = p.analyzeCandidate(ctx, detector, c.source, c.item, interestTree, retainZeroMatch)
 		}(i, cand)
 	}
 	pageWG.Wait()
 	if ctx.Err() != nil {
 		return stats, ctx.Err()
+	}
+
+	if activeEmbedder != nil {
+		if embErr := p.enrichAnalyzedWithEmbeddings(ctx, activeEmbedder, analyzed, interestTree, interestVecs); embErr != nil {
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			log.Printf("warning: embedding provider %s unavailable during ingest (%v); falling back to keyword + Jaccard pipeline", activeEmbedder.Name(), embErr)
+			activeEmbedder = nil
+			interestVecs = nil
+			for i := range analyzed {
+				if analyzed[i].article != nil && !analyzed[i].keywordMatched {
+					analyzed[i].article = nil
+				}
+			}
+		}
 	}
 
 	// Step 3: persist results sequentially into SQLite.
@@ -311,10 +347,22 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		if a.article == nil {
 			continue
 		}
-		if _, err := p.Store.UpsertArticle(ctx, *a.article); err != nil {
+		artID, err := p.Store.UpsertArticle(ctx, *a.article)
+		if err != nil {
 			sourceUpsertFailed[candidates[i].source.ID] = true
 			log.Printf("upsert article %q: %v", a.article.CanonicalURL, err)
 			continue
+		}
+		if activeEmbedder != nil && len(a.embedding) > 0 && !a.embeddingCached {
+			if embErr := p.Store.UpsertArticleEmbedding(ctx, store.ArticleEmbedding{
+				ArticleID:   artID,
+				Model:       activeEmbedder.Name(),
+				ContentHash: a.article.ContentHash,
+				Dimensions:  len(a.embedding),
+				Vector:      embed.EncodeVector(a.embedding),
+			}); embErr != nil {
+				log.Printf("warning: save embedding for article %d: %v", artID, embErr)
+			}
 		}
 		stats.ArticlesIngest++
 	}
@@ -335,7 +383,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	if err != nil {
 		return stats, fmt.Errorf("list recent articles: %w", err)
 	}
-	var eligible []store.Article
+	activeRecent := make([]store.Article, 0, len(recentAll))
 	for i := range recentAll {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
@@ -345,15 +393,51 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			_ = p.Store.MarkArticlePaywalled(ctx, art.CanonicalURL)
 			continue
 		}
+		activeRecent = append(activeRecent, art)
+	}
+
+	var articleVecs map[int64][]float32
+	if activeEmbedder != nil && len(activeRecent) > 0 {
+		var embErr error
+		articleVecs, embErr = p.ensureArticleEmbeddings(ctx, activeEmbedder, activeRecent)
+		if embErr != nil {
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			log.Printf("warning: embedding provider %s unavailable during rescore (%v); falling back to keyword + Jaccard pipeline", activeEmbedder.Name(), embErr)
+			activeEmbedder = nil
+			interestVecs = nil
+			articleVecs = nil
+		}
+	}
+
+	var eligible []store.Article
+	for i := range activeRecent {
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		art := activeRecent[i]
 		body := art.FullText
 		if len(body) < len(art.Excerpt) {
 			body = art.Excerpt
 		}
-		m := p.scoreTopics(art.Title, body, interestTree)
+		var semOpts *topics.SemanticOptions
+		vec := articleVecs[art.ID]
+		if activeEmbedder != nil && len(vec) > 0 && len(interestVecs) > 0 {
+			semOpts = &topics.SemanticOptions{
+				ArticleEmbedding:   vec,
+				InterestEmbeddings: interestVecs,
+				Threshold:          p.Cfg.Embeddings.TopicThreshold,
+			}
+		}
+		m := p.scoreTopics(art.Title, body, interestTree, semOpts)
 		art.MatchedTopics = m.MatchedPaths
 		art.RelevanceScore = m.Score
 		_ = p.Store.UpdateArticleTopics(ctx, art.ID, art.MatchedTopics, art.RelevanceScore)
 		if art.RelevanceScore >= p.Cfg.Edition.MinRelevanceScore {
+			if activeEmbedder != nil && len(vec) > 0 {
+				art.Embedding = vec
+			}
 			eligible = append(eligible, art)
 		}
 	}
@@ -375,6 +459,22 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	if err != nil {
 		return stats, fmt.Errorf("list prior stories: %w", err)
 	}
+	semanticDedupThreshold := 0.0
+	if activeEmbedder != nil {
+		semanticDedupThreshold = p.Cfg.Embeddings.DedupThreshold
+		if math.IsNaN(semanticDedupThreshold) || semanticDedupThreshold <= 0 || semanticDedupThreshold > 1 {
+			semanticDedupThreshold = 0.82
+		}
+		modelName := activeEmbedder.Name()
+		for i := range priorStories {
+			if priorStories[i].EmbeddingModel != modelName || len(priorStories[i].EmbeddingBlob) == 0 {
+				continue
+			}
+			if vec, decErr := embed.DecodeVector(priorStories[i].EmbeddingBlob); decErr == nil && len(vec) > 0 {
+				priorStories[i].Embedding = vec
+			}
+		}
+	}
 
 	dedupRes := dedup.ClusterArticlesCrossDay(eligible, dedup.PriorHistory{
 		ArticleIDs:    priorArticleIDs,
@@ -382,6 +482,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		Stories:       priorStories,
 	}, dedup.CrossDayOptions{
 		SimilarityThreshold: p.Cfg.Edition.DedupSimilarity,
+		SemanticThreshold:   semanticDedupThreshold,
 		MinUpdateArticles:   p.Cfg.Edition.MinUpdateArticles,
 	})
 	stats.PriorArticlesSkipped = dedupRes.SkippedPriorArticles
@@ -439,6 +540,12 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				continue
 			}
 		}
+		var storyEmbBlob []byte
+		var storyEmbModel string
+		if activeEmbedder != nil && len(cl.Embedding) > 0 {
+			storyEmbBlob = embed.EncodeVector(cl.Embedding)
+			storyEmbModel = activeEmbedder.Name()
+		}
 		stories = append(stories, store.Story{
 			EditionDate:         editionDate,
 			ClusterKey:          clusterKey,
@@ -452,6 +559,8 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			IsUpdate:            cl.IsUpdate,
 			PreviousEditionDate: cl.PreviousEditionDate,
 			ClusterSignature:    cl.Signature,
+			EmbeddingBlob:       storyEmbBlob,
+			EmbeddingModel:      storyEmbModel,
 			Articles:            cl.Articles,
 		})
 		articleTotal += len(cl.Articles)
@@ -491,9 +600,13 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 }
 
 type analyzedItem struct {
-	article   *store.Article
-	paywalled string
-	fetchErr  bool
+	article         *store.Article
+	analysisText    string
+	keywordMatched  bool
+	embedding       []float32
+	embeddingCached bool
+	paywalled       string
+	fetchErr        bool
 }
 
 func (p *Pipeline) runtimeDetector(ctx context.Context) (*paywall.Detector, error) {
@@ -518,7 +631,7 @@ func (p *Pipeline) runtimeDetector(ctx context.Context) (*paywall.Detector, erro
 	return base.WithAdditionalBlockedDomains(extra), nil
 }
 
-func (p *Pipeline) analyzeCandidate(ctx context.Context, detector *paywall.Detector, src store.Source, item ingest.FeedItem, interestTree []store.Interest) analyzedItem {
+func (p *Pipeline) analyzeCandidate(ctx context.Context, detector *paywall.Detector, src store.Source, item ingest.FeedItem, interestTree []store.Interest, retainZeroMatch bool) analyzedItem {
 	canonical := ingest.CanonicalizeURL(item.URL)
 	outbound := ingest.SanitizeOutboundURL(item.URL)
 	if outbound == "" {
@@ -569,8 +682,8 @@ func (p *Pipeline) analyzeCandidate(ctx context.Context, detector *paywall.Detec
 		excerpt = ingest.Truncate(analysisText, 400)
 	}
 
-	match := p.scoreTopics(item.Title, analysisText, interestTree)
-	if match.Score == 0 {
+	match := p.scoreTopics(item.Title, analysisText, interestTree, nil)
+	if match.Score == 0 && !retainZeroMatch {
 		return analyzedItem{}
 	}
 
@@ -596,7 +709,11 @@ func (p *Pipeline) analyzeCandidate(ctx context.Context, detector *paywall.Detec
 		MatchedTopics:  match.MatchedPaths,
 		RelevanceScore: match.Score,
 	}
-	return analyzedItem{article: art}
+	return analyzedItem{
+		article:        art,
+		analysisText:   analysisText,
+		keywordMatched: match.Score > 0,
+	}
 }
 
 func canReuseCachedSummary(cached store.Story, inputHash, targetProvider string) bool {
@@ -607,8 +724,8 @@ func canReuseCachedSummary(cached store.Story, inputHash, targetProvider string)
 		strings.TrimSpace(cached.BriefSummary) != ""
 }
 
-func (p *Pipeline) scoreTopics(title, body string, interestTree []store.Interest) topics.MatchResult {
-	m := topics.Match(title, body, interestTree)
+func (p *Pipeline) scoreTopics(title, body string, interestTree []store.Interest, sem *topics.SemanticOptions) topics.MatchResult {
+	m := topics.MatchWithEmbeddings(title, body, interestTree, sem)
 	if m.Score == 0 && p.Cfg.Edition.IncludeGeneralMatch {
 		minScore := p.Cfg.Edition.MinRelevanceScore
 		if minScore <= 0 {
@@ -621,4 +738,235 @@ func (p *Pipeline) scoreTopics(title, body string, interestTree []store.Interest
 		}
 	}
 	return m
+}
+
+func collectEnabledInterests(nodes []store.Interest, out *[]store.Interest) {
+	for _, n := range nodes {
+		if !n.Enabled {
+			continue
+		}
+		*out = append(*out, n)
+		collectEnabledInterests(n.Children, out)
+	}
+}
+
+func (p *Pipeline) ensureInterestEmbeddings(ctx context.Context, emb embed.Embedder, tree []store.Interest) (map[string][]float32, error) {
+	var enabled []store.Interest
+	collectEnabledInterests(tree, &enabled)
+	if len(enabled) == 0 {
+		return nil, nil
+	}
+
+	modelName := emb.Name()
+	cached, err := p.Store.ListInterestEmbeddings(ctx, modelName)
+	if err != nil {
+		return nil, err
+	}
+
+	vecs := make(map[string][]float32, len(enabled))
+	type pendingNode struct {
+		node store.Interest
+		hash string
+		text string
+	}
+	var missing []pendingNode
+	for _, node := range enabled {
+		text := embed.InterestText(node.Path, node.Keywords)
+		hash := embed.TextHash(text)
+		if c, ok := cached[node.ID]; ok && c.TextHash == hash {
+			if vec, decErr := embed.DecodeVector(c.Vector); decErr == nil && len(vec) > 0 {
+				vecs[node.Path] = vec
+				continue
+			}
+		}
+		missing = append(missing, pendingNode{node: node, hash: hash, text: text})
+	}
+
+	if len(missing) > 0 {
+		texts := make([]string, len(missing))
+		for i, m := range missing {
+			texts[i] = m.text
+		}
+		computed, err := emb.Embed(ctx, texts)
+		if err != nil {
+			return nil, err
+		}
+		if len(computed) != len(missing) {
+			return nil, fmt.Errorf("embedder %s returned %d vectors for %d interests", modelName, len(computed), len(missing))
+		}
+		for i, m := range missing {
+			vec := computed[i]
+			vecs[m.node.Path] = vec
+			if m.node.ID > 0 {
+				if saveErr := p.Store.UpsertInterestEmbedding(ctx, store.InterestEmbedding{
+					InterestID: m.node.ID,
+					Model:      modelName,
+					TextHash:   m.hash,
+					Dimensions: len(vec),
+					Vector:     embed.EncodeVector(vec),
+				}); saveErr != nil {
+					log.Printf("warning: save interest embedding for %q: %v", m.node.Path, saveErr)
+				}
+			}
+		}
+	}
+	return vecs, nil
+}
+
+func (p *Pipeline) enrichAnalyzedWithEmbeddings(
+	ctx context.Context,
+	emb embed.Embedder,
+	analyzed []analyzedItem,
+	interestTree []store.Interest,
+	interestVecs map[string][]float32,
+) error {
+	var urls []string
+	seenURL := make(map[string]struct{})
+	for _, a := range analyzed {
+		if a.article == nil {
+			continue
+		}
+		if _, ok := seenURL[a.article.CanonicalURL]; !ok {
+			seenURL[a.article.CanonicalURL] = struct{}{}
+			urls = append(urls, a.article.CanonicalURL)
+		}
+	}
+	if len(urls) == 0 {
+		return nil
+	}
+
+	cachedByURL, err := p.Store.GetArticleEmbeddingsByCanonicalURL(ctx, urls, emb.Name())
+	if err != nil {
+		return err
+	}
+
+	type batchGroup struct {
+		text    string
+		indices []int
+	}
+	var groups []batchGroup
+	groupByKey := make(map[string]int)
+
+	for i := range analyzed {
+		art := analyzed[i].article
+		if art == nil {
+			continue
+		}
+		if c, ok := cachedByURL[art.CanonicalURL]; ok && c.ContentHash == art.ContentHash {
+			if vec, decErr := embed.DecodeVector(c.Vector); decErr == nil && len(vec) > 0 {
+				analyzed[i].embedding = vec
+				analyzed[i].embeddingCached = true
+				continue
+			}
+		}
+		key := art.CanonicalURL + "\x00" + art.ContentHash
+		if gIdx, ok := groupByKey[key]; ok {
+			groups[gIdx].indices = append(groups[gIdx].indices, i)
+			continue
+		}
+		groupByKey[key] = len(groups)
+		groups = append(groups, batchGroup{
+			text:    embed.ArticleText(art.Title, art.Excerpt, analyzed[i].analysisText),
+			indices: []int{i},
+		})
+	}
+
+	if len(groups) > 0 {
+		texts := make([]string, len(groups))
+		for i, g := range groups {
+			texts[i] = g.text
+		}
+		computed, err := emb.Embed(ctx, texts)
+		if err != nil {
+			return err
+		}
+		if len(computed) != len(groups) {
+			return fmt.Errorf("embedder %s returned %d vectors for %d candidates", emb.Name(), len(computed), len(groups))
+		}
+		for i, g := range groups {
+			for _, idx := range g.indices {
+				analyzed[idx].embedding = computed[i]
+			}
+		}
+	}
+
+	if len(interestVecs) > 0 {
+		for i := range analyzed {
+			art := analyzed[i].article
+			if art == nil {
+				continue
+			}
+			var semOpts *topics.SemanticOptions
+			if len(analyzed[i].embedding) > 0 {
+				semOpts = &topics.SemanticOptions{
+					ArticleEmbedding:   analyzed[i].embedding,
+					InterestEmbeddings: interestVecs,
+					Threshold:          p.Cfg.Embeddings.TopicThreshold,
+				}
+			}
+			match := p.scoreTopics(art.Title, analyzed[i].analysisText, interestTree, semOpts)
+			if match.Score == 0 {
+				analyzed[i].article = nil
+				continue
+			}
+			art.MatchedTopics = match.MatchedPaths
+			art.RelevanceScore = match.Score
+		}
+	}
+	return nil
+}
+
+func (p *Pipeline) ensureArticleEmbeddings(ctx context.Context, emb embed.Embedder, articles []store.Article) (map[int64][]float32, error) {
+	if len(articles) == 0 {
+		return nil, nil
+	}
+	modelName := emb.Name()
+	ids := make([]int64, len(articles))
+	for i, a := range articles {
+		ids[i] = a.ID
+	}
+	cached, err := p.Store.GetArticleEmbeddings(ctx, ids, modelName)
+	if err != nil {
+		return nil, err
+	}
+
+	vecs := make(map[int64][]float32, len(articles))
+	var missing []store.Article
+	for _, a := range articles {
+		if c, ok := cached[a.ID]; ok && c.ContentHash == a.ContentHash {
+			if vec, decErr := embed.DecodeVector(c.Vector); decErr == nil && len(vec) > 0 {
+				vecs[a.ID] = vec
+				continue
+			}
+		}
+		missing = append(missing, a)
+	}
+
+	if len(missing) > 0 {
+		texts := make([]string, len(missing))
+		for i, a := range missing {
+			texts[i] = embed.ArticleText(a.Title, a.Excerpt, a.FullText)
+		}
+		computed, err := emb.Embed(ctx, texts)
+		if err != nil {
+			return nil, err
+		}
+		if len(computed) != len(missing) {
+			return nil, fmt.Errorf("embedder %s returned %d vectors for %d articles", modelName, len(computed), len(missing))
+		}
+		for i, a := range missing {
+			vec := computed[i]
+			vecs[a.ID] = vec
+			if saveErr := p.Store.UpsertArticleEmbedding(ctx, store.ArticleEmbedding{
+				ArticleID:   a.ID,
+				Model:       modelName,
+				ContentHash: a.ContentHash,
+				Dimensions:  len(vec),
+				Vector:      embed.EncodeVector(vec),
+			}); saveErr != nil {
+				log.Printf("warning: save embedding for article %d: %v", a.ID, saveErr)
+			}
+		}
+	}
+	return vecs, nil
 }

@@ -1,9 +1,15 @@
 package dedup
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jcucci/openlede/internal/embed"
 	"github.com/jcucci/openlede/internal/store"
 )
 
@@ -420,5 +426,208 @@ func TestClusterKeyDeterministicRegardlessOfInputOrder(t *testing.T) {
 	}
 	if c1[0].Key != c2[0].Key {
 		t.Errorf("expected identical Cluster.Key across input orderings, got %q vs %q", c1[0].Key, c2[0].Key)
+	}
+}
+
+func TestCosineClusteringWithMockEmbeddingServers(t *testing.T) {
+	now := time.Now().UTC()
+
+	// Two articles describing the exact same event with completely different phrasing (near-zero Jaccard overlap),
+	// plus one unrelated article.
+	baseArticles := []store.Article{
+		{
+			ID:             1,
+			SourceName:     "Outlet A",
+			CanonicalURL:   "https://a.example/rates",
+			Title:          "Central bank hikes benchmark interest rate by 50 basis points",
+			Excerpt:        "Policymakers lifted borrowing costs to curb persistent consumer price inflation.",
+			ContentHash:    "hash-rates-1",
+			MatchedTopics:  []string{"Economy"},
+			RelevanceScore: 5.0,
+			PublishedAt:    now,
+		},
+		{
+			ID:             2,
+			SourceName:     "Outlet B",
+			CanonicalURL:   "https://b.example/rates",
+			Title:          "Monetary authority raises lending charge half a percentage point",
+			Excerpt:        "Governors tightened credit conditions amid elevated household living expenses.",
+			ContentHash:    "hash-rates-2",
+			MatchedTopics:  []string{"Economy"},
+			RelevanceScore: 4.5,
+			PublishedAt:    now.Add(-5 * time.Minute),
+		},
+		{
+			ID:             3,
+			SourceName:     "Outlet C",
+			CanonicalURL:   "https://c.example/telescope",
+			Title:          "Deep space observatory captures exoplanet atmosphere spectrum",
+			Excerpt:        "Astronomers detected water vapor signatures around a distant dwarf star.",
+			ContentHash:    "hash-space-1",
+			MatchedTopics:  []string{"Science"},
+			RelevanceScore: 4.0,
+			PublishedAt:    now.Add(-10 * time.Minute),
+		},
+	}
+
+	// Baseline: without embeddings, paraphrased articles stay in separate clusters (3 total).
+	lexicalOnly := ClusterArticles(baseArticles, 0.38)
+	if len(lexicalOnly) != 3 {
+		t.Fatalf("expected 3 clusters under Jaccard-only mode, got %d", len(lexicalOnly))
+	}
+
+	vectorForText := func(text string) []float32 {
+		lower := strings.ToLower(text)
+		switch {
+		case strings.Contains(lower, "central bank"):
+			return []float32{0.96, 0.28, 0}
+		case strings.Contains(lower, "monetary authority"):
+			return []float32{0.94, 0.34, 0}
+		default:
+			return []float32{0, 0, 1.0}
+		}
+	}
+
+	// Mock Ollama /api/embed server.
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/embed" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		vecs := make([][]float32, len(req.Input))
+		for i, s := range req.Input {
+			vecs[i] = vectorForText(s)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": vecs})
+	}))
+	defer ollamaSrv.Close()
+
+	// Mock OpenAI-compatible /v1/embeddings server.
+	openaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/embeddings" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i, s := range req.Input {
+			data[i] = map[string]any{"index": i, "embedding": vectorForText(s)}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer openaiSrv.Close()
+
+	providers := []struct {
+		name     string
+		embedder embed.Embedder
+	}{
+		{"ollama", &embed.OllamaEmbedder{Endpoint: ollamaSrv.URL, Model: "nomic-embed-text", Client: ollamaSrv.Client()}},
+		{"openai", &embed.OpenAIEmbedder{Endpoint: openaiSrv.URL + "/v1", Model: "text-embedding-3-small", APIKey: "k", Client: openaiSrv.Client()}},
+	}
+
+	for _, prov := range providers {
+		t.Run(prov.name, func(t *testing.T) {
+			arts := append([]store.Article(nil), baseArticles...)
+			texts := make([]string, len(arts))
+			for i, a := range arts {
+				texts[i] = embed.ArticleText(a.Title, a.Excerpt, a.FullText)
+			}
+			vecs, err := prov.embedder.Embed(context.Background(), texts)
+			if err != nil {
+				t.Fatalf("%s embed failed: %v", prov.name, err)
+			}
+			for i := range arts {
+				arts[i].Embedding = vecs[i]
+			}
+
+			clusters := ClusterArticlesWithOptions(arts, ClusterOptions{
+				SimilarityThreshold: 0.38,
+				SemanticThreshold:   0.85,
+			})
+			if len(clusters) != 2 {
+				t.Fatalf("expected 2 clusters with cosine clustering, got %d", len(clusters))
+			}
+			if len(clusters[0].Articles) != 2 {
+				t.Fatalf("expected 2 paraphrased articles merged into first cluster, got %d", len(clusters[0].Articles))
+			}
+			if len(clusters[0].Embedding) != 3 {
+				t.Errorf("expected cluster centroid embedding of dim 3, got %v", clusters[0].Embedding)
+			}
+			if len(clusters[1].Articles) != 1 || clusters[1].Articles[0].ID != 3 {
+				t.Errorf("expected unrelated astronomy article isolated in second cluster, got %+v", clusters[1].Articles)
+			}
+		})
+	}
+}
+
+func TestCrossDaySemanticDeduplicationAndUpdate(t *testing.T) {
+	day1 := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	day2 := day1.Add(24 * time.Hour)
+
+	prior := PriorHistory{
+		Stories: []store.PriorStoryRef{{
+			ID:               1,
+			EditionDate:      "2026-11-30",
+			PrimaryTopic:     "Economy",
+			Title:            "Central bank hikes benchmark interest rate by 50 basis points",
+			BriefSummary:     "Policymakers lifted borrowing costs to curb inflation.",
+			ClusterSignature: BuildClusterSignature([]store.Article{{Title: "Central bank hikes benchmark interest rate by 50 basis points"}}),
+			Embedding:        []float32{0.96, 0.28, 0},
+		}},
+	}
+
+	// Single paraphrased Day 2 straggler with zero keyword overlap is suppressed via cosine similarity.
+	straggler := store.Article{
+		ID:             10,
+		CanonicalURL:   "https://late.example/rates",
+		Title:          "Monetary authority lifts lending charge half a percentage point",
+		Excerpt:        "Governors tightened credit conditions yesterday.",
+		ContentHash:    "hash-d2-straggler",
+		MatchedTopics:  []string{"Economy"},
+		RelevanceScore: 4.5,
+		PublishedAt:    day2,
+		Embedding:      []float32{0.95, 0.31, 0},
+	}
+	suppressed := ClusterArticlesCrossDay([]store.Article{straggler}, prior, CrossDayOptions{
+		SimilarityThreshold: 0.38,
+		SemanticThreshold:   0.85,
+		MinUpdateArticles:   2,
+	})
+	if len(suppressed.Clusters) != 0 || suppressed.SkippedPriorStories != 1 {
+		t.Fatalf("expected paraphrased straggler suppressed cross-day, got clusters=%d skipped=%d", len(suppressed.Clusters), suppressed.SkippedPriorStories)
+	}
+
+	// Two paraphrased Day 2 follow-ups resurface as an Update referencing 2026-11-30.
+	followUp2 := store.Article{
+		ID:             11,
+		CanonicalURL:   "https://late2.example/rates",
+		Title:          "Bond markets slide following credit tightening decision",
+		Excerpt:        "Sovereign yields jumped after borrowing costs rose.",
+		ContentHash:    "hash-d2-fu2",
+		MatchedTopics:  []string{"Economy"},
+		RelevanceScore: 4.2,
+		PublishedAt:    day2.Add(time.Hour),
+		Embedding:      []float32{0.94, 0.34, 0},
+	}
+	res := ClusterArticlesCrossDay([]store.Article{straggler, followUp2}, prior, CrossDayOptions{
+		SimilarityThreshold: 0.38,
+		SemanticThreshold:   0.85,
+		MinUpdateArticles:   2,
+	})
+	if len(res.Clusters) != 1 || !res.Clusters[0].IsUpdate || res.Clusters[0].PreviousEditionDate != "2026-11-30" {
+		t.Fatalf("expected 1 cross-day update cluster referencing 2026-11-30, got %+v", res.Clusters)
 	}
 }
