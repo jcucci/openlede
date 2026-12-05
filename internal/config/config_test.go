@@ -294,3 +294,38 @@ embeddings:
 		t.Errorf("expected NaN thresholds normalized to defaults, got dedup=%v topic=%v", cfg.Embeddings.DedupThreshold, cfg.Embeddings.TopicThreshold)
 	}
 }
+
+func TestStorageDriverDefaultsAndOverrides(t *testing.T) {
+	// Zero-config Load("") defaults cleanly to SQLite with no extra settings required.
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load(\"\") failed: %v", err)
+	}
+	if cfg.Storage.Driver != "sqlite" || cfg.Storage.SQLitePath != "data/openlede.db" {
+		t.Fatalf("unexpected default storage config: %+v", cfg.Storage)
+	}
+
+	// Existing YAML without storage.driver preserves sqlite default.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy.yaml")
+	if err := os.WriteFile(path, []byte("storage:\n  sqlite_path: \"/tmp/legacy.db\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load(legacy.yaml) failed: %v", err)
+	}
+	if cfg.Storage.Driver != "sqlite" || cfg.Storage.SQLitePath != "/tmp/legacy.db" {
+		t.Fatalf("expected sqlite default for legacy YAML, got %+v", cfg.Storage)
+	}
+
+	// OPENLEDE_STORAGE_DRIVER overrides and normalizes casing/whitespace.
+	t.Setenv("OPENLEDE_STORAGE_DRIVER", "  SQLite  ")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_STORAGE_DRIVER failed: %v", err)
+	}
+	if cfg.Storage.Driver != "sqlite" {
+		t.Errorf("expected normalized driver \"sqlite\", got %q", cfg.Storage.Driver)
+	}
+}

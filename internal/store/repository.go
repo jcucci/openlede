@@ -1,0 +1,138 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/jcucci/openlede/internal/config"
+)
+
+const (
+	// DriverSQLite is the default, zero-ops local storage backend.
+	DriverSQLite = "sqlite"
+)
+
+// ErrUnsupportedDriver is returned by OpenFromConfig when storage.driver names a backend
+// that is not supported or not yet enabled in this build.
+var ErrUnsupportedDriver = errors.New("unsupported storage driver")
+
+// SourceRepository manages configured news feeds and their fetch health/backoff metadata.
+type SourceRepository interface {
+	GetSource(ctx context.Context, id int64) (*Source, error)
+	ListSources(ctx context.Context, onlyEnabled bool) ([]Source, error)
+	AddSource(ctx context.Context, src Source) (int64, error)
+	ImportSources(ctx context.Context, sources []Source) (ImportSourcesResult, error)
+	SetSourceEnabled(ctx context.Context, id int64, enabled bool) error
+	DeleteSource(ctx context.Context, id int64) error
+	MarkSourceFetched(ctx context.Context, id int64, when time.Time) error
+	RecordSourceFetchSuccess(ctx context.Context, id int64, when time.Time, etag, lastModified string) error
+	RecordSourceFetchError(ctx context.Context, id int64, when time.Time, errMsg string) (int, time.Time, error)
+	ResetSourceBackoff(ctx context.Context, id int64) error
+}
+
+// InterestRepository manages the hierarchical topic tree used to score and group articles.
+type InterestRepository interface {
+	ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error)
+	ListInterestTree(ctx context.Context, onlyEnabled bool) ([]Interest, error)
+	AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64) (int64, error)
+	UpdateInterest(ctx context.Context, id int64, name string, keywords, exclude []string, weight float64) error
+	SetInterestEnabled(ctx context.Context, id int64, enabled bool) (bool, error)
+	DeleteInterest(ctx context.Context, id int64) error
+}
+
+// ArticleRepository manages ingested articles, paywall verdicts, topic scores, and retention pruning.
+type ArticleRepository interface {
+	UpsertArticle(ctx context.Context, a Article) (int64, error)
+	MarkArticlePaywalled(ctx context.Context, canonicalURL string) error
+	UpdateArticleTopics(ctx context.Context, id int64, matchedTopics []string, score float64) error
+	ListRecentFreeArticles(ctx context.Context, since time.Time, minScore float64) ([]Article, error)
+	PruneOldArticles(ctx context.Context, olderThan time.Time) (int64, error)
+}
+
+// BlockedDomainRepository manages custom paywall-blocked domains persisted at runtime.
+type BlockedDomainRepository interface {
+	ListBlockedDomains(ctx context.Context) ([]BlockedDomain, error)
+	HasBlockedDomain(ctx context.Context, rawDomain string) (bool, error)
+	BlockDomainAndMarkArticlesPaywalled(ctx context.Context, rawDomain string) (string, bool, int64, error)
+	RemoveBlockedDomain(ctx context.Context, rawDomain string) (bool, error)
+}
+
+// EmbeddingRepository caches dense vector embeddings for articles and interest nodes.
+type EmbeddingRepository interface {
+	UpsertArticleEmbedding(ctx context.Context, emb ArticleEmbedding) error
+	GetArticleEmbeddings(ctx context.Context, articleIDs []int64, model string) (map[int64]ArticleEmbedding, error)
+	GetArticleEmbeddingsByCanonicalURL(ctx context.Context, urls []string, model string) (map[string]ArticleEmbedding, error)
+	UpsertInterestEmbedding(ctx context.Context, emb InterestEmbedding) error
+	ListInterestEmbeddings(ctx context.Context, model string) (map[int64]InterestEmbedding, error)
+}
+
+// EditionRepository manages daily editions, clustered stories, read/saved state, archive search,
+// and cross-day deduplication history.
+type EditionRepository interface {
+	SaveEdition(ctx context.Context, ed Edition) error
+	ListEditions(ctx context.Context, limit int) ([]Edition, error)
+	GetEdition(ctx context.Context, date string) (*Edition, error)
+	GetLatestEdition(ctx context.Context) (*Edition, error)
+	GetStory(ctx context.Context, id int64) (*Story, error)
+	SetStoryRead(ctx context.Context, id int64, read bool) (bool, error)
+	SetStorySaved(ctx context.Context, id int64, saved bool) (bool, error)
+	SearchStories(ctx context.Context, opts SearchOptions) ([]SearchResult, error)
+	ListPriorPublishedArticleRefs(ctx context.Context, sinceEditionDate string, publishedSince time.Time, beforeEditionDate string) (map[int64]struct{}, map[string]struct{}, error)
+	ListPriorStories(ctx context.Context, sinceEditionDate, beforeEditionDate string) ([]PriorStoryRef, error)
+}
+
+// RuntimeRepository manages config seeding/syncing, scheduler telemetry, and cross-process refresh coordination.
+type RuntimeRepository interface {
+	SeedFromConfig(ctx context.Context, cfg *config.Config) error
+	SyncFromConfig(ctx context.Context, cfg *config.Config) error
+	SetSchedulerState(ctx context.Context, state SchedulerState) error
+	ClearSchedulerState(ctx context.Context) error
+	GetSchedulerState(ctx context.Context) (*SchedulerState, error)
+	SetLastRunStats(ctx context.Context, stats LastRunStats) error
+	GetLastRunStats(ctx context.Context) (*LastRunStats, error)
+	GetRefreshRequest(ctx context.Context) (*RefreshRequest, error)
+	GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error)
+	RequestRefresh(ctx context.Context) (RefreshRequest, bool, error)
+	ClaimRefreshRequest(ctx context.Context) (bool, error)
+	MarkRefreshRunning(ctx context.Context) error
+	ClearRunningRefresh(ctx context.Context) error
+}
+
+// Repository is the storage abstraction used by the ingestion pipeline, web server, and CLI.
+// SQLite (*Store) is the zero-ops default implementation; alternative backends (such as Postgres)
+// implement this interface without coupling higher layers to SQLite.
+type Repository interface {
+	io.Closer
+	SourceRepository
+	InterestRepository
+	ArticleRepository
+	BlockedDomainRepository
+	EmbeddingRepository
+	EditionRepository
+	RuntimeRepository
+}
+
+// Ensure the SQLite *Store satisfies Repository at compile time.
+var _ Repository = (*Store)(nil)
+
+// OpenFromConfig opens the storage backend selected by cfg, defaulting to zero-ops SQLite
+// when cfg.Driver is empty or "sqlite".
+func OpenFromConfig(cfg config.StorageConfig) (Repository, error) {
+	driver := strings.ToLower(strings.TrimSpace(cfg.Driver))
+	switch driver {
+	case "", DriverSQLite:
+		path := strings.TrimSpace(cfg.SQLitePath)
+		if path == "" {
+			path = config.Default().Storage.SQLitePath
+		}
+		return Open(path)
+	case "postgres", "postgresql":
+		return nil, fmt.Errorf("%w %q: Postgres backend is planned (see docs/adr/0001-multi-user-and-postgres-storage.md); use driver \"sqlite\" (default)", ErrUnsupportedDriver, driver)
+	default:
+		return nil, fmt.Errorf("%w %q (supported: %q)", ErrUnsupportedDriver, driver, DriverSQLite)
+	}
+}

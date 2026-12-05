@@ -1747,3 +1747,190 @@ func TestWebAddAndRetryNonRSSSourceAdapter(t *testing.T) {
 		t.Errorf("expected 400 SSRF error for loopback non-RSS source, got %d (%q)", ssrfRec.Code, ssrfRec.Body.String())
 	}
 }
+
+// memoryWebRepo is a minimal non-SQLite store.Repository proving web.Server
+// depends solely on store.Repository rather than concrete *store.Store.
+type memoryWebRepo struct {
+	store.Repository // nil embed; panics if an unexpected method is called
+
+	edition       *store.Edition
+	sources       []store.Source
+	interests     []store.Interest
+	runtimeStatus store.RuntimeStatus
+	refreshQueued bool
+	readMarked    bool
+	savedMarked   bool
+}
+
+func (m *memoryWebRepo) Close() error { return nil }
+func (m *memoryWebRepo) GetRuntimeStatus(context.Context) (store.RuntimeStatus, error) {
+	return m.runtimeStatus, nil
+}
+func (m *memoryWebRepo) GetSchedulerState(context.Context) (*store.SchedulerState, error) {
+	return m.runtimeStatus.Scheduler, nil
+}
+func (m *memoryWebRepo) GetLatestEdition(context.Context) (*store.Edition, error) {
+	return m.edition, nil
+}
+func (m *memoryWebRepo) GetEdition(_ context.Context, date string) (*store.Edition, error) {
+	if m.edition != nil && m.edition.Date == date {
+		return m.edition, nil
+	}
+	return nil, nil
+}
+func (m *memoryWebRepo) ListEditions(context.Context, int) ([]store.Edition, error) {
+	if m.edition == nil {
+		return nil, nil
+	}
+	return []store.Edition{*m.edition}, nil
+}
+func (m *memoryWebRepo) GetStory(_ context.Context, id int64) (*store.Story, error) {
+	if m.edition == nil {
+		return nil, nil
+	}
+	for i := range m.edition.Stories {
+		if m.edition.Stories[i].ID == id {
+			cp := m.edition.Stories[i]
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+func (m *memoryWebRepo) SetStoryRead(_ context.Context, id int64, read bool) (bool, error) {
+	if m.edition == nil {
+		return false, nil
+	}
+	for i := range m.edition.Stories {
+		if m.edition.Stories[i].ID == id {
+			if read {
+				now := time.Now().UTC()
+				m.edition.Stories[i].ReadAt = &now
+			} else {
+				m.edition.Stories[i].ReadAt = nil
+			}
+			m.readMarked = read
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func (m *memoryWebRepo) SetStorySaved(_ context.Context, id int64, saved bool) (bool, error) {
+	if m.edition == nil {
+		return false, nil
+	}
+	for i := range m.edition.Stories {
+		if m.edition.Stories[i].ID == id {
+			m.edition.Stories[i].Saved = saved
+			m.savedMarked = saved
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func (m *memoryWebRepo) ListBlockedDomains(context.Context) ([]store.BlockedDomain, error) {
+	return nil, nil
+}
+func (m *memoryWebRepo) ListSources(context.Context, bool) ([]store.Source, error) {
+	return m.sources, nil
+}
+func (m *memoryWebRepo) ListInterestsFlat(context.Context, bool) ([]store.Interest, error) {
+	return m.interests, nil
+}
+func (m *memoryWebRepo) RequestRefresh(context.Context) (store.RefreshRequest, bool, error) {
+	m.refreshQueued = true
+	return store.RefreshRequest{State: store.RefreshStatePending, RequestedAt: time.Now().UTC()}, true, nil
+}
+
+func TestServerServesWithNonSQLiteRepository(t *testing.T) {
+	now := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)
+	repo := &memoryWebRepo{
+		edition: &store.Edition{
+			Date:         "2026-06-15",
+			GeneratedAt:  now,
+			StoryCount:   1,
+			ArticleCount: 1,
+			IntroNote:    "Curated 1 story from memory.",
+			Stories: []store.Story{
+				{
+					ID:              42,
+					EditionDate:     "2026-06-15",
+					PrimaryTopic:    "Technology",
+					Title:           "Storage Abstraction Enables Future Postgres Backend",
+					BriefSummary:    "Web UI works seamlessly against any store.Repository implementation.",
+					DetailedSummary: "Web UI works seamlessly against any store.Repository implementation while keeping SQLite zero-ops.",
+					Provider:        "extractive",
+				},
+			},
+		},
+		sources:   []store.Source{{ID: 1, Name: "Memory Feed", URL: "https://example.org/rss.xml", Kind: "rss", Enabled: true}},
+		interests: []store.Interest{{ID: 1, Name: "Technology", Path: "Technology", Keywords: []string{"postgres"}, Weight: 1.0, Enabled: true}},
+		runtimeStatus: store.RuntimeStatus{
+			Scheduler: &store.SchedulerState{Mode: "interval", Spec: "6h", Timezone: "UTC", NextRunAt: now.Add(6 * time.Hour)},
+		},
+	}
+
+	srv, err := NewServer("OpenLede Memory", repo, nil, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("NewServer(memoryWebRepo): %v", err)
+	}
+	srv.nowFunc = func() time.Time { return now }
+	h := srv.Handler()
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/", "Storage Abstraction Enables Future Postgres Backend"},
+		{"/editions/2026-06-15", "Curated 1 story from memory."},
+		{"/stories/42", "Web UI works seamlessly against any store.Repository implementation"},
+		{"/sources", "Memory Feed"},
+		{"/interests", "Technology"},
+		{"/healthz", `"status":"ok"`},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d", tc.path, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), tc.want) {
+			t.Errorf("GET %s body missing %q", tc.path, tc.want)
+		}
+	}
+
+	// State-changing endpoints work with zero auth friction in single-user mode.
+	readReq := httptest.NewRequest(http.MethodPost, "/stories/42/read", strings.NewReader("read=1"))
+	readReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	readReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	readRec := httptest.NewRecorder()
+	h.ServeHTTP(readRec, readReq)
+	if readRec.Code != http.StatusSeeOther || !repo.readMarked {
+		t.Fatalf("POST /stories/42/read got %d, readMarked=%v", readRec.Code, repo.readMarked)
+	}
+
+	saveReq := httptest.NewRequest(http.MethodPost, "/stories/42/save", strings.NewReader("saved=1"))
+	saveReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	saveReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	saveRec := httptest.NewRecorder()
+	h.ServeHTTP(saveRec, saveReq)
+	if saveRec.Code != http.StatusSeeOther || !repo.savedMarked {
+		t.Fatalf("POST /stories/42/save got %d, savedMarked=%v", saveRec.Code, repo.savedMarked)
+	}
+
+	ingestReq := httptest.NewRequest(http.MethodPost, "/ingest", nil)
+	ingestReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	ingestRec := httptest.NewRecorder()
+	h.ServeHTTP(ingestRec, ingestReq)
+	if ingestRec.Code != http.StatusSeeOther || !repo.refreshQueued {
+		t.Fatalf("POST /ingest got %d, refreshQueued=%v", ingestRec.Code, repo.refreshQueued)
+	}
+
+	// Typed nil *store.Store normalizes to untyped nil so nil checks remain safe.
+	var nilStore *store.Store
+	nilSrv, err := NewServer("OpenLede Nil", nilStore, nil, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("NewServer(nilStore): %v", err)
+	}
+	if nilSrv.Store != nil {
+		t.Errorf("expected NewServer with typed nil *store.Store to normalize Store to nil")
+	}
+}

@@ -2286,3 +2286,180 @@ func (shortResponseEmbedder) Name() string { return "custom:short" }
 func (shortResponseEmbedder) Embed(_ context.Context, _ []string) ([][]float32, error) {
 	return nil, nil // intentionally shorter than len(texts) without returning an error
 }
+
+// memoryPipelineRepo is a minimal non-SQLite store.Repository proving pipeline.Pipeline
+// has zero runtime dependency on concrete *store.Store.
+type memoryPipelineRepo struct {
+	store.Repository // nil embed; panics if an unexpected method is called
+
+	sources           []store.Source
+	interests         []store.Interest
+	articles          map[string]store.Article
+	nextArticleID     int64
+	editions          map[string]store.Edition
+	lastRun           *store.LastRunStats
+	markRunningCalls  int
+	clearRunningCalls int
+	fetchSuccessCalls int
+	pruneCalls        int
+}
+
+func newMemoryPipelineRepo(sources []store.Source, interests []store.Interest) *memoryPipelineRepo {
+	return &memoryPipelineRepo{
+		sources:   sources,
+		interests: interests,
+		articles:  make(map[string]store.Article),
+		editions:  make(map[string]store.Edition),
+	}
+}
+
+func (m *memoryPipelineRepo) Close() error { return nil }
+func (m *memoryPipelineRepo) MarkRefreshRunning(context.Context) error {
+	m.markRunningCalls++
+	return nil
+}
+func (m *memoryPipelineRepo) ClearRunningRefresh(context.Context) error {
+	m.clearRunningCalls++
+	return nil
+}
+func (m *memoryPipelineRepo) SetLastRunStats(_ context.Context, stats store.LastRunStats) error {
+	cp := stats
+	m.lastRun = &cp
+	return nil
+}
+func (m *memoryPipelineRepo) ListSources(_ context.Context, onlyEnabled bool) ([]store.Source, error) {
+	var out []store.Source
+	for _, s := range m.sources {
+		if onlyEnabled && !s.Enabled {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+func (m *memoryPipelineRepo) ListInterestTree(context.Context, bool) ([]store.Interest, error) {
+	return m.interests, nil
+}
+func (m *memoryPipelineRepo) ListBlockedDomains(context.Context) ([]store.BlockedDomain, error) {
+	return nil, nil
+}
+func (m *memoryPipelineRepo) RecordSourceFetchSuccess(_ context.Context, _ int64, _ time.Time, _, _ string) error {
+	m.fetchSuccessCalls++
+	return nil
+}
+func (m *memoryPipelineRepo) RecordSourceFetchError(_ context.Context, _ int64, when time.Time, _ string) (int, time.Time, error) {
+	return 1, when.Add(time.Hour), nil
+}
+func (m *memoryPipelineRepo) MarkArticlePaywalled(context.Context, string) error { return nil }
+func (m *memoryPipelineRepo) UpsertArticle(_ context.Context, a store.Article) (int64, error) {
+	if existing, ok := m.articles[a.CanonicalURL]; ok {
+		a.ID = existing.ID
+		m.articles[a.CanonicalURL] = a
+		return a.ID, nil
+	}
+	m.nextArticleID++
+	a.ID = m.nextArticleID
+	m.articles[a.CanonicalURL] = a
+	return a.ID, nil
+}
+func (m *memoryPipelineRepo) ListRecentFreeArticles(_ context.Context, _ time.Time, _ float64) ([]store.Article, error) {
+	out := make([]store.Article, 0, len(m.articles))
+	for _, a := range m.articles {
+		if a.PaywallStatus == "free" {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+func (m *memoryPipelineRepo) UpdateArticleTopics(_ context.Context, id int64, matched []string, score float64) error {
+	for k, a := range m.articles {
+		if a.ID == id {
+			a.MatchedTopics = matched
+			a.RelevanceScore = score
+			m.articles[k] = a
+		}
+	}
+	return nil
+}
+func (m *memoryPipelineRepo) ListPriorPublishedArticleRefs(context.Context, string, time.Time, string) (map[int64]struct{}, map[string]struct{}, error) {
+	return map[int64]struct{}{}, map[string]struct{}{}, nil
+}
+func (m *memoryPipelineRepo) ListPriorStories(context.Context, string, string) ([]store.PriorStoryRef, error) {
+	return nil, nil
+}
+func (m *memoryPipelineRepo) GetEdition(_ context.Context, date string) (*store.Edition, error) {
+	ed, ok := m.editions[date]
+	if !ok {
+		return nil, nil
+	}
+	cp := ed
+	return &cp, nil
+}
+func (m *memoryPipelineRepo) SaveEdition(_ context.Context, ed store.Edition) error {
+	m.editions[ed.Date] = ed
+	return nil
+}
+func (m *memoryPipelineRepo) PruneOldArticles(context.Context, time.Time) (int64, error) {
+	m.pruneCalls++
+	return 0, nil
+}
+
+func TestPipelineRunsWithNonSQLiteRepository(t *testing.T) {
+	now := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Repo Test Feed</title>
+<item>
+  <title>Postgres and SQLite share clean Go repository boundary</title>
+  <link>%s/article-1</link>
+  <description>A clean Go repository interface decouples ingestion pipelines from SQLite.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, now.Add(-1*time.Hour).Format(time.RFC1123Z))
+		case "/article-1":
+			fmt.Fprint(w, `<html><body><article><p>A clean Go repository interface lets OpenLede support both zero-ops SQLite and optional Postgres backends.</p></article></body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	repo := newMemoryPipelineRepo(
+		[]store.Source{{ID: 1, Name: "Repo Test Feed", URL: srv.URL + "/feed.xml", Kind: "rss", Enabled: true}},
+		[]store.Interest{{ID: 1, Name: "Storage", Path: "Storage", Keywords: []string{"postgres", "sqlite", "repository"}, Weight: 1.5, Enabled: true}},
+	)
+
+	cfg := config.Default()
+	pipe := pipeline.New(cfg, repo)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+
+	stats, err := pipe.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce against non-SQLite repository failed: %v", err)
+	}
+	if stats.StoriesBuilt != 1 || stats.ArticlesIngest != 1 || stats.SourcesFetched != 1 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if repo.markRunningCalls != 1 || repo.clearRunningCalls != 1 || repo.fetchSuccessCalls != 1 || repo.pruneCalls != 1 {
+		t.Errorf("unexpected repo lifecycle calls: mark=%d clear=%d fetchSuccess=%d prune=%d",
+			repo.markRunningCalls, repo.clearRunningCalls, repo.fetchSuccessCalls, repo.pruneCalls)
+	}
+	if repo.lastRun == nil || repo.lastRun.StoriesBuilt != 1 {
+		t.Errorf("expected persisted LastRunStats in non-SQLite repo, got %+v", repo.lastRun)
+	}
+	ed, ok := repo.editions["2026-06-15"]
+	if !ok || len(ed.Stories) != 1 || ed.Stories[0].PrimaryTopic != "Storage" {
+		t.Fatalf("expected saved edition in non-SQLite repo, got %+v", ed)
+	}
+
+	// Typed nil *store.Store normalizes to untyped nil so nil checks remain safe.
+	var nilStore *store.Store
+	if p := pipeline.New(cfg, nilStore); p.Store != nil {
+		t.Errorf("expected pipeline.New with typed nil *store.Store to normalize Store to nil")
+	}
+}

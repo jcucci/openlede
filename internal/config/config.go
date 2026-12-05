@@ -33,6 +33,8 @@ type ServerConfig struct {
 }
 
 type StorageConfig struct {
+	// Driver selects the storage backend ("sqlite" by default; empty defaults to "sqlite").
+	Driver     string `yaml:"driver,omitempty"`
 	SQLitePath string `yaml:"sqlite_path"`
 }
 
@@ -186,6 +188,7 @@ func Default() *Config {
 			Title: "OpenLede Daily",
 		},
 		Storage: StorageConfig{
+			Driver:     "sqlite",
 			SQLitePath: "data/openlede.db",
 		},
 		Schedule: ScheduleConfig{
@@ -288,6 +291,9 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("OPENLEDE_TITLE")); v != "" {
 		cfg.Server.Title = v
 	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_STORAGE_DRIVER")); v != "" {
+		cfg.Storage.Driver = v
+	}
 	if v := os.Getenv("OPENLEDE_DB"); v != "" {
 		cfg.Storage.SQLitePath = v
 	}
@@ -341,6 +347,11 @@ func normalizeConfig(cfg *Config) {
 	}
 	if cfg.Server.Title == "" {
 		cfg.Server.Title = "OpenLede Daily"
+	}
+	if strings.TrimSpace(cfg.Storage.Driver) == "" {
+		cfg.Storage.Driver = "sqlite"
+	} else {
+		cfg.Storage.Driver = strings.ToLower(strings.TrimSpace(cfg.Storage.Driver))
 	}
 	if cfg.Storage.SQLitePath == "" {
 		cfg.Storage.SQLitePath = "data/openlede.db"

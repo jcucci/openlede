@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -44,11 +45,11 @@ type RunStats struct {
 // Pipeline coordinates fetching, paywall/license filtering, topic matching, dedup, and summarization.
 type Pipeline struct {
 	Cfg        *config.Config
-	Store      *store.Store
+	Store      store.Repository
 	Fetcher    *ingest.Fetcher
 	Detector   *paywall.Detector
 	Summarizer summarize.Summarizer
-	Embedder   embed.Embedder // optional; nil when embeddings are disabled
+	Embedder   embed.Embedder   // optional; nil when embeddings are disabled
 	Now        func() time.Time // optional clock override; defaults to time.Now
 
 	mu sync.Mutex
@@ -61,15 +62,25 @@ func (p *Pipeline) now() time.Time {
 	return time.Now()
 }
 
-func New(cfg *config.Config, st *store.Store) *Pipeline {
+func New(cfg *config.Config, st store.Repository) *Pipeline {
 	return &Pipeline{
 		Cfg:        cfg,
-		Store:      st,
+		Store:      normalizeRepository(st),
 		Fetcher:    ingest.NewFetcher(cfg.Ingest.UserAgent, time.Duration(cfg.Ingest.TimeoutSeconds)*time.Second),
 		Detector:   paywall.NewDetector(cfg.Paywall.EffectiveBlockedDomains(), cfg.Paywall.AllowedCopyLicenses),
 		Summarizer: summarize.New(cfg.Summarizer),
 		Embedder:   embed.New(cfg.Embeddings),
 	}
+}
+
+func normalizeRepository(r store.Repository) store.Repository {
+	if r == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(r); v.Kind() == reflect.Ptr && v.IsNil() {
+		return nil
+	}
+	return r
 }
 
 // RunOnce executes a full ingest -> filter -> rescore -> cluster -> summarize cycle for today's daily edition.
@@ -329,7 +340,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		}
 	}
 
-	// Step 3: persist results sequentially into SQLite.
+	// Step 3: persist results sequentially into storage.
 	sourceUpsertFailed := make(map[int64]bool)
 	for i, a := range analyzed {
 		if ctx.Err() != nil {
@@ -588,7 +599,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		return stats, fmt.Errorf("save edition: %w", err)
 	}
 
-	// Prune old unreferenced articles (> 30 days) to keep SQLite compact.
+	// Prune old unreferenced articles (> 30 days) to keep storage compact.
 	if _, err := p.Store.PruneOldArticles(ctx, now.UTC().Add(-30*24*time.Hour)); err != nil {
 		log.Printf("prune old articles: %v", err)
 	}
