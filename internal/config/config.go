@@ -3,7 +3,9 @@ package config
 import (
 	"fmt"
 	"log"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -19,6 +21,7 @@ type Config struct {
 	Ingest     IngestConfig     `yaml:"ingest"`
 	Paywall    PaywallConfig    `yaml:"paywall"`
 	Summarizer SummarizerConfig `yaml:"summarizer"`
+	Embeddings EmbeddingsConfig `yaml:"embeddings"`
 	Edition    EditionConfig    `yaml:"edition"`
 	Sources    []SourceConfig   `yaml:"sources"`
 	Interests  []InterestConfig `yaml:"interests"`
@@ -129,6 +132,23 @@ type SummarizerConfig struct {
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
+type EmbeddingsConfig struct {
+	// Enabled turns on optional embedding-based semantic deduplication and topic matching.
+	// Disabled by default so zero-LLM offline mode remains unchanged.
+	Enabled bool `yaml:"enabled"`
+	// Provider: "ollama" (/api/embed) or "openai" (OpenAI-compatible /v1/embeddings).
+	Provider string `yaml:"provider"`
+	// Endpoint and Model default per provider inside embed.New() when empty.
+	Endpoint       string `yaml:"endpoint"`
+	Model          string `yaml:"model"`
+	APIKeyEnv      string `yaml:"api_key_env"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	// DedupThreshold is the minimum cosine similarity (0, 1] to cluster two articles as the same story.
+	DedupThreshold float64 `yaml:"dedup_threshold"`
+	// TopicThreshold is the minimum cosine similarity (0, 1] for semantic interest matching.
+	TopicThreshold float64 `yaml:"topic_threshold"`
+}
+
 type EditionConfig struct {
 	MaxStoriesPerDay     int     `yaml:"max_stories_per_day"`
 	MinRelevanceScore    float64 `yaml:"min_relevance_score"`
@@ -216,6 +236,13 @@ func Default() *Config {
 			APIKeyEnv:       "OPENLEDE_AI_API_KEY",
 			TimeoutSeconds:  45,
 		},
+		Embeddings: EmbeddingsConfig{
+			Enabled:        false,
+			APIKeyEnv:      "OPENLEDE_EMBED_API_KEY",
+			TimeoutSeconds: 30,
+			DedupThreshold: 0.82,
+			TopicThreshold: 0.62,
+		},
 		Edition: EditionConfig{
 			MaxStoriesPerDay:     25,
 			MinRelevanceScore:    1.0,
@@ -279,6 +306,33 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("OPENLEDE_AI_MODEL"); v != "" {
 		cfg.Summarizer.Model = v
 	}
+	embedEnabledSet := false
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_EMBED_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Embeddings.Enabled = b
+			embedEnabledSet = true
+		} else {
+			log.Printf("warning: invalid OPENLEDE_EMBED_ENABLED %q (%v); ignoring", v, err)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_EMBED_PROVIDER")); v != "" {
+		switch strings.ToLower(v) {
+		case "none", "off", "disabled":
+			cfg.Embeddings.Provider = "none"
+			cfg.Embeddings.Enabled = false
+		default:
+			cfg.Embeddings.Provider = v
+			if !embedEnabledSet {
+				cfg.Embeddings.Enabled = true
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_EMBED_ENDPOINT")); v != "" {
+		cfg.Embeddings.Endpoint = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_EMBED_MODEL")); v != "" {
+		cfg.Embeddings.Model = v
+	}
 }
 
 func normalizeConfig(cfg *Config) {
@@ -311,6 +365,18 @@ func normalizeConfig(cfg *Config) {
 	}
 	if cfg.Summarizer.TimeoutSeconds <= 0 {
 		cfg.Summarizer.TimeoutSeconds = 45
+	}
+	if cfg.Embeddings.APIKeyEnv == "" {
+		cfg.Embeddings.APIKeyEnv = "OPENLEDE_EMBED_API_KEY"
+	}
+	if cfg.Embeddings.TimeoutSeconds <= 0 {
+		cfg.Embeddings.TimeoutSeconds = 30
+	}
+	if math.IsNaN(cfg.Embeddings.DedupThreshold) || cfg.Embeddings.DedupThreshold <= 0 || cfg.Embeddings.DedupThreshold > 1 {
+		cfg.Embeddings.DedupThreshold = 0.82
+	}
+	if math.IsNaN(cfg.Embeddings.TopicThreshold) || cfg.Embeddings.TopicThreshold <= 0 || cfg.Embeddings.TopicThreshold > 1 {
+		cfg.Embeddings.TopicThreshold = 0.62
 	}
 	if cfg.Edition.MaxStoriesPerDay <= 0 {
 		cfg.Edition.MaxStoriesPerDay = 25

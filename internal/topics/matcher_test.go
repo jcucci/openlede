@@ -1,6 +1,7 @@
 package topics
 
 import (
+	"math"
 	"testing"
 
 	"github.com/jcucci/openlede/internal/store"
@@ -155,5 +156,126 @@ func TestDisabledParentSuppressesChildMatching(t *testing.T) {
 	bodyVetoed := Match("All Blacks name squad", "Championship coverage mentions NRL.", middlePaused)
 	if bodyVetoed.PrimaryTopic != "" || bodyVetoed.Score != 0 {
 		t.Errorf("expected disabled descendant not to rescue parent body exclusion, got %+v", bodyVetoed)
+	}
+}
+
+func TestMatchWithEmbeddingsSupplementsKeywordsAndHonorsExclusions(t *testing.T) {
+	tree := []store.Interest{
+		{
+			Name:     "Sports",
+			Path:     "Sports",
+			Keywords: []string{"championship"},
+			Weight:   1.0,
+			Enabled:  true,
+			Children: []store.Interest{
+				{
+					Name:     "Rugby",
+					Path:     "Sports > Rugby",
+					Keywords: []string{"rugby"},
+					Exclude:  []string{"nrl", "rugby league"},
+					Weight:   1.4,
+					Enabled:  true,
+					Children: []store.Interest{
+						{
+							Name:     "NZ All Blacks",
+							Path:     "Sports > Rugby > NZ All Blacks",
+							Keywords: []string{"all blacks", "eden park"},
+							Weight:   2.0,
+							Enabled:  true,
+						},
+					},
+				},
+			},
+		},
+		{
+			Name:     "Technology",
+			Path:     "Technology",
+			Keywords: []string{"linux", "kernel"},
+			Weight:   1.0,
+			Enabled:  true,
+		},
+		{
+			Name:     "Paused",
+			Path:     "Paused",
+			Keywords: []string{"space"},
+			Weight:   2.0,
+			Enabled:  false,
+		},
+	}
+
+	intVecs := map[string][]float32{
+		"Sports":                         {0.8, 0.2, 0, 0},
+		"Sports > Rugby":                 {0.9, 0.1, 0, 0},
+		"Sports > Rugby > NZ All Blacks": {1.0, 0, 0, 0},
+		"Technology":                     {0, 0, 1.0, 0},
+		"Paused":                         {0, 0, 0, 1.0},
+	}
+
+	// 1. Article omits all exact keywords ("New Zealand squad prepares for Auckland match"),
+	// so keyword-only Match returns 0, while semantic matching finds the deepest specific child.
+	title := "New Zealand national squad prepares for Auckland test"
+	body := "Coaches finalized the starting fifteen ahead of Saturday night."
+	if kw := Match(title, body, tree); kw.Score != 0 {
+		t.Fatalf("expected keyword-only Match to miss, got %+v", kw)
+	}
+	semRes := MatchWithEmbeddings(title, body, tree, &SemanticOptions{
+		ArticleEmbedding:   []float32{0.98, 0.05, 0, 0},
+		InterestEmbeddings: intVecs,
+		Threshold:          0.65,
+	})
+	if semRes.PrimaryTopic != "Sports > Rugby > NZ All Blacks" {
+		t.Fatalf("expected semantic match to pick deepest specific child, got %+v", semRes)
+	}
+	if semRes.Score < 1.0 {
+		t.Errorf("expected semantic match score >= 1.0, got %v", semRes.Score)
+	}
+
+	// 2. Semantic score supplements keyword score when both agree.
+	kwOnly := Match("Linux 6.20 released", "New kernel scheduler improvements.", tree)
+	both := MatchWithEmbeddings("Linux 6.20 released", "New kernel scheduler improvements.", tree, &SemanticOptions{
+		ArticleEmbedding:   []float32{0, 0, 0.95, 0},
+		InterestEmbeddings: intVecs,
+		Threshold:          0.65,
+	})
+	if both.Score <= kwOnly.Score {
+		t.Errorf("expected semantic similarity to boost keyword score (%v <= %v)", both.Score, kwOnly.Score)
+	}
+
+	// 3. Exclusions still veto semantically similar branches.
+	vetoed := MatchWithEmbeddings("NRL finals preview", "Auckland derby excitement builds.", tree, &SemanticOptions{
+		ArticleEmbedding:   []float32{1.0, 0, 0, 0},
+		InterestEmbeddings: intVecs,
+		Threshold:          0.65,
+	})
+	if vetoed.PrimaryTopic == "Sports > Rugby" || vetoed.PrimaryTopic == "Sports > Rugby > NZ All Blacks" {
+		t.Errorf("expected exclusion to veto semantic match on Rugby branch, got %+v", vetoed)
+	}
+
+	// 4. Disabled nodes never match semantically, and below-threshold vectors do not match.
+	paused := MatchWithEmbeddings("Orbital launch update", "Rocket reaches orbit.", tree, &SemanticOptions{
+		ArticleEmbedding:   []float32{0, 0, 0, 1.0},
+		InterestEmbeddings: intVecs,
+		Threshold:          0.65,
+	})
+	if paused.Score != 0 {
+		t.Errorf("expected disabled interest not to match semantically, got %+v", paused)
+	}
+	below := MatchWithEmbeddings("Local bake sale", "Community event downtown.", tree, &SemanticOptions{
+		ArticleEmbedding:   []float32{0.3, 0.3, 0.3, 0.3},
+		InterestEmbeddings: intVecs,
+		Threshold:          0.80,
+	})
+	if below.Score != 0 {
+		t.Errorf("expected below-threshold vector not to match, got %+v", below)
+	}
+
+	// 5. NaN threshold falls back cleanly to default instead of silently disabling semantic matching.
+	nanRes := MatchWithEmbeddings(title, body, tree, &SemanticOptions{
+		ArticleEmbedding:   []float32{0.98, 0.05, 0, 0},
+		InterestEmbeddings: intVecs,
+		Threshold:          math.NaN(),
+	})
+	if nanRes.PrimaryTopic != "Sports > Rugby > NZ All Blacks" {
+		t.Errorf("expected NaN threshold to fall back to default semantic threshold, got %+v", nanRes)
 	}
 }

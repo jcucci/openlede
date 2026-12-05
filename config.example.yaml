@@ -54,6 +54,22 @@ summarizer:
   api_key_env: "OPENLEDE_AI_API_KEY"
   timeout_seconds: 45
 
+embeddings:
+  # Optional semantic deduplication and topic matching using vector embeddings.
+  # Disabled by default so zero-LLM offline mode remains unchanged.
+  enabled: false
+  # Options: "ollama" (/api/embed) or "openai" (OpenAI-compatible /v1/embeddings)
+  # provider: "ollama"
+  # endpoint & model automatically pick provider defaults when omitted:
+  #   ollama -> http://127.0.0.1:11434 / nomic-embed-text
+  #   openai -> https://api.openai.com/v1 / text-embedding-3-small (set OPENLEDE_EMBED_API_KEY or OPENLEDE_AI_API_KEY)
+  # endpoint: ""
+  # model: ""
+  api_key_env: "OPENLEDE_EMBED_API_KEY"
+  timeout_seconds: 30
+  dedup_threshold: 0.82
+  topic_threshold: 0.62
+
 edition:
   max_stories_per_day: 25
   min_relevance_score: 1.0

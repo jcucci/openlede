@@ -2,6 +2,7 @@ package pipeline_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1905,4 +1906,383 @@ func TestPipelineIngestsNonRSSSourceAdaptersAndConditional304(t *testing.T) {
 	if stats2.SourcesFetched != 5 || stats2.SourcesFailed != 0 || stats2.SourcesNotModified != 2 {
 		t.Fatalf("pass 2 expected 5 fetched, 0 failed, 2 not modified, got %+v", stats2)
 	}
+}
+
+func TestPipelineSemanticTopicMatchingClusteringCachingAndFallback(t *testing.T) {
+	ctx := context.Background()
+	day1 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	day2 := day1.Add(24 * time.Hour)
+
+	var feed1Body, feed2Body string
+	var feedSrv *httptest.Server
+	feedSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed1.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, feed1Body)
+		case "/feed2.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprint(w, feed2Body)
+		case "/nz-win-1":
+			fmt.Fprint(w, `<html><body><article><p>New Zealand national squad edged the visiting side in Auckland with a late kick in front of a packed crowd.</p></article></body></html>`)
+		case "/nz-win-2":
+			fmt.Fprint(w, `<html><body><article><p>Southern hemisphere hosts celebrated a narrow three-point triumph after strong defensive play in the closing minutes.</p></article></body></html>`)
+		case "/library":
+			fmt.Fprint(w, `<html><body><article><p>Municipal planners opened a quiet neighborhood reading room with community study desks.</p></article></body></html>`)
+		case "/day2-recap":
+			fmt.Fprint(w, `<html><body><article><p>Coaches praised the Auckland stadium atmosphere following the narrow weekend victory over the visitors.</p></article></body></html>`)
+		case "/keyword-rugby":
+			fmt.Fprint(w, `<html><body><article><p>All Blacks confirm squad list for upcoming Eden Park rugby fixture.</p></article></body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer feedSrv.Close()
+
+	// Articles intentionally omit exact keywords ("all blacks", "rugby", "eden park", "championship")
+	// and use completely distinct phrasing so lexical matching & Jaccard clustering alone miss them.
+	day1Pub := day1.Add(-1 * time.Hour).Format(time.RFC1123Z)
+	feed1Body = fmt.Sprintf(`<?xml version="1.0"?><rss version="2.0"><channel><title>Feed One</title>
+<item>
+  <title>New Zealand national side edges visiting squad in Auckland</title>
+  <link>%s/nz-win-1</link>
+  <description>Late kick decides intense Saturday contest in Auckland.</description>
+  <pubDate>%s</pubDate>
+</item>
+<item>
+  <title>City council opens neighborhood library branch</title>
+  <link>%s/library</link>
+  <description>New public reading room welcomes local residents.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, feedSrv.URL, day1Pub, feedSrv.URL, day1Pub)
+
+	feed2Body = fmt.Sprintf(`<?xml version="1.0"?><rss version="2.0"><channel><title>Feed Two</title>
+<item>
+  <title>Southern hemisphere hosts celebrate narrow three-point triumph</title>
+  <link>%s/nz-win-2</link>
+  <description>Strong defensive finish seals dramatic evening victory.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, feedSrv.URL, day1Pub)
+
+	vectorFor := func(text string) []float32 {
+		lower := strings.ToLower(text)
+		switch {
+		case strings.Contains(lower, "nz all blacks") || strings.Contains(lower, "new zealand national") || strings.Contains(lower, "southern hemisphere hosts") || strings.Contains(lower, "auckland stadium atmosphere"):
+			return []float32{0.97, 0.24, 0}
+		case strings.Contains(lower, "sports > rugby"):
+			return []float32{0.88, 0.47, 0}
+		case strings.Contains(lower, "sports"):
+			return []float32{0.75, 0.66, 0}
+		default:
+			return []float32{0, 0, 1.0}
+		}
+	}
+
+	var ollamaCalls atomic.Int32
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/embed" {
+			http.NotFound(w, r)
+			return
+		}
+		ollamaCalls.Add(1)
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		vecs := make([][]float32, len(req.Input))
+		for i, txt := range req.Input {
+			vecs[i] = vectorFor(txt)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": req.Model, "embeddings": vecs})
+	}))
+	defer ollamaSrv.Close()
+
+	makeBaseConfig := func() *config.Config {
+		cfg := config.Default()
+		cfg.Storage.SQLitePath = ":memory:"
+		cfg.Sources = []config.SourceConfig{
+			{Name: "Feed One", URL: feedSrv.URL + "/feed1.xml"},
+			{Name: "Feed Two", URL: feedSrv.URL + "/feed2.xml"},
+		}
+		cfg.Interests = []config.InterestConfig{
+			{
+				Name:     "Sports",
+				Keywords: []string{"championship"},
+				Weight:   1.0,
+				Children: []config.InterestConfig{
+					{
+						Name:     "Rugby",
+						Keywords: []string{"rugby"},
+						Weight:   1.4,
+						Children: []config.InterestConfig{
+							{
+								Name:     "NZ All Blacks",
+								Keywords: []string{"all blacks", "eden park"},
+								Weight:   2.0,
+							},
+						},
+					},
+				},
+			},
+		}
+		return cfg
+	}
+
+	// 1. Ollama embeddings enabled: semantic topic match + cosine clustering + SQLite cache reuse + cross-day dedup.
+	t.Run("ollama semantic matching clustering caching and cross-day dedup", func(t *testing.T) {
+		cfg := makeBaseConfig()
+		cfg.Embeddings.Enabled = true
+		cfg.Embeddings.Provider = "ollama"
+		cfg.Embeddings.Endpoint = ollamaSrv.URL
+		cfg.Embeddings.Model = "nomic-embed-text"
+		cfg.Embeddings.DedupThreshold = 0.85
+		cfg.Embeddings.TopicThreshold = 0.70
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.SeedFromConfig(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		currentTime := day1
+		pipe := pipeline.New(cfg, st)
+		pipe.Fetcher.AllowPrivateNetworks = true
+		pipe.Now = func() time.Time { return currentTime }
+
+		ollamaCalls.Store(0)
+		stats1, err := pipe.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("Day 1 RunOnce: %v", err)
+		}
+		if stats1.ArticlesIngest != 2 {
+			t.Fatalf("expected 2 semantically matched articles ingested (library excluded), got %d", stats1.ArticlesIngest)
+		}
+		if stats1.StoriesBuilt != 1 {
+			t.Fatalf("expected 2 paraphrased articles to cluster into 1 story via cosine similarity, got %d", stats1.StoriesBuilt)
+		}
+		ed1, err := st.GetEdition(ctx, "2026-12-01")
+		if err != nil || ed1 == nil || len(ed1.Stories) != 1 {
+			t.Fatalf("unexpected Day 1 edition: %+v err=%v", ed1, err)
+		}
+		if ed1.Stories[0].PrimaryTopic != "Sports > Rugby > NZ All Blacks" {
+			t.Errorf("expected deepest semantic topic Sports > Rugby > NZ All Blacks, got %q", ed1.Stories[0].PrimaryTopic)
+		}
+		if len(ed1.Stories[0].Articles) != 2 {
+			t.Errorf("expected 2 clustered articles, got %d", len(ed1.Stories[0].Articles))
+		}
+		callsAfterRun1 := ollamaCalls.Load()
+		if callsAfterRun1 == 0 {
+			t.Fatal("expected mock Ollama /api/embed to be called on Run 1")
+		}
+
+		// Re-run on same day with unchanged feeds: interest + relevant article embeddings are cached,
+		// so only the unstored library article needs checking (and stored articles are not re-embedded).
+		// Remove library from feed1 to verify 0 embedding calls when all feed items + interests are cached!
+		origFeed1 := feed1Body
+		feed1Body = fmt.Sprintf(`<?xml version="1.0"?><rss version="2.0"><channel><title>Feed One</title>
+<item>
+  <title>New Zealand national side edges visiting squad in Auckland</title>
+  <link>%s/nz-win-1</link>
+  <description>Late kick decides intense Saturday contest in Auckland.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, feedSrv.URL, day1Pub)
+		defer func() { feed1Body = origFeed1 }()
+
+		ollamaCalls.Store(0)
+		if _, err := pipe.RunOnce(ctx); err != nil {
+			t.Fatalf("Day 1 cached RunOnce: %v", err)
+		}
+		if got := ollamaCalls.Load(); got != 0 {
+			t.Errorf("expected 0 /api/embed calls when interests and articles are already cached in SQLite, got %d", got)
+		}
+
+		// Day 2: single paraphrased recap is suppressed cross-day using published_stories embedding.
+		currentTime = day2
+		day2Pub := day2.Add(-30 * time.Minute).Format(time.RFC1123Z)
+		feed1Body = fmt.Sprintf(`<?xml version="1.0"?><rss version="2.0"><channel><title>Feed One</title>
+<item>
+  <title>Auckland stadium atmosphere hailed after weekend triumph</title>
+  <link>%s/day2-recap</link>
+  <description>Coaches reflect on narrow victory over visiting side.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, feedSrv.URL, day2Pub)
+		feed2Body = `<?xml version="1.0"?><rss version="2.0"><channel><title>Feed Two</title></channel></rss>`
+
+		stats2, err := pipe.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("Day 2 RunOnce: %v", err)
+		}
+		if stats2.PriorStoriesSkipped != 1 || stats2.StoriesBuilt != 0 {
+			t.Errorf("expected Day 2 paraphrased straggler suppressed cross-day, got %+v", stats2)
+		}
+	})
+
+	// Restore Day 1 feeds for subsequent subtests.
+	feed1Body = fmt.Sprintf(`<?xml version="1.0"?><rss version="2.0"><channel><title>Feed One</title>
+<item>
+  <title>New Zealand national side edges visiting squad in Auckland</title>
+  <link>%s/nz-win-1</link>
+  <description>Late kick decides intense Saturday contest in Auckland.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, feedSrv.URL, day1Pub)
+	feed2Body = fmt.Sprintf(`<?xml version="1.0"?><rss version="2.0"><channel><title>Feed Two</title>
+<item>
+  <title>Southern hemisphere hosts celebrate narrow three-point triumph</title>
+  <link>%s/nz-win-2</link>
+  <description>Strong defensive finish seals dramatic evening victory.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, feedSrv.URL, day1Pub)
+
+	// 2. OpenAI-compatible /v1/embeddings server works end-to-end with Bearer auth.
+	t.Run("openai-compatible embeddings endpoint", func(t *testing.T) {
+		var seenAuth string
+		openaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/embeddings" {
+				http.NotFound(w, r)
+				return
+			}
+			seenAuth = r.Header.Get("Authorization")
+			var req struct {
+				Input []string `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			data := make([]map[string]any, len(req.Input))
+			for i, txt := range req.Input {
+				data[i] = map[string]any{"index": i, "embedding": vectorFor(txt)}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer openaiSrv.Close()
+
+		t.Setenv("TEST_OPENAI_EMBED_KEY", "sk-embed-test")
+		cfg := makeBaseConfig()
+		cfg.Embeddings.Enabled = true
+		cfg.Embeddings.Provider = "openai"
+		cfg.Embeddings.Endpoint = openaiSrv.URL + "/v1"
+		cfg.Embeddings.Model = "text-embedding-3-small"
+		cfg.Embeddings.APIKeyEnv = "TEST_OPENAI_EMBED_KEY"
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.SeedFromConfig(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		pipe := pipeline.New(cfg, st)
+		pipe.Fetcher.AllowPrivateNetworks = true
+		pipe.Now = func() time.Time { return day1 }
+
+		stats, err := pipe.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("OpenAI embeddings RunOnce: %v", err)
+		}
+		if seenAuth != "Bearer sk-embed-test" {
+			t.Errorf("expected Bearer auth header, got %q", seenAuth)
+		}
+		if stats.ArticlesIngest != 2 || stats.StoriesBuilt != 1 {
+			t.Errorf("expected 2 articles clustered into 1 story via OpenAI embeddings, got %+v", stats)
+		}
+	})
+
+	// 3. Unavailable embedding server falls back seamlessly to keyword + Jaccard pipeline.
+	t.Run("unavailable embedding server falls back to keyword and jaccard", func(t *testing.T) {
+		brokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "embedding backend offline", http.StatusServiceUnavailable)
+		}))
+		defer brokenSrv.Close()
+
+		feed1Body = fmt.Sprintf(`<?xml version="1.0"?><rss version="2.0"><channel><title>Feed One</title>
+<item>
+  <title>All Blacks confirm Eden Park rugby squad</title>
+  <link>%s/keyword-rugby</link>
+  <description>All Blacks name squad for Eden Park rugby fixture.</description>
+  <pubDate>%s</pubDate>
+</item>
+<item>
+  <title>New Zealand national side edges visiting squad in Auckland</title>
+  <link>%s/nz-win-1</link>
+  <description>No exact keywords here.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, feedSrv.URL, day1Pub, feedSrv.URL, day1Pub)
+		feed2Body = `<?xml version="1.0"?><rss version="2.0"><channel><title>Feed Two</title></channel></rss>`
+
+		cfg := makeBaseConfig()
+		cfg.Embeddings.Enabled = true
+		cfg.Embeddings.Provider = "ollama"
+		cfg.Embeddings.Endpoint = brokenSrv.URL
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.SeedFromConfig(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		pipe := pipeline.New(cfg, st)
+		pipe.Fetcher.AllowPrivateNetworks = true
+		pipe.Now = func() time.Time { return day1 }
+
+		stats, err := pipe.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("expected graceful fallback instead of error when embedder is unavailable, got: %v", err)
+		}
+		if stats.ArticlesIngest != 1 || stats.StoriesBuilt != 1 {
+			t.Errorf("expected keyword-only fallback to ingest 1 matching article and build 1 story, got %+v", stats)
+		}
+	})
+
+	// 4. Custom Embedder returning a short vector slice must degrade gracefully without panicking.
+	t.Run("short vector response degrades gracefully without panic", func(t *testing.T) {
+		cfg := makeBaseConfig()
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.SeedFromConfig(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		pipe := pipeline.New(cfg, st)
+		pipe.Fetcher.AllowPrivateNetworks = true
+		pipe.Now = func() time.Time { return day1 }
+		pipe.Embedder = shortResponseEmbedder{}
+
+		stats, err := pipe.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("expected graceful fallback on short embedder response, got: %v", err)
+		}
+		if stats.ArticlesIngest != 1 || stats.StoriesBuilt != 1 {
+			t.Errorf("expected keyword-only fallback to ingest 1 matching article and build 1 story, got %+v", stats)
+		}
+	})
+}
+
+type shortResponseEmbedder struct{}
+
+func (shortResponseEmbedder) Name() string { return "custom:short" }
+func (shortResponseEmbedder) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, nil // intentionally shorter than len(texts) without returning an error
 }

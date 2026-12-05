@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/jcucci/openlede/internal/embed"
 	"github.com/jcucci/openlede/internal/store"
 )
 
@@ -20,6 +21,13 @@ type Cluster struct {
 	IsUpdate            bool
 	PreviousEditionDate string
 	Signature           string
+	Embedding           []float32
+}
+
+// ClusterOptions configures lexical (Jaccard) and optional semantic (cosine) clustering.
+type ClusterOptions struct {
+	SimilarityThreshold float64 // Jaccard threshold (default 0.38)
+	SemanticThreshold   float64 // Cosine similarity threshold in (0, 1]; <= 0 disables semantic clustering
 }
 
 // PriorHistory holds previously published article references and story signatures
@@ -33,6 +41,7 @@ type PriorHistory struct {
 // CrossDayOptions configures cross-day deduplication and developing-story updates.
 type CrossDayOptions struct {
 	SimilarityThreshold float64
+	SemanticThreshold   float64 // Cosine similarity threshold in (0, 1]; <= 0 disables semantic clustering
 	MinUpdateArticles   int
 }
 
@@ -64,13 +73,15 @@ type tokenizedArticle struct {
 }
 
 type tokenizedGroup struct {
-	leader tokenPair
-	items  []tokenizedArticle
+	leader          tokenPair
+	leaderEmbedding []float32
+	items           []tokenizedArticle
 }
 
 type parsedPrior struct {
-	ref   store.PriorStoryRef
-	pairs []tokenPair
+	ref       store.PriorStoryRef
+	pairs     []tokenPair
+	embedding []float32
 }
 
 var reWord = regexp.MustCompile(`[\p{L}\p{N}]{2,}`)
@@ -87,14 +98,23 @@ var stopWords = map[string]struct{}{
 
 // ClusterArticles removes exact duplicates and merges near-duplicate stories into clusters.
 func ClusterArticles(articles []store.Article, similarityThreshold float64) []Cluster {
+	return ClusterArticlesWithOptions(articles, ClusterOptions{
+		SimilarityThreshold: similarityThreshold,
+	})
+}
+
+// ClusterArticlesWithOptions removes exact duplicates and clusters stories using Jaccard
+// lexical similarity supplemented by optional cosine similarity when opts.SemanticThreshold > 0.
+func ClusterArticlesWithOptions(articles []store.Article, opts ClusterOptions) []Cluster {
 	if len(articles) == 0 {
 		return nil
 	}
-	if similarityThreshold <= 0 || similarityThreshold > 1 {
-		similarityThreshold = 0.38
+	threshold := opts.SimilarityThreshold
+	if threshold <= 0 || threshold > 1 {
+		threshold = 0.38
 	}
 
-	groups := clusterTokenized(articles, similarityThreshold)
+	groups := clusterTokenized(articles, threshold, opts.SemanticThreshold)
 	out := make([]Cluster, 0, len(groups))
 	for _, g := range groups {
 		out = append(out, buildClusterFromTokenized(g.items, false, ""))
@@ -113,6 +133,7 @@ func ClusterArticlesCrossDay(articles []store.Article, prior PriorHistory, opts 
 	if threshold <= 0 || threshold > 1 {
 		threshold = 0.38
 	}
+	semanticThreshold := opts.SemanticThreshold
 	minUpdate := opts.MinUpdateArticles
 	if minUpdate <= 0 {
 		minUpdate = 2
@@ -142,7 +163,7 @@ func ClusterArticlesCrossDay(articles []store.Article, prior PriorHistory, opts 
 	}
 
 	// Step 2: deduplicate & cluster the fresh articles once, keeping precomputed tokens.
-	freshGroups := clusterTokenized(fresh, threshold)
+	freshGroups := clusterTokenized(fresh, threshold, semanticThreshold)
 
 	priors := parsePriorStories(prior.Stories)
 	if len(priors) == 0 {
@@ -158,21 +179,28 @@ func ClusterArticlesCrossDay(articles []store.Article, prior PriorHistory, opts 
 	}
 
 	// Step 3: collapse multi-day story chains (e.g. Day 1 original + Day 2 update) into one thread.
-	threadRoots := collapsePriorThreads(priors, threshold)
+	threadRoots := collapsePriorThreads(priors, threshold, semanticThreshold)
 
-	// Step 4: match fresh groups against prior story signatures using precomputed tokens.
+	// Step 4: match fresh groups against prior story signatures using precomputed tokens + embeddings.
 	var out []Cluster
 	matchedByThread := make(map[int][]tokenizedArticle)
 
 	for _, g := range freshGroups {
 		bestPriorIdx := -1
-		bestSim := 0.0
+		bestStrength := -1.0
 		for _, item := range g.items {
 			for pIdx, p := range priors {
+				cosSim, hasCos := precomputedCosine(item.article.Embedding, p.embedding, semanticThreshold)
+				if len(p.pairs) == 0 {
+					if strength, ok := combinedMatchStrengthWithCosine(nil, nil, nil, nil, cosSim, hasCos, threshold, semanticThreshold); ok && strength > bestStrength {
+						bestStrength = strength
+						bestPriorIdx = pIdx
+					}
+					continue
+				}
 				for _, refPair := range p.pairs {
-					sim := similarityScore(item.tokens.title, item.tokens.body, refPair.title, refPair.body, threshold)
-					if sim >= threshold && sim > bestSim {
-						bestSim = sim
+					if strength, ok := combinedMatchStrengthWithCosine(item.tokens.title, item.tokens.body, refPair.title, refPair.body, cosSim, hasCos, threshold, semanticThreshold); ok && strength > bestStrength {
+						bestStrength = strength
 						bestPriorIdx = pIdx
 					}
 				}
@@ -213,7 +241,7 @@ func ClusterArticlesCrossDay(articles []store.Article, prior PriorHistory, opts 
 	}
 }
 
-func clusterTokenized(articles []store.Article, similarityThreshold float64) []tokenizedGroup {
+func clusterTokenized(articles []store.Article, similarityThreshold, semanticThreshold float64) []tokenizedGroup {
 	// Step 1: exact content-hash & canonical-URL dedup (prefer open-copy or richer full text/excerpt).
 	byHash := make(map[string]store.Article, len(articles))
 	unique := make([]store.Article, 0, len(articles))
@@ -225,7 +253,13 @@ func clusterTokenized(articles []store.Article, similarityThreshold float64) []t
 		}
 		if existing, ok := byHash[key]; ok {
 			if shouldPrefer(a, existing) {
+				if len(a.Embedding) == 0 && len(existing.Embedding) > 0 {
+					a.Embedding = existing.Embedding
+				}
 				byHash[key] = a
+			} else if len(existing.Embedding) == 0 && len(a.Embedding) > 0 {
+				existing.Embedding = a.Embedding
+				byHash[key] = existing
 			}
 			continue
 		}
@@ -238,7 +272,7 @@ func clusterTokenized(articles []store.Article, similarityThreshold float64) []t
 
 	sortArticlesByProminence(unique)
 
-	// Step 2: similarity clustering against each cluster's leader tokens (avoids union drift).
+	// Step 2: similarity clustering against each cluster's leader tokens & embedding (avoids union drift).
 	var groups []tokenizedGroup
 	for _, art := range unique {
 		item := tokenizedArticle{
@@ -247,11 +281,15 @@ func clusterTokenized(articles []store.Article, similarityThreshold float64) []t
 		}
 
 		bestIdx := -1
-		bestSim := 0.0
+		bestStrength := -1.0
 		for i := range groups {
-			sim := similarityScore(item.tokens.title, item.tokens.body, groups[i].leader.title, groups[i].leader.body, similarityThreshold)
-			if sim >= similarityThreshold && sim > bestSim {
-				bestSim = sim
+			if strength, ok := combinedMatchStrength(
+				item.tokens.title, item.tokens.body,
+				groups[i].leader.title, groups[i].leader.body,
+				item.article.Embedding, groups[i].leaderEmbedding,
+				similarityThreshold, semanticThreshold,
+			); ok && strength > bestStrength {
+				bestStrength = strength
 				bestIdx = i
 			}
 		}
@@ -260,8 +298,9 @@ func clusterTokenized(articles []store.Article, similarityThreshold float64) []t
 			groups[bestIdx].items = append(groups[bestIdx].items, item)
 		} else {
 			groups = append(groups, tokenizedGroup{
-				leader: item.tokens,
-				items:  []tokenizedArticle{item},
+				leader:          item.tokens,
+				leaderEmbedding: item.article.Embedding,
+				items:           []tokenizedArticle{item},
 			})
 		}
 	}
@@ -319,15 +358,15 @@ func parsePriorStories(refs []store.PriorStoryRef) []parsedPrior {
 	priors := make([]parsedPrior, 0, len(refs))
 	for _, ref := range refs {
 		pairs := parsePriorSignature(ref)
-		if len(pairs) == 0 {
+		if len(pairs) == 0 && len(ref.Embedding) == 0 {
 			continue
 		}
-		priors = append(priors, parsedPrior{ref: ref, pairs: pairs})
+		priors = append(priors, parsedPrior{ref: ref, pairs: pairs, embedding: ref.Embedding})
 	}
 	return priors
 }
 
-func collapsePriorThreads(priors []parsedPrior, threshold float64) []int {
+func collapsePriorThreads(priors []parsedPrior, threshold, semanticThreshold float64) []int {
 	parent := make([]int, len(priors))
 	for i := range parent {
 		parent[i] = i
@@ -360,7 +399,7 @@ func collapsePriorThreads(priors []parsedPrior, threshold float64) []int {
 			if find(i) == find(j) {
 				continue
 			}
-			if priorPairsMatch(priors[i].pairs, priors[j].pairs, threshold) {
+			if priorStoriesMatch(priors[i], priors[j], threshold, semanticThreshold) {
 				union(i, j)
 			}
 		}
@@ -373,9 +412,14 @@ func collapsePriorThreads(priors []parsedPrior, threshold float64) []int {
 	return roots
 }
 
-func priorPairsMatch(a, b []tokenPair, threshold float64) bool {
-	for _, pa := range a {
-		for _, pb := range b {
+func priorStoriesMatch(a, b parsedPrior, threshold, semanticThreshold float64) bool {
+	if semanticThreshold > 0 && semanticThreshold <= 1 && len(a.embedding) > 0 && len(a.embedding) == len(b.embedding) {
+		if embed.CosineSimilarity(a.embedding, b.embedding) >= semanticThreshold {
+			return true
+		}
+	}
+	for _, pa := range a.pairs {
+		for _, pb := range b.pairs {
 			if similarityScore(pa.title, pa.body, pb.title, pb.body, threshold) >= threshold {
 				return true
 			}
@@ -416,9 +460,13 @@ func buildClusterFromTokenized(items []tokenizedArticle, isUpdate bool, prevEdit
 	primaryTopic := "General"
 	maxScore := -1.0
 	articles := make([]store.Article, len(items))
+	var vecs [][]float32
 	for i, item := range items {
 		a := item.article
 		articles[i] = a
+		if len(a.Embedding) > 0 {
+			vecs = append(vecs, a.Embedding)
+		}
 		if a.RelevanceScore > maxScore {
 			maxScore = a.RelevanceScore
 			if len(a.MatchedTopics) > 0 {
@@ -442,6 +490,7 @@ func buildClusterFromTokenized(items []tokenizedArticle, isUpdate bool, prevEdit
 		IsUpdate:            isUpdate,
 		PreviousEditionDate: prevEditionDate,
 		Signature:           buildClusterSignatureFromTokenized(items),
+		Embedding:           embed.AverageVectors(vecs),
 	}
 }
 
@@ -494,6 +543,52 @@ func similarityScore(tA, bA, tB, bB map[string]struct{}, threshold float64) floa
 		sim = threshold
 	}
 	return sim
+}
+
+func precomputedCosine(vecA, vecB []float32, semanticThreshold float64) (float64, bool) {
+	if semanticThreshold > 0 && semanticThreshold <= 1 && len(vecA) > 0 && len(vecA) == len(vecB) {
+		return embed.CosineSimilarity(vecA, vecB), true
+	}
+	return 0, false
+}
+
+func combinedMatchStrength(tA, bA, tB, bB map[string]struct{}, vecA, vecB []float32, jaccardThreshold, semanticThreshold float64) (float64, bool) {
+	cosSim, hasCos := precomputedCosine(vecA, vecB, semanticThreshold)
+	return combinedMatchStrengthWithCosine(tA, bA, tB, bB, cosSim, hasCos, jaccardThreshold, semanticThreshold)
+}
+
+func combinedMatchStrengthWithCosine(tA, bA, tB, bB map[string]struct{}, cosSim float64, hasCos bool, jaccardThreshold, semanticThreshold float64) (float64, bool) {
+	jSim := similarityScore(tA, bA, tB, bB, jaccardThreshold)
+	jMatched := jSim >= jaccardThreshold
+	cMatched := hasCos && cosSim >= semanticThreshold
+
+	if !jMatched && !cMatched {
+		return 0, false
+	}
+
+	normAbove := func(val, thresh float64) float64 {
+		if thresh >= 1 {
+			return 1
+		}
+		return (val - thresh) / (1 - thresh)
+	}
+
+	strength := 0.0
+	if jMatched {
+		strength = normAbove(jSim, jaccardThreshold)
+	}
+	if cMatched {
+		cs := normAbove(cosSim, semanticThreshold)
+		if jMatched {
+			if cs > strength {
+				strength = cs
+			}
+			strength += 0.1
+		} else {
+			strength = cs
+		}
+	}
+	return strength, true
 }
 
 func shouldPrefer(candidate, current store.Article) bool {
