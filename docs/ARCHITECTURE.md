@@ -59,7 +59,7 @@ Sources (RSS / Atom / JSON Feed)
 - Feed auto-discovery (paste any website URL and auto-detect `<link rel="alternate" type="application/rss+xml">`)
 
 ### Phase 3 — Product & Multi-User Readiness (Optional)
-- Postgres storage driver alongside SQLite behind a clean `Repository` interface
-- Multi-user authentication & per-user interest trees / daily editions
+- `store.Repository` storage abstraction decoupling `pipeline`, `web`, and CLI from concrete SQLite (`*store.Store`) while keeping SQLite as the zero-ops default (**implemented**)
+- Postgres storage driver alongside SQLite, multi-user `user_id` scoping, and opt-in lightweight auth (`proxy` / `oidc` / `passkeys`) — see [ADR-0001: Multi-User Isolation and Optional Postgres Storage Readiness](adr/0001-multi-user-and-postgres-storage.md)
 - Optional static-site generator mode (export daily edition to static HTML/RSS)
 - Per-story feedback signals (upvote/mute topic or source) to tune relevance over time

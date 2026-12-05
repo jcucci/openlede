@@ -434,3 +434,40 @@ func TestCLISourceAddWithAdapterKind(t *testing.T) {
 		t.Errorf("expected ErrBlockedAddress, got %v", err)
 	}
 }
+
+func TestLoadAppZeroConfigSingleUserSQLite(t *testing.T) {
+	// Run inside an empty temp dir with no config.yaml and no driver/auth env vars.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	dbPath := filepath.Join(tmpDir, "single-user.db")
+	t.Setenv("OPENLEDE_CONFIG", "")
+	t.Setenv("OPENLEDE_STORAGE_DRIVER", "")
+	t.Setenv("OPENLEDE_DB", dbPath)
+
+	cfg, repo, err := loadApp("", true)
+	if err != nil {
+		t.Fatalf("loadApp zero-config single-user failed: %v", err)
+	}
+	defer repo.Close()
+
+	if cfg.Storage.Driver != store.DriverSQLite {
+		t.Errorf("expected default driver %q, got %q", store.DriverSQLite, cfg.Storage.Driver)
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Errorf("expected SQLite file created at %q: %v", dbPath, err)
+	}
+
+	// Unsupported driver surfaces a clear error without silent fallback.
+	t.Setenv("OPENLEDE_STORAGE_DRIVER", "postgres")
+	if _, _, err := loadApp("", false); !errors.Is(err, store.ErrUnsupportedDriver) {
+		t.Errorf("expected ErrUnsupportedDriver when OPENLEDE_STORAGE_DRIVER=postgres, got %v", err)
+	}
+}

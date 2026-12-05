@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,10 +33,10 @@ var assets embed.FS
 // Server serves the OpenLede daily briefing web UI and management endpoints.
 type Server struct {
 	SiteTitle            string
-	Store                *store.Store
+	Store                store.Repository
 	Pipeline             *pipeline.Pipeline // optional; nil in read-only web container mode
 	Fetcher              *ingest.Fetcher    // SSRF-safe fetcher used for feed auto-discovery
-	ConfigBlockedDomains []string           // configured paywall domains merged with SQLite at runtime
+	ConfigBlockedDomains []string           // configured paywall domains merged with persisted blocklist at runtime
 
 	baseCtx   context.Context
 	bgWG      *sync.WaitGroup
@@ -44,8 +45,8 @@ type Server struct {
 }
 
 // NewServer builds the HTTP server handler. Pass lifecycleCtx and bgWG so manual
-// refreshes respect graceful shutdown before SQLite closes.
-func NewServer(siteTitle string, st *store.Store, pipe *pipeline.Pipeline, lifecycleCtx context.Context, bgWG *sync.WaitGroup) (*Server, error) {
+// refreshes respect graceful shutdown before storage closes.
+func NewServer(siteTitle string, st store.Repository, pipe *pipeline.Pipeline, lifecycleCtx context.Context, bgWG *sync.WaitGroup) (*Server, error) {
 	if siteTitle == "" {
 		siteTitle = "OpenLede Daily"
 	}
@@ -90,7 +91,7 @@ func NewServer(siteTitle string, st *store.Store, pipe *pipeline.Pipeline, lifec
 	}
 	return &Server{
 		SiteTitle:            siteTitle,
-		Store:                st,
+		Store:                normalizeRepository(st),
 		Pipeline:             pipe,
 		Fetcher:              fetcher,
 		ConfigBlockedDomains: configBlocked,
@@ -99,6 +100,16 @@ func NewServer(siteTitle string, st *store.Store, pipe *pipeline.Pipeline, lifec
 		templates:            tmpls,
 		nowFunc:              time.Now,
 	}, nil
+}
+
+func normalizeRepository(r store.Repository) store.Repository {
+	if r == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(r); v.Kind() == reflect.Ptr && v.IsNil() {
+		return nil
+	}
+	return r
 }
 
 func (s *Server) Handler() http.Handler {

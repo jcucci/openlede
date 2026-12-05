@@ -79,7 +79,7 @@ Flags (for run, ingest, daemon, serve, sync-config):
   -config <path>   Path to YAML config file (default: config.yaml if present)`)
 }
 
-func loadApp(configPath string, seed bool) (*config.Config, *store.Store, error) {
+func loadApp(configPath string, seed bool) (*config.Config, store.Repository, error) {
 	if configPath == "" {
 		if envCfg := strings.TrimSpace(os.Getenv("OPENLEDE_CONFIG")); envCfg != "" {
 			configPath = envCfg
@@ -91,7 +91,7 @@ func loadApp(configPath string, seed bool) (*config.Config, *store.Store, error)
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := store.Open(cfg.Storage.SQLitePath)
+	st, err := store.OpenFromConfig(cfg.Storage)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -247,7 +247,7 @@ func cmdRun(args []string) error {
 	}
 	serveErr := serveHTTP(ctx, addr, srv.Handler())
 	stop()
-	// Wait for scheduler and any in-flight manual refresh before closing SQLite.
+	// Wait for scheduler and any in-flight manual refresh before closing storage.
 	bgWG.Wait()
 	return serveErr
 }
@@ -382,11 +382,11 @@ func cmdSource(args []string) error {
 
 const maxOPMLCLIBytes = 10 << 20 // 10 MiB safety cap for CLI OPML import
 
-func runSourceAdd(ctx context.Context, st *store.Store, fetcher *ingest.Fetcher, out io.Writer, name, rawURL, license string, allowCopy bool) error {
+func runSourceAdd(ctx context.Context, st store.SourceRepository, fetcher *ingest.Fetcher, out io.Writer, name, rawURL, license string, allowCopy bool) error {
 	return runSourceAddWithKind(ctx, st, fetcher, out, name, rawURL, ingest.SourceKindAuto, license, allowCopy)
 }
 
-func runSourceAddWithKind(ctx context.Context, st *store.Store, fetcher *ingest.Fetcher, out io.Writer, name, rawURL, kind, license string, allowCopy bool) error {
+func runSourceAddWithKind(ctx context.Context, st store.SourceRepository, fetcher *ingest.Fetcher, out io.Writer, name, rawURL, kind, license string, allowCopy bool) error {
 	rawURL = strings.TrimSpace(rawURL)
 	if _, err := ingest.ValidateHTTPURL(rawURL); err != nil {
 		return fmt.Errorf("invalid source URL: %w", err)
@@ -423,7 +423,7 @@ func runSourceAddWithKind(ctx context.Context, st *store.Store, fetcher *ingest.
 	return nil
 }
 
-func runSourceImport(ctx context.Context, st *store.Store, in io.Reader, out io.Writer) error {
+func runSourceImport(ctx context.Context, st store.SourceRepository, in io.Reader, out io.Writer) error {
 	data, err := io.ReadAll(io.LimitReader(in, maxOPMLCLIBytes+1))
 	if err != nil {
 		return fmt.Errorf("read OPML: %w", err)
@@ -456,7 +456,7 @@ func runSourceImport(ctx context.Context, st *store.Store, in io.Reader, out io.
 	return nil
 }
 
-func runSourceExport(ctx context.Context, st *store.Store, siteTitle string, out io.Writer) error {
+func runSourceExport(ctx context.Context, st store.SourceRepository, siteTitle string, out io.Writer) error {
 	sources, err := st.ListSources(ctx, false)
 	if err != nil {
 		return err
@@ -481,7 +481,7 @@ func runSourceExport(ctx context.Context, st *store.Store, siteTitle string, out
 	return err
 }
 
-func persistSchedulerState(ctx context.Context, st *store.Store, sched *schedule.Schedule, next time.Time) {
+func persistSchedulerState(ctx context.Context, st store.RuntimeRepository, sched *schedule.Schedule, next time.Time) {
 	if err := st.SetSchedulerState(ctx, store.SchedulerState{
 		Mode:      string(sched.Mode()),
 		Spec:      sched.Spec(),
@@ -494,13 +494,13 @@ func persistSchedulerState(ctx context.Context, st *store.Store, sched *schedule
 
 const defaultRefreshPollInterval = 2 * time.Second
 
-func runLoop(ctx context.Context, st *store.Store, pipe *pipeline.Pipeline, sched *schedule.Schedule, runImmediately bool) {
+func runLoop(ctx context.Context, st store.RuntimeRepository, pipe *pipeline.Pipeline, sched *schedule.Schedule, runImmediately bool) {
 	runLoopWithPollInterval(ctx, st, pipe, sched, runImmediately, defaultRefreshPollInterval)
 }
 
 func runLoopWithPollInterval(
 	ctx context.Context,
-	st *store.Store,
+	st store.RuntimeRepository,
 	pipe *pipeline.Pipeline,
 	sched *schedule.Schedule,
 	runImmediately bool,
@@ -568,12 +568,12 @@ func runLoopWithPollInterval(
 	pollWG.Wait()
 }
 
-// pollRefreshRequests watches the shared SQLite meta table for on-demand refresh requests
+// pollRefreshRequests watches shared storage for on-demand refresh requests
 // enqueued by the standalone web container (`openlede serve`). Claiming and running happen
 // under the pipeline lock via RunIfTriggered so a claimed request can never be dropped or leak "running".
 func pollRefreshRequests(
 	ctx context.Context,
-	st *store.Store,
+	st store.RuntimeRepository,
 	pipe *pipeline.Pipeline,
 	interval time.Duration,
 	onResult func(context.Context, pipeline.RunStats, error),
