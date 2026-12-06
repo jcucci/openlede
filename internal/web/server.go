@@ -154,7 +154,13 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		// Use "same-origin" rather than "no-referrer": under the Fetch spec,
+		// "no-referrer" causes browsers to send "Origin: null" on HTML form POSTs.
+		// Over plain HTTP on a LAN (non-secure context), browsers omit Sec-Fetch-Site,
+		// so http.CrossOriginProtection falls back to comparing Origin against Host
+		// and rejects "Origin: null" with 403. "same-origin" still strips Referer on
+		// all cross-origin navigations while preserving Origin on same-origin POSTs.
+		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
