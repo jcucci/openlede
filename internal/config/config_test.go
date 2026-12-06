@@ -329,3 +329,69 @@ func TestStorageDriverDefaultsAndOverrides(t *testing.T) {
 		t.Errorf("expected normalized driver \"sqlite\", got %q", cfg.Storage.Driver)
 	}
 }
+
+func TestSummarizerDetailLevelDefaultsYAMLAndEnvOverride(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load(\"\") failed: %v", err)
+	}
+	if cfg.Summarizer.DetailLevel != DetailLevelStandard {
+		t.Fatalf("expected default detail_level=%q, got %q", DetailLevelStandard, cfg.Summarizer.DetailLevel)
+	}
+
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"concise", "concise", DetailLevelConcise},
+		{"standard", "standard", DetailLevelStandard},
+		{"comprehensive", "comprehensive", DetailLevelComprehensive},
+		{"uppercase trimmed", "  COMPREHENSIVE  ", DetailLevelComprehensive},
+		{"empty falls back", "", DetailLevelStandard},
+		{"invalid falls back", "ultra-verbose", DetailLevelStandard},
+	}
+	for _, tc := range cases {
+		path := filepath.Join(dir, tc.name+".yaml")
+		if err := os.WriteFile(path, []byte("summarizer:\n  detail_level: \""+tc.raw+"\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load(%s) failed: %v", tc.name, err)
+		}
+		if loaded.Summarizer.DetailLevel != tc.want {
+			t.Errorf("case %q: got detail_level=%q, want %q", tc.name, loaded.Summarizer.DetailLevel, tc.want)
+		}
+	}
+
+	// OPENLEDE_AI_DETAIL_LEVEL overrides YAML and normalizes casing/whitespace.
+	yamlPath := filepath.Join(dir, "concise.yaml")
+	t.Setenv("OPENLEDE_AI_DETAIL_LEVEL", "  Comprehensive ")
+	loaded, err := Load(yamlPath)
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_AI_DETAIL_LEVEL failed: %v", err)
+	}
+	if loaded.Summarizer.DetailLevel != DetailLevelComprehensive {
+		t.Errorf("expected env override %q, got %q", DetailLevelComprehensive, loaded.Summarizer.DetailLevel)
+	}
+
+	// Whitespace-only env var preserves YAML value.
+	t.Setenv("OPENLEDE_AI_DETAIL_LEVEL", "   ")
+	loaded, err = Load(yamlPath)
+	if err != nil {
+		t.Fatalf("Load with blank OPENLEDE_AI_DETAIL_LEVEL failed: %v", err)
+	}
+	if loaded.Summarizer.DetailLevel != DetailLevelConcise {
+		t.Errorf("expected YAML value %q preserved on blank env, got %q", DetailLevelConcise, loaded.Summarizer.DetailLevel)
+	}
+
+	// ParseDetailLevel distinguishes recognized vs unrecognized inputs cleanly.
+	if lvl, ok := ParseDetailLevel(""); !ok || lvl != DetailLevelStandard {
+		t.Errorf("ParseDetailLevel(\"\") = (%q, %v), want (%q, true)", lvl, ok, DetailLevelStandard)
+	}
+	if lvl, ok := ParseDetailLevel("unknown-mode"); ok || lvl != DetailLevelStandard {
+		t.Errorf("ParseDetailLevel(\"unknown-mode\") = (%q, %v), want (%q, false)", lvl, ok, DetailLevelStandard)
+	}
+}

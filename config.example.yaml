@@ -45,6 +45,9 @@ summarizer:
   # Options: "extractive" (offline, zero-LLM), "ollama", "openai", "gemini"
   provider: "extractive"
   fallback_to_local: true
+  # Summary depth/verbosity: "concise", "standard" (default), or "comprehensive"
+  # Can also be overridden via OPENLEDE_AI_DETAIL_LEVEL.
+  detail_level: "standard"
   # endpoint & model automatically pick provider defaults when omitted:
   #   ollama -> http://127.0.0.1:11434 / llama3.2
   #   openai -> https://api.openai.com/v1 / gpt-4o-mini (set OPENLEDE_AI_API_KEY)

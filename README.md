@@ -43,7 +43,7 @@ TZ=America/New_York OPENLEDE_RUN_AT=06:30 docker compose up -d --build
 
 1. In Portainer, open **Stacks → Add stack → Repository**.
 2. Point to this repository with Compose path `deploy/portainer/stack.yml` (or paste its contents into the Web editor).
-3. Optionally set environment variables in Portainer (`TZ`, `OPENLEDE_RUN_AT`, `OPENLEDE_INTERVAL`, `OPENLEDE_PORT`, `OPENLEDE_BIND`, `OPENLEDE_TITLE`, `OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_API_KEY`).
+3. Optionally set environment variables in Portainer (`TZ`, `OPENLEDE_RUN_AT`, `OPENLEDE_INTERVAL`, `OPENLEDE_PORT`, `OPENLEDE_BIND`, `OPENLEDE_TITLE`, `OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_DETAIL_LEVEL`, `OPENLEDE_AI_API_KEY`).
 4. Deploy — starter feeds and interests are seeded once on first boot, and you can manage sources/interests at `/sources` and `/interests` or trigger refreshes from the Web UI.
 
 See [docs/HOMELAB.md](docs/HOMELAB.md) for the complete Portainer Git-stack walkthrough, LAN access, reverse-proxy configs (Caddy, Traefik, Nginx), and WAL-safe SQLite volume backup & restore instructions.
@@ -84,12 +84,13 @@ openlede source list
 
 ## Enabling AI Summaries (Ollama / OpenAI / Gemini)
 
-Set via `config.yaml` or container environment variables (`OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_API_KEY`):
+Set via `config.yaml` or container environment variables (`OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_DETAIL_LEVEL`, `OPENLEDE_AI_API_KEY`):
 
 ```yaml
 summarizer:
   provider: "ollama"
   fallback_to_local: true
+  detail_level: "standard" # "concise" | "standard" | "comprehensive"
   # endpoint & model auto-default per provider when omitted
   endpoint: "http://127.0.0.1:11434"
   model: "llama3.2"

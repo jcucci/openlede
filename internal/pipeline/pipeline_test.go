@@ -2582,3 +2582,300 @@ func TestPipelineRunsWithNonSQLiteRepository(t *testing.T) {
 		t.Errorf("expected pipeline.New with typed nil *store.Store to normalize Store to nil")
 	}
 }
+
+type recordingSummarizer struct {
+	provider     string
+	detailLevel  string
+	calls        int
+	seenArticles [][]store.Article
+}
+
+func (r *recordingSummarizer) Name() string { return r.provider }
+func (r *recordingSummarizer) SummaryDetailLevel() string {
+	return config.NormalizeDetailLevel(r.detailLevel)
+}
+func (r *recordingSummarizer) Summarize(_ context.Context, _ string, articles []store.Article) (summarize.Summary, error) {
+	r.calls++
+	cloned := make([]store.Article, len(articles))
+	copy(cloned, articles)
+	r.seenArticles = append(r.seenArticles, cloned)
+	lead := articles[0]
+	return summarize.Summary{
+		Title:    lead.Title,
+		Brief:    fmt.Sprintf("Brief [%s #%d]", r.SummaryDetailLevel(), r.calls),
+		Detailed: fmt.Sprintf("Detailed [%s #%d] transient_len=%d", r.SummaryDetailLevel(), r.calls, len(lead.TransientText)),
+		Provider: r.provider,
+	}, nil
+}
+
+func TestPipelineTransientFullTextForwardingCachingAndOnTheFlyHydration(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+
+	const (
+		feedETag    = `"feed-v1"`
+		rssExcerpt  = "Short RSS blurb about the new Linux kernel release."
+		bodyMarker1 = "Schedulers cut tail latency by 28 percent across multi-socket AMD and Intel servers."
+		bodyMarker2 = "Storage maintainers also merged lockless writeback improvements for NVMe arrays."
+	)
+
+	var articleFetches atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			if r.Header.Get("If-None-Match") == feedETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/rss+xml")
+			w.Header().Set("ETag", feedETag)
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Open Tech Daily</title>
+<item>
+  <title>Linux 6.20 kernel debuts scheduler and NVMe upgrades</title>
+  <link>%s/linux-6-20</link>
+  <description>%s</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, rssExcerpt, now.Add(-1*time.Hour).Format(time.RFC1123Z))
+		case "/linux-6-20":
+			articleFetches.Add(1)
+			fmt.Fprintf(w, `<html><body><article>
+<p>Linux 6.20 kernel was released today after an eight-week stabilization cycle covering enterprise and desktop workloads.</p>
+<p>%s</p>
+<p>%s</p>
+<p>Distributions including Fedora, Arch, and Ubuntu plan to roll out updated kernel packages later this quarter.</p>
+</article></body></html>`, bodyMarker1, bodyMarker2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Summarizer.DetailLevel = config.DetailLevelStandard
+	cfg.Sources = []config.SourceConfig{
+		{Name: "Open Tech Daily", URL: srv.URL + "/feed.xml"}, // Non-CC source: AllowFullCopy=false
+	}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Technology", Keywords: []string{"linux", "kernel", "nvme"}, Weight: 1.5},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	rec := &recordingSummarizer{provider: "fake:llm", detailLevel: config.DetailLevelStandard}
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+	pipe.Summarizer = rec
+
+	// --- Run 1: initial ingest forwards extracted full text transiently without storing it in SQLite ---
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if stats1.StoriesBuilt != 1 || stats1.SummariesReused != 0 || rec.calls != 1 {
+		t.Fatalf("Run 1 unexpected stats=%+v calls=%d", stats1, rec.calls)
+	}
+	if got := articleFetches.Load(); got != 1 {
+		t.Fatalf("Run 1 expected exactly 1 article page fetch (no duplicate Step 5 fetch), got %d", got)
+	}
+	if len(rec.seenArticles) != 1 || len(rec.seenArticles[0]) != 1 {
+		t.Fatalf("expected 1 article passed to summarizer, got %+v", rec.seenArticles)
+	}
+	passed1 := rec.seenArticles[0][0]
+	if passed1.FullText != "" {
+		t.Errorf("non-CC article must keep FullText empty even during summarization, got %q", passed1.FullText)
+	}
+	if !strings.Contains(passed1.TransientText, bodyMarker1) || !strings.Contains(passed1.TransientText, bodyMarker2) {
+		t.Errorf("expected full extracted body forwarded via TransientText, got %q", passed1.TransientText)
+	}
+
+	// Verify SQLite NEVER stored FullText for the non-CC article.
+	ed1, err := st.GetEdition(ctx, "2026-12-05")
+	if err != nil || ed1 == nil || len(ed1.Stories) != 1 || len(ed1.Stories[0].Articles) != 1 {
+		t.Fatalf("GetEdition after Run 1 unexpected: ed=%+v err=%v", ed1, err)
+	}
+	if stored := ed1.Stories[0].Articles[0]; stored.AllowCopy || stored.FullText != "" || stored.TransientText != "" {
+		t.Errorf("non-CC article leaked text into SQLite: allow=%v full=%q transient=%q", stored.AllowCopy, stored.FullText, stored.TransientText)
+	}
+
+	// --- Run 2: feed returns 304 Not Modified, unchanged detail_level -> cache hit, 0 fetches, 0 LLM calls ---
+	now = now.Add(2 * time.Hour)
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	if stats2.SourcesNotModified != 1 || stats2.StoriesBuilt != 1 || stats2.SummariesReused != 1 || rec.calls != 1 {
+		t.Fatalf("Run 2 expected 304 + 1 reused summary + 0 new LLM calls, got stats=%+v calls=%d", stats2, rec.calls)
+	}
+	if got := articleFetches.Load(); got != 1 {
+		t.Errorf("Run 2 cache hit should not re-fetch article page, total fetches=%d", got)
+	}
+
+	// --- Run 3: feed still 304, user switches detail_level to comprehensive -> invalidates cache & hydrates on-the-fly ---
+	now = now.Add(2 * time.Hour)
+	rec.detailLevel = config.DetailLevelComprehensive
+	stats3, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 3 failed: %v", err)
+	}
+	if stats3.SourcesNotModified != 1 || stats3.StoriesBuilt != 1 || stats3.SummariesReused != 0 || rec.calls != 2 {
+		t.Fatalf("Run 3 expected detail_level invalidation and 1 new LLM call, got stats=%+v calls=%d", stats3, rec.calls)
+	}
+	if got := articleFetches.Load(); got != 2 {
+		t.Errorf("Run 3 expected 1 on-the-fly article fetch for 304 article, total fetches=%d", got)
+	}
+	passed3 := rec.seenArticles[1][0]
+	if passed3.FullText != "" || !strings.Contains(passed3.TransientText, bodyMarker1) {
+		t.Errorf("Run 3 expected on-the-fly TransientText with empty FullText, got full=%q transient=%q", passed3.FullText, passed3.TransientText)
+	}
+	ed3, err := st.GetEdition(ctx, "2026-12-05")
+	if err != nil || ed3 == nil || ed3.Stories[0].Articles[0].FullText != "" {
+		t.Errorf("Run 3 must not persist FullText into SQLite after on-the-fly fetch")
+	}
+
+	// --- Run 4: unchanged comprehensive refresh -> hits cache again with 0 fetches and 0 LLM calls ---
+	now = now.Add(1 * time.Hour)
+	stats4, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 4 failed: %v", err)
+	}
+	if stats4.SummariesReused != 1 || rec.calls != 2 || articleFetches.Load() != 2 {
+		t.Fatalf("Run 4 expected cache hit with no extra fetches, got stats=%+v calls=%d fetches=%d", stats4, rec.calls, articleFetches.Load())
+	}
+
+	// --- Run 5: FetchArticlePages=false + detail_level switch -> no on-the-fly fetch, graceful excerpt fallback ---
+	now = now.Add(1 * time.Hour)
+	pipe.Cfg.Ingest.FetchArticlePages = false
+	rec.detailLevel = config.DetailLevelConcise
+	stats5, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 5 failed: %v", err)
+	}
+	if stats5.SummariesReused != 0 || rec.calls != 3 || articleFetches.Load() != 2 {
+		t.Fatalf("Run 5 expected re-summarize without page fetch when FetchArticlePages=false, got stats=%+v calls=%d fetches=%d", stats5, rec.calls, articleFetches.Load())
+	}
+	passed5 := rec.seenArticles[2][0]
+	if passed5.TransientText != "" || passed5.Excerpt != rssExcerpt {
+		t.Errorf("Run 5 expected empty TransientText and intact Excerpt, got transient=%q excerpt=%q", passed5.TransientText, passed5.Excerpt)
+	}
+
+	// --- Run 6: ExtractiveSummarizer end-to-end with FetchArticlePages=true pulls rich transient text ---
+	now = now.Add(1 * time.Hour)
+	pipe.Cfg.Ingest.FetchArticlePages = true
+	pipe.Summarizer = &summarize.ExtractiveSummarizer{DetailLevel: config.DetailLevelStandard}
+	stats6, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 6 extractive failed: %v", err)
+	}
+	if stats6.StoriesBuilt != 1 || stats6.SummariesReused != 0 {
+		t.Fatalf("Run 6 unexpected stats=%+v", stats6)
+	}
+	ed6, err := st.GetEdition(ctx, "2026-12-05")
+	if err != nil || ed6 == nil || len(ed6.Stories) != 1 {
+		t.Fatalf("GetEdition after Run 6 failed: ed=%+v err=%v", ed6, err)
+	}
+	if !strings.Contains(ed6.Stories[0].DetailedSummary, bodyMarker1) {
+		t.Errorf("expected extractive detailed summary to incorporate transient full text, got %q", ed6.Stories[0].DetailedSummary)
+	}
+	if ed6.Stories[0].Articles[0].FullText != "" {
+		t.Errorf("non-CC article FullText must remain empty in SQLite after extractive run")
+	}
+}
+
+func TestPipelineOnTheFlyHydrationRunsConcurrently(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+
+	const feedETag = `"concurrent-v1"`
+	var inFlight, maxInFlight atomic.Int32
+	var releaseAfterFirstRun atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			if r.Header.Get("If-None-Match") == feedETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/rss+xml")
+			w.Header().Set("ETag", feedETag)
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Concurrent Feed</title>
+<item><title>Linux kernel memory allocator rewrite lands</title><link>%s/a1</link><description>Short blurb 1.</description><pubDate>%s</pubDate></item>
+<item><title>PostgreSQL vacuum worker scaling benchmark</title><link>%s/a2</link><description>Short blurb 2.</description><pubDate>%s</pubDate></item>
+<item><title>Wayland color management protocol finalized</title><link>%s/a3</link><description>Short blurb 3.</description><pubDate>%s</pubDate></item>
+</channel></rss>`,
+				srv.URL, now.Add(-1*time.Hour).Format(time.RFC1123Z),
+				srv.URL, now.Add(-2*time.Hour).Format(time.RFC1123Z),
+				srv.URL, now.Add(-3*time.Hour).Format(time.RFC1123Z),
+			)
+		case "/a1", "/a2", "/a3":
+			if releaseAfterFirstRun.Load() {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(40 * time.Millisecond)
+				inFlight.Add(-1)
+			}
+			fmt.Fprintf(w, `<html><body><article><p>Detailed full article body for %s covering Linux PostgreSQL Wayland engineering milestones in depth.</p></article></body></html>`, r.URL.Path)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Ingest.Concurrency = 3
+	cfg.Sources = []config.SourceConfig{{Name: "Concurrent Feed", URL: srv.URL + "/feed.xml"}}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Tech", Keywords: []string{"linux", "postgresql", "wayland"}, Weight: 1.5},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	rec := &recordingSummarizer{provider: "fake:llm", detailLevel: config.DetailLevelStandard}
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+	pipe.Summarizer = rec
+
+	if _, err := pipe.RunOnce(ctx); err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+
+	// Run 2: feed returns 304 Not Modified, detail_level switches -> all 3 stories hydrate concurrently.
+	now = now.Add(1 * time.Hour)
+	rec.detailLevel = config.DetailLevelComprehensive
+	releaseAfterFirstRun.Store(true)
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	if stats2.SourcesNotModified != 1 || stats2.StoriesBuilt != 3 || stats2.SummariesReused != 0 {
+		t.Fatalf("unexpected Run 2 stats: %+v", stats2)
+	}
+	if maxInFlight.Load() < 2 {
+		t.Errorf("expected concurrent on-the-fly hydration (>=2 in-flight fetches), observed maxInFlight=%d", maxInFlight.Load())
+	}
+}
