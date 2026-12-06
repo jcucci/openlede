@@ -2034,7 +2034,13 @@ func TestWebStylesheetContrastAndThemeTokens(t *testing.T) {
 		"--accent-fg:",
 		"--danger-border:",
 		"--code-bg:",
+		"color-scheme: light dark;",
+		"color-scheme: light;",
 		"color-scheme: dark;",
+		`:root[data-theme="light"]`,
+		`:root[data-theme="dark"]`,
+		`:root:not([data-theme])`,
+		`:root[data-theme="system"]`,
 		"@media (prefers-color-scheme: dark)",
 		"\na {",
 		"\na:visited {",
@@ -2063,7 +2069,7 @@ func TestWebStylesheetContrastAndThemeTokens(t *testing.T) {
 		return rest[:end+1]
 	}
 
-	for _, sel := range []string{".btn-primary", ".pill.active"} {
+	for _, sel := range []string{".btn-primary", ".pill.active", ".theme-btn.active"} {
 		rule := extractRule(sel)
 		if !strings.Contains(rule, "color: var(--accent-fg);") {
 			t.Errorf("rule %q must use color: var(--accent-fg);, got:\n%s", sel, rule)
@@ -2072,6 +2078,271 @@ func TestWebStylesheetContrastAndThemeTokens(t *testing.T) {
 		for _, forbidden := range []string{"color: #fff", "color: #ffffff", "color: white"} {
 			if strings.Contains(lower, forbidden) {
 				t.Errorf("rule %q must not hardcode %q", sel, forbidden)
+			}
+		}
+	}
+
+	// Ensure explicit [data-theme="dark"] tokens and prefers-color-scheme: dark tokens stay in sync.
+	normalizeBlock := func(block string) string {
+		var lines []string
+		for _, line := range strings.Split(block, "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" {
+				lines = append(lines, line)
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
+	extractBody := func(marker string) string {
+		t.Helper()
+		idx := strings.Index(css, marker)
+		if idx < 0 {
+			t.Fatalf("style.css missing marker %q", marker)
+		}
+		bodyStart := idx + len(marker)
+		bodyEnd := strings.Index(css[bodyStart:], "}")
+		if bodyEnd < 0 {
+			t.Fatalf("unterminated block after %q", marker)
+		}
+		return normalizeBlock(css[bodyStart : bodyStart+bodyEnd])
+	}
+	explicitDark := extractBody(":root[data-theme=\"dark\"] {")
+	mediaDark := extractBody(":root:not([data-theme]),\n  :root[data-theme=\"system\"] {")
+	if explicitDark != mediaDark {
+		t.Errorf("dark theme tokens diverged between [data-theme=\"dark\"] and @media (prefers-color-scheme: dark):\n--- explicit ---\n%s\n--- media ---\n%s", explicitDark, mediaDark)
+	}
+}
+
+func TestWebThemePreferenceSwitcher(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, store.Source{Name: "Theme News", URL: "https://example.org/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	artID, err := st.UpsertArticle(ctx, store.Article{
+		SourceID: srcID, CanonicalURL: "https://example.org/a1", OriginalURL: "https://example.org/a1",
+		Title: "Editorial Theme Launch", PublishedAt: now, PaywallStatus: "free", ContentHash: "h:a1", RelevanceScore: 4.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date: "2026-12-06", GeneratedAt: now, StoryCount: 1, ArticleCount: 1,
+		Stories: []store.Story{{
+			PrimaryTopic:    "Design",
+			Title:           "Editorial Theme Launch",
+			BriefSummary:    "Switch between light, dark, and system themes.",
+			DetailedSummary: "Full details about the editorial theme switcher.",
+			Score:           5.0,
+			Provider:        "extractive",
+			Articles:        []store.Article{{ID: artID, CanonicalURL: "https://example.org/a1"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ed, err := st.GetEdition(ctx, "2026-12-06")
+	if err != nil || ed == nil || len(ed.Stories) != 1 {
+		t.Fatalf("GetEdition failed: %+v err=%v", ed, err)
+	}
+	storyID := ed.Stories[0].ID
+
+	srv, err := NewServer("OpenLede Theme", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Missing cookie defaults to data-theme="system" and marks System active.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `<html lang="en" data-theme="system">`) {
+		t.Errorf("expected default data-theme=\"system\" on <html>")
+	}
+	if !strings.Contains(body, `action="/preferences/theme"`) {
+		t.Errorf("expected theme switcher form in masthead")
+	}
+	if !strings.Contains(body, `class="theme-btn active" type="submit" name="theme" value="system" aria-pressed="true"`) {
+		t.Errorf("expected System button active by default")
+	}
+	if strings.Contains(body, "<script") {
+		t.Errorf("theme switcher must not emit inline or external <script> tags")
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
+		t.Errorf("expected strict CSP default-src 'self', got %q", csp)
+	}
+
+	// 2. Invalid or tampered cookie values safely fall back to data-theme="system".
+	for _, badCookie := range []string{"sepia", `light"><script>alert(1)</script>`, "AUTO", ""} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Cookie", themeCookieName+"="+badCookie)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if !strings.Contains(rec.Body.String(), `<html lang="en" data-theme="system">`) {
+			t.Errorf("cookie %q should fall back to data-theme=\"system\"", badCookie)
+		}
+		if strings.Contains(rec.Body.String(), "<script>") {
+			t.Errorf("cookie %q must never inject script markup", badCookie)
+		}
+	}
+
+	// 3. Cross-origin POST /preferences/theme must be rejected by CSRF protection.
+	for _, tc := range []struct {
+		name    string
+		url     string
+		secSite string
+		origin  string
+	}{
+		{"cross-site", "http://example.local/preferences/theme", "cross-site", "https://evil.example"},
+		{"lan-origin-null", "http://192.168.1.50:8080/preferences/theme", "", "null"},
+		{"lan-origin-mismatch", "http://192.168.1.50:8080/preferences/theme", "", "http://evil.example"},
+	} {
+		form := url.Values{"theme": {"dark"}, "return_to": {"/"}}
+		req := httptest.NewRequest(http.MethodPost, tc.url, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if tc.secSite != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.secSite)
+		}
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: expected 403 Forbidden, got %d", tc.name, rec.Code)
+		}
+		if len(rec.Result().Cookies()) != 0 {
+			t.Errorf("%s: rejected CSRF request must not set cookie", tc.name)
+		}
+	}
+
+	// 4. Invalid theme form values return 400 Bad Request and do not set a cookie.
+	for _, invalidTheme := range []string{"", "sepia", "auto", "dark-mode"} {
+		form := url.Values{"theme": {invalidTheme}, "return_to": {"/sources"}}
+		req := httptest.NewRequest(http.MethodPost, "/preferences/theme", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("theme=%q: expected 400 Bad Request, got %d", invalidTheme, rec.Code)
+		}
+		if len(rec.Result().Cookies()) != 0 {
+			t.Errorf("theme=%q: invalid request must not set cookie", invalidTheme)
+		}
+	}
+
+	// 5. Open-redirect values in return_to fall back to "/".
+	for _, badTarget := range []string{
+		"",
+		"https://evil.example/phish",
+		"http://evil.example/phish",
+		"//evil.example/phish",
+		`/\evil.example`,
+		"javascript:alert(1)",
+		"/ok\r\nLocation: https://evil.example",
+	} {
+		form := url.Values{"theme": {"light"}, "return_to": {badTarget}}
+		req := httptest.NewRequest(http.MethodPost, "/preferences/theme", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
+			t.Errorf("return_to=%q: expected 303 -> /, got %d -> %q", badTarget, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+
+	// 6. Valid POST sets cookie attributes properly and redirects to safe local return_to (preserving query params).
+	postTheme := func(rawURL, themeVal, returnTo, origin, forwardedProto string) (*httptest.ResponseRecorder, *http.Cookie) {
+		t.Helper()
+		form := url.Values{"theme": {themeVal}, "return_to": {returnTo}}
+		req := httptest.NewRequest(http.MethodPost, rawURL, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		} else {
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
+		if forwardedProto != "" {
+			req.Header.Set("X-Forwarded-Proto", forwardedProto)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var themeCookie *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == themeCookieName {
+				themeCookie = c
+				break
+			}
+		}
+		return rec, themeCookie
+	}
+
+	rec, cookie := postTheme("http://192.168.1.50:8080/preferences/theme", " DARK ", "/?topic=Design&filter=unread", "http://192.168.1.50:8080", "")
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/?topic=Design&filter=unread" {
+		t.Fatalf("expected 303 -> /?topic=Design&filter=unread, got %d -> %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if cookie == nil {
+		t.Fatal("expected openlede_theme cookie to be set")
+	}
+	if cookie.Value != "dark" || cookie.Path != "/" || cookie.SameSite != http.SameSiteLaxMode || !cookie.HttpOnly || cookie.MaxAge <= 0 || cookie.Secure {
+		t.Errorf("unexpected plain-HTTP cookie attributes: %+v", cookie)
+	}
+
+	// Behind an HTTPS reverse proxy, cookie gets Secure=true.
+	rec, httpsCookie := postTheme("http://news.example.com/preferences/theme", "light", "/sources", "", "https")
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/sources" {
+		t.Fatalf("expected 303 -> /sources, got %d -> %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if httpsCookie == nil || httpsCookie.Value != "light" || !httpsCookie.Secure {
+		t.Errorf("expected Secure light cookie behind HTTPS proxy, got %+v", httpsCookie)
+	}
+
+	// 7. Cookie preference renders across every page with accurate data-theme, active button, and canonical return_to.
+	pages := []struct {
+		reqPath      string
+		wantReturnTo string
+	}{
+		{"/", "/"},
+		{"/?topic=Design&filter=unread", "/?filter=unread&topic=Design"},
+		{"/editions/2026-12-06", "/editions/2026-12-06"},
+		{fmt.Sprintf("/stories/%d", storyID), fmt.Sprintf("/stories/%d", storyID)},
+		{"/search?q=theme&saved=1", "/search?q=theme&saved=1"},
+		{"/sources", "/sources"},
+		{"/interests", "/interests"},
+	}
+	for _, mode := range []string{"light", "dark", "system"} {
+		for _, page := range pages {
+			req := httptest.NewRequest(http.MethodGet, page.reqPath, nil)
+			req.AddCookie(&http.Cookie{Name: themeCookieName, Value: mode})
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s (theme=%s) returned %d", page.reqPath, mode, rec.Code)
+			}
+			body := rec.Body.String()
+			wantHTML := fmt.Sprintf(`<html lang="en" data-theme="%s">`, mode)
+			if !strings.Contains(body, wantHTML) {
+				t.Errorf("GET %s (theme=%s) missing %s", page.reqPath, mode, wantHTML)
+			}
+			wantActive := fmt.Sprintf(`class="theme-btn active" type="submit" name="theme" value="%s" aria-pressed="true"`, mode)
+			if !strings.Contains(body, wantActive) {
+				t.Errorf("GET %s (theme=%s) missing active button %s", page.reqPath, mode, wantActive)
+			}
+			wantReturnTo := fmt.Sprintf(`<input type="hidden" name="return_to" value="%s">`, html.EscapeString(page.wantReturnTo))
+			if !strings.Contains(body, wantReturnTo) {
+				t.Errorf("GET %s (theme=%s) missing %s", page.reqPath, mode, wantReturnTo)
 			}
 		}
 	}
