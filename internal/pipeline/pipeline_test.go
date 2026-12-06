@@ -1061,6 +1061,125 @@ func TestRunIfTriggeredDoesNotClaimWhileBusy(t *testing.T) {
 	}
 }
 
+func TestRunOnceWaitsForIdleRunIfTriggeredPoll(t *testing.T) {
+	ctx := context.Background()
+	var holdFetch atomic.Bool
+	releaseFetch := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if holdFetch.Load() {
+			<-releaseFetch
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Fast Feed</title></channel></rss>`)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{{Name: "Fast Feed", URL: srv.URL + "/feed.xml"}}
+	cfg.Interests = []config.InterestConfig{{Name: "Tech", Keywords: []string{"linux"}}}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+
+	// Case 1: RunIfTriggered is mid-poll and finds no work (returns false).
+	// A concurrent RunOnce must wait for the brief poll rather than failing with ErrAlreadyRunning.
+	inPoll := make(chan struct{})
+	releasePoll := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		_, ran, pollErr := pipe.RunIfTriggered(ctx, func(context.Context) (bool, error) {
+			close(inPoll)
+			<-releasePoll
+			return false, nil
+		})
+		if pollErr != nil || ran {
+			t.Errorf("idle RunIfTriggered returned ran=%v err=%v", ran, pollErr)
+		}
+	}()
+
+	<-inPoll
+
+	type runResult struct {
+		stats pipeline.RunStats
+		err   error
+	}
+	runCh := make(chan runResult, 1)
+	go func() {
+		stats, runErr := pipe.RunOnce(ctx)
+		runCh <- runResult{stats: stats, err: runErr}
+	}()
+
+	// Give RunOnce time to block on p.mu while shouldRun is still executing.
+	select {
+	case res := <-runCh:
+		close(releasePoll)
+		<-pollDone
+		t.Fatalf("RunOnce returned early while idle poll was in progress: stats=%+v err=%v", res.stats, res.err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(releasePoll)
+	<-pollDone
+
+	res := <-runCh
+	if res.err != nil {
+		t.Fatalf("RunOnce after idle poll failed: %v", res.err)
+	}
+	if res.stats.SourcesFetched != 1 {
+		t.Fatalf("expected SourcesFetched=1, got %d", res.stats.SourcesFetched)
+	}
+
+	// Case 2: RunIfTriggered is mid-poll and DOES claim work (returns true).
+	// A concurrent RunOnce must return ErrAlreadyRunning once the claim succeeds.
+	holdFetch.Store(true)
+	inClaim := make(chan struct{})
+	releaseClaim := make(chan struct{})
+	claimDone := make(chan error, 1)
+	go func() {
+		_, ran, claimErr := pipe.RunIfTriggered(ctx, func(context.Context) (bool, error) {
+			close(inClaim)
+			<-releaseClaim
+			return true, nil
+		})
+		if !ran && claimErr == nil {
+			claimErr = errors.New("expected RunIfTriggered to run when shouldRun returned true")
+		}
+		claimDone <- claimErr
+	}()
+
+	<-inClaim
+
+	busyCh := make(chan error, 1)
+	go func() {
+		_, runErr := pipe.RunOnce(ctx)
+		busyCh <- runErr
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	close(releaseClaim)
+
+	runErr := <-busyCh
+	close(releaseFetch)
+	if !errors.Is(runErr, pipeline.ErrAlreadyRunning) {
+		<-claimDone
+		t.Fatalf("expected ErrAlreadyRunning when poll claimed a run, got %v", runErr)
+	}
+	if claimErr := <-claimDone; claimErr != nil {
+		t.Fatalf("claimed RunIfTriggered failed: %v", claimErr)
+	}
+}
+
 func TestPipelinePausedParentSuppressesChildMatchingAndRenameApplies(t *testing.T) {
 	ctx := context.Background()
 	pubDate := time.Now().UTC().Format(time.RFC1123Z)

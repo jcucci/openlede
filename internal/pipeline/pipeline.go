@@ -52,7 +52,8 @@ type Pipeline struct {
 	Embedder   embed.Embedder   // optional; nil when embeddings are disabled
 	Now        func() time.Time // optional clock override; defaults to time.Now
 
-	mu sync.Mutex
+	mu      sync.Mutex
+	running bool
 }
 
 func (p *Pipeline) now() time.Time {
@@ -83,29 +84,59 @@ func normalizeRepository(r store.Repository) store.Repository {
 	return r
 }
 
+func (p *Pipeline) tryStart() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.running {
+		return false
+	}
+	p.running = true
+	return true
+}
+
+func (p *Pipeline) tryStartIf(ctx context.Context, shouldRun func(context.Context) (bool, error)) (bool, error) {
+	if shouldRun == nil {
+		return false, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.running {
+		return false, nil
+	}
+	triggered, err := shouldRun(ctx)
+	if err != nil || !triggered {
+		return false, err
+	}
+	p.running = true
+	return true, nil
+}
+
+func (p *Pipeline) finishRun() {
+	p.mu.Lock()
+	p.running = false
+	p.mu.Unlock()
+}
+
 // RunOnce executes a full ingest -> filter -> rescore -> cluster -> summarize cycle for today's daily edition.
 func (p *Pipeline) RunOnce(ctx context.Context) (RunStats, error) {
-	if !p.mu.TryLock() {
+	if !p.tryStart() {
 		return RunStats{}, ErrAlreadyRunning
 	}
-	defer p.mu.Unlock()
+	defer p.finishRun()
 	return p.runOnceLocked(ctx, true)
 }
 
-// RunIfTriggered acquires the pipeline lock without blocking; if idle, it invokes shouldRun(ctx)
-// while holding the lock and executes a full ingestion pass only when shouldRun returns true.
-// Because shouldRun runs under p.mu, a claimed refresh request can never race with another run
-// or leak a stuck "running" state.
+// RunIfTriggered checks whether an ingestion run is already active; if idle, it invokes shouldRun(ctx)
+// while holding p.mu and executes a full ingestion pass only when shouldRun returns true.
+// Because p.mu is held only across state checks and shouldRun (never across the ingestion pass itself),
+// concurrent RunOnce callers wait briefly for shouldRun rather than failing with ErrAlreadyRunning
+// on an idle poll, while busy runs still skip immediately without invoking shouldRun.
 func (p *Pipeline) RunIfTriggered(ctx context.Context, shouldRun func(context.Context) (bool, error)) (RunStats, bool, error) {
-	if !p.mu.TryLock() {
-		return RunStats{}, false, nil
-	}
-	defer p.mu.Unlock()
-
-	triggered, err := shouldRun(ctx)
-	if err != nil || !triggered {
+	started, err := p.tryStartIf(ctx, shouldRun)
+	if err != nil || !started {
 		return RunStats{}, false, err
 	}
+	defer p.finishRun()
 	stats, err := p.runOnceLocked(ctx, false)
 	return stats, true, err
 }
@@ -170,6 +201,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	if err != nil {
 		return stats, fmt.Errorf("list sources: %w", err)
 	}
+	log.Printf("starting ingest for edition %s (%d enabled sources)", editionDate, len(sources))
 	// Load the full interest hierarchy (including disabled nodes) so topics.Match
 	// cleanly suppresses children under paused parents and distinguishes "all interests paused"
 	// from "no interests configured yet".

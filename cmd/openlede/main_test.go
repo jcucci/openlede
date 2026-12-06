@@ -471,3 +471,72 @@ func TestLoadAppZeroConfigSingleUserSQLite(t *testing.T) {
 		t.Errorf("expected ErrUnsupportedDriver when OPENLEDE_STORAGE_DRIVER=postgres, got %v", err)
 	}
 }
+
+func TestDaemonStartupRunImmediatelyNotSkippedByRefreshPoll(t *testing.T) {
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Startup Wire</title></channel></rss>`)
+	}))
+	defer feedSrv.Close()
+
+	// Run multiple iterations to exercise startup scheduling vs. immediate refresh polling under SQLite SetMaxOpenConns(1).
+	for i := 0; i < 5; i++ {
+		dbPath := filepath.Join(t.TempDir(), fmt.Sprintf("openlede-%d.db", i))
+		cfg := config.Default()
+		cfg.Storage.SQLitePath = dbPath
+		cfg.Schedule.Interval = "6h"
+		cfg.Schedule.RunImmediately = true
+		cfg.Sources = []config.SourceConfig{{Name: "Startup Wire", URL: feedSrv.URL + "/feed.xml"}}
+		cfg.Interests = []config.InterestConfig{{Name: "Tech", Keywords: []string{"linux"}}}
+
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatalf("iter %d: open store: %v", i, err)
+		}
+		if err := st.SeedFromConfig(context.Background(), cfg); err != nil {
+			_ = st.Close()
+			t.Fatalf("iter %d: seed config: %v", i, err)
+		}
+
+		sched, err := schedule.NewInterval(6*time.Hour, time.UTC)
+		if err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		pipe := pipeline.New(cfg, st)
+		pipe.Fetcher.AllowPrivateNetworks = true
+
+		daemonCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runLoopWithPollInterval(daemonCtx, st, pipe, sched, true, 5*time.Millisecond)
+		}()
+
+		var lastRun *store.LastRunStats
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			lr, lrErr := st.GetLastRunStats(context.Background())
+			if lrErr == nil && lr != nil {
+				lastRun = lr
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iter %d: timed out waiting for daemon shutdown", i)
+		}
+		_ = st.Close()
+
+		if lastRun == nil {
+			t.Fatalf("iter %d: startup run_immediately ingest did not run (likely skipped by refresh poll race)", i)
+		}
+		if lastRun.SourcesOK != 1 {
+			t.Fatalf("iter %d: expected SourcesOK=1, got %+v", i, lastRun)
+		}
+	}
+}
