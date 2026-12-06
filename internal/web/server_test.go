@@ -53,6 +53,9 @@ func TestWebSecurityCSRFAndForms(t *testing.T) {
 	if rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("missing expected security headers: %v", rec.Header())
 	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Errorf("Referrer-Policy = %q, want %q (no-referrer causes Origin: null on form POSTs over plain HTTP LAN)", got, "same-origin")
+	}
 
 	// Cross-origin POST must be blocked by CSRF protection.
 	form := url.Values{"name": {"Evil"}, "url": {feedSrv.URL + "/rss.xml"}}
@@ -96,6 +99,75 @@ func TestWebSecurityCSRFAndForms(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for invalid parent_id, got %d", rec.Code)
+	}
+}
+
+func TestWebPlainHTTPLANFormCSRF(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	interestID, err := st.AddInterest(ctx, nil, "Homelab", []string{"homelab", "self-hosted"}, nil, 1.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// GET /interests over plain HTTP LAN must emit Referrer-Policy: same-origin
+	// so browsers send the real Origin header (not "null") on same-origin form POSTs.
+	getReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8080/interests", nil)
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /interests returned %d", getRec.Code)
+	}
+	if got := getRec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("GET /interests Referrer-Policy = %q, want %q", got, "same-origin")
+	}
+
+	deleteURL := fmt.Sprintf("http://192.168.1.50:8080/interests/%d/delete", interestID)
+
+	// Without Sec-Fetch-Site (plain HTTP non-localhost), Origin: null must still be rejected.
+	nullReq := httptest.NewRequest(http.MethodPost, deleteURL, nil)
+	nullReq.Header.Set("Origin", "null")
+	nullRec := httptest.NewRecorder()
+	h.ServeHTTP(nullRec, nullReq)
+	if nullRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for Origin: null without Sec-Fetch-Site, got %d", nullRec.Code)
+	}
+
+	// Without Sec-Fetch-Site, a mismatched cross-origin Origin must be rejected.
+	evilReq := httptest.NewRequest(http.MethodPost, deleteURL, nil)
+	evilReq.Header.Set("Origin", "http://evil.example")
+	evilRec := httptest.NewRecorder()
+	h.ServeHTTP(evilRec, evilReq)
+	if evilRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for mismatched Origin without Sec-Fetch-Site, got %d", evilRec.Code)
+	}
+
+	// Without Sec-Fetch-Site, a matching LAN Origin succeeds and deletes the interest.
+	lanReq := httptest.NewRequest(http.MethodPost, deleteURL, nil)
+	lanReq.Header.Set("Origin", "http://192.168.1.50:8080")
+	lanRec := httptest.NewRecorder()
+	h.ServeHTTP(lanRec, lanReq)
+	if lanRec.Code != http.StatusSeeOther || lanRec.Header().Get("Location") != "/interests" {
+		t.Fatalf("expected 303 -> /interests for plain HTTP LAN POST, got %d -> %q (%s)", lanRec.Code, lanRec.Header().Get("Location"), lanRec.Body.String())
+	}
+
+	remaining, err := st.ListInterestTree(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 0 {
+		t.Errorf("expected interest %d to be deleted, got %+v", interestID, remaining)
 	}
 }
 
