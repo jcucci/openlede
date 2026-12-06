@@ -1,5 +1,5 @@
 {{define "header"}}<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="{{.Theme}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -19,11 +19,21 @@
       <a href="/sources" class="{{if eq .ActiveNav "sources"}}active{{end}}">Sources</a>
       <a href="/interests" class="{{if eq .ActiveNav "interests"}}active{{end}}">Interests</a>
       <span class="nav-spacer"></span>
-      {{if .CanIngest}}
-      <form class="inline-form" method="post" action="/ingest">
-        <button class="btn btn-primary" type="submit">Refresh Edition</button>
-      </form>
-      {{end}}
+      <div class="nav-actions">
+        <form class="theme-switcher" method="post" action="/preferences/theme">
+          <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+          <div class="theme-toggle" role="group" aria-label="Color theme">
+            <button class="theme-btn{{if eq .Theme "light"}} active{{end}}" type="submit" name="theme" value="light" aria-pressed="{{if eq .Theme "light"}}true{{else}}false{{end}}">Light</button>
+            <button class="theme-btn{{if eq .Theme "dark"}} active{{end}}" type="submit" name="theme" value="dark" aria-pressed="{{if eq .Theme "dark"}}true{{else}}false{{end}}">Dark</button>
+            <button class="theme-btn{{if eq .Theme "system"}} active{{end}}" type="submit" name="theme" value="system" aria-pressed="{{if eq .Theme "system"}}true{{else}}false{{end}}">System</button>
+          </div>
+        </form>
+        {{if .CanIngest}}
+        <form class="inline-form" method="post" action="/ingest">
+          <button class="btn btn-primary" type="submit">Refresh Edition</button>
+        </form>
+        {{end}}
+      </div>
     </nav>
     {{if or .ScheduleStatus .LastRunShort}}
     <div class="status-bar" aria-live="polite">

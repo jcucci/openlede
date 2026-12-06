@@ -144,6 +144,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /interests/{id}/delete", s.handleDeleteInterest)
 
 	mux.HandleFunc("POST /ingest", s.handleRunIngest)
+	mux.HandleFunc("POST /preferences/theme", s.handleSetTheme)
 
 	// Protect all state-changing endpoints against cross-origin CSRF via Fetch Metadata / Origin checks.
 	csrf := http.NewCrossOriginProtection()
@@ -178,6 +179,8 @@ type baseView struct {
 	SiteTitle      string
 	PageTitle      string
 	ActiveNav      string
+	Theme          string
+	ReturnTo       string
 	CanIngest      bool
 	Flash          string
 	ScheduleStatus string
@@ -190,6 +193,12 @@ type baseView struct {
 const (
 	scheduleInProgressGrace = 15 * time.Minute
 	healthDBTimeout         = 250 * time.Millisecond
+
+	themeCookieName   = "openlede_theme"
+	themeCookieMaxAge = 365 * 24 * 60 * 60
+	themeLight        = "light"
+	themeDark         = "dark"
+	themeSystem       = "system"
 )
 
 func (s *Server) now() time.Time {
@@ -199,12 +208,13 @@ func (s *Server) now() time.Time {
 	return time.Now()
 }
 
-func (s *Server) buildBaseView(ctx context.Context, pageTitle, activeNav, flash string) baseView {
-	bv, _ := s.buildBaseViewWithLoc(ctx, pageTitle, activeNav, flash)
+func (s *Server) buildBaseView(r *http.Request, pageTitle, activeNav, returnTo, flash string) baseView {
+	bv, _ := s.buildBaseViewWithLoc(r, pageTitle, activeNav, returnTo, flash)
 	return bv
 }
 
-func (s *Server) buildBaseViewWithLoc(ctx context.Context, pageTitle, activeNav, flash string) (baseView, *time.Location) {
+func (s *Server) buildBaseViewWithLoc(r *http.Request, pageTitle, activeNav, returnTo, flash string) (baseView, *time.Location) {
+	ctx := r.Context()
 	now := s.now()
 	runtimeStatus, _ := s.Store.GetRuntimeStatus(ctx)
 	schedState := runtimeStatus.Scheduler
@@ -248,6 +258,8 @@ func (s *Server) buildBaseViewWithLoc(ctx context.Context, pageTitle, activeNav,
 		SiteTitle:      s.SiteTitle,
 		PageTitle:      pageTitle,
 		ActiveNav:      activeNav,
+		Theme:          readThemePreference(r),
+		ReturnTo:       safeRedirectTarget(returnTo, "/"),
 		CanIngest:      s.Pipeline != nil || s.Store != nil,
 		Flash:          flash,
 		ScheduleStatus: schedStatus,
@@ -491,6 +503,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		title = "Edition " + ed.Date
 	}
 
+	currentURL := buildEditionURL(basePath, selectedTopic, selectedFilter)
 	data := struct {
 		baseView
 		Edition         *store.Edition
@@ -508,7 +521,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		ClearFilterURL  string
 		CurrentURL      string
 	}{
-		baseView:        s.buildBaseView(r.Context(), title, "edition", statusMessages[r.URL.Query().Get("status")]),
+		baseView:        s.buildBaseView(r, title, "edition", currentURL, statusMessages[r.URL.Query().Get("status")]),
 		Edition:         ed,
 		EditionDates:    dateLinks,
 		Groups:          groups,
@@ -522,7 +535,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		UnreadFilterURL: buildEditionURL(basePath, selectedTopic, "unread"),
 		SavedFilterURL:  buildEditionURL(basePath, selectedTopic, "saved"),
 		ClearFilterURL:  basePath,
-		CurrentURL:      buildEditionURL(basePath, selectedTopic, selectedFilter),
+		CurrentURL:      currentURL,
 	}
 	s.render(w, "edition.html", data)
 }
@@ -594,7 +607,7 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		CurrentURL string
 		TopicURL   string
 	}{
-		baseView:   s.buildBaseView(r.Context(), st.Title, "edition", flash),
+		baseView:   s.buildBaseView(r, st.Title, "edition", storyURL, flash),
 		Story:      st,
 		Articles:   articles,
 		Paragraphs: paras,
@@ -755,6 +768,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		pageTitle = "Saved Stories"
 	}
 
+	currentURL := buildSearchURL(query, topic, savedOnly)
 	data := struct {
 		baseView
 		Query        string
@@ -765,14 +779,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		TopicOptions []string
 		CurrentURL   string
 	}{
-		baseView:     s.buildBaseView(r.Context(), pageTitle, "search", ""),
+		baseView:     s.buildBaseView(r, pageTitle, "search", currentURL, ""),
 		Query:        query,
 		Topic:        topic,
 		SavedOnly:    savedOnly,
 		HasCriteria:  hasCriteria,
 		Results:      results,
 		TopicOptions: topicOptions,
-		CurrentURL:   buildSearchURL(query, topic, savedOnly),
+		CurrentURL:   currentURL,
 	}
 	s.render(w, "search.html", data)
 }
@@ -880,7 +894,7 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 		configSet[d] = struct{}{}
 	}
 
-	base, displayLoc := s.buildBaseViewWithLoc(r.Context(), "Sources", "sources", formatSourcesFlash(r.URL.Query(), knownBlocked))
+	base, displayLoc := s.buildBaseViewWithLoc(r, "Sources", "sources", "/sources", formatSourcesFlash(r.URL.Query(), knownBlocked))
 	now := s.now()
 
 	var healthyCount, warningCount, failingCount, pendingCount int
@@ -1395,7 +1409,7 @@ func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
 		baseView
 		Interests []interestRowView
 	}{
-		baseView:  s.buildBaseView(r.Context(), "Interests", "interests", ""),
+		baseView:  s.buildBaseView(r, "Interests", "interests", "/interests", ""),
 		Interests: rows,
 	}
 	s.render(w, "interests.html", data)
@@ -1575,6 +1589,71 @@ func (s *Server) handleRunIngest(w http.ResponseWriter, r *http.Request) {
 	case <-time.After(25 * time.Millisecond):
 	}
 	http.Redirect(w, r, "/?status="+status, http.StatusSeeOther)
+}
+
+func (s *Server) handleSetTheme(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	theme, ok := parseThemePreference(r.FormValue("theme"))
+	if !ok {
+		http.Error(w, "theme must be light, dark, or system", http.StatusBadRequest)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     themeCookieName,
+		Value:    theme,
+		Path:     "/",
+		MaxAge:   themeCookieMaxAge,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPSRequest(r),
+	})
+	target := safeRedirectTarget(r.FormValue("return_to"), "/")
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+func parseThemePreference(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case themeLight:
+		return themeLight, true
+	case themeDark:
+		return themeDark, true
+	case themeSystem:
+		return themeSystem, true
+	default:
+		return "", false
+	}
+}
+
+func readThemePreference(r *http.Request) string {
+	if r == nil {
+		return themeSystem
+	}
+	c, err := r.Cookie(themeCookieName)
+	if err != nil {
+		return themeSystem
+	}
+	if theme, ok := parseThemePreference(c.Value); ok {
+		return theme
+	}
+	return themeSystem
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = proto[:idx]
+	}
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data any) {
