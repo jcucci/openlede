@@ -492,7 +492,10 @@ func persistSchedulerState(ctx context.Context, st store.RuntimeRepository, sche
 	}
 }
 
-const defaultRefreshPollInterval = 2 * time.Second
+const (
+	defaultRefreshPollInterval = 2 * time.Second
+	refreshPollTimeout         = 5 * time.Second
+)
 
 func runLoop(ctx context.Context, st store.RuntimeRepository, pipe *pipeline.Pipeline, sched *schedule.Schedule, runImmediately bool) {
 	runLoopWithPollInterval(ctx, st, pipe, sched, runImmediately, defaultRefreshPollInterval)
@@ -582,7 +585,16 @@ func pollRefreshRequests(
 	defer ticker.Stop()
 
 	check := func() {
-		stats, ran, err := pipe.RunIfTriggered(ctx, st.ClaimRefreshRequest)
+		stats, ran, err := pipe.RunIfTriggered(ctx, func(claimCtx context.Context) (bool, error) {
+			pollCtx, cancel := context.WithTimeout(claimCtx, refreshPollTimeout)
+			defer cancel()
+			claimed, claimErr := st.ClaimRefreshRequest(pollCtx)
+			if claimErr != nil || !claimed {
+				return false, claimErr
+			}
+			log.Printf("remote refresh request claimed")
+			return true, nil
+		})
 		if !ran {
 			if err != nil && ctx.Err() == nil {
 				log.Printf("warning: failed to poll refresh_requested: %v", err)
