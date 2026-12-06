@@ -2006,3 +2006,73 @@ func TestServerServesWithNonSQLiteRepository(t *testing.T) {
 		t.Errorf("expected NewServer with typed nil *store.Store to normalize Store to nil")
 	}
 }
+
+func TestWebStylesheetContrastAndThemeTokens(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv, err := NewServer("OpenLede Theme", st, nil, context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/style.css", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/style.css returned %d", rec.Code)
+	}
+	css := rec.Body.String()
+
+	for _, want := range []string{
+		"--link:",
+		"--link-visited:",
+		"--link-hover:",
+		"--accent-fg:",
+		"--danger-border:",
+		"--code-bg:",
+		"color-scheme: dark;",
+		"@media (prefers-color-scheme: dark)",
+		"\na {",
+		"\na:visited {",
+		"\na:hover {",
+		"\n:focus-visible {",
+		"\ncode {",
+		"color: var(--accent-fg);",
+		"@media (max-width: 640px)",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("style.css missing expected rule/token %q", want)
+		}
+	}
+
+	extractRule := func(selector string) string {
+		t.Helper()
+		idx := strings.Index(css, "\n"+selector+" {")
+		if idx < 0 {
+			t.Fatalf("style.css missing rule %q", selector)
+		}
+		rest := css[idx+1:]
+		end := strings.Index(rest, "}")
+		if end < 0 {
+			t.Fatalf("unterminated rule %q", selector)
+		}
+		return rest[:end+1]
+	}
+
+	for _, sel := range []string{".btn-primary", ".pill.active"} {
+		rule := extractRule(sel)
+		if !strings.Contains(rule, "color: var(--accent-fg);") {
+			t.Errorf("rule %q must use color: var(--accent-fg);, got:\n%s", sel, rule)
+		}
+		lower := strings.ToLower(rule)
+		for _, forbidden := range []string{"color: #fff", "color: #ffffff", "color: white"} {
+			if strings.Contains(lower, forbidden) {
+				t.Errorf("rule %q must not hardcode %q", sel, forbidden)
+			}
+		}
+	}
+}

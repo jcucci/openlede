@@ -1,7 +1,7 @@
 {{template "header" .}}
 
 {{if .Flash}}
-<div class="edition-bar">{{.Flash}}</div>
+<div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
 {{end}}
 
 <section class="card">
@@ -29,16 +29,16 @@
         <input id="license" name="license" type="text" placeholder="e.g. CC-BY-4.0">
       </div>
     </div>
-    <p class="muted" style="font-size:0.84rem;margin:0.6rem 0 0;">
+    <p class="form-hint">
       Paste an RSS, Atom, JSON Feed, or website URL to auto-discover its feed, or choose a built-in adapter (Reddit, Lemmy, GitHub Releases, Mastodon, Bluesky).
     </p>
-    <p style="margin:0.85rem 0 0;">
-      <label style="display:inline-flex;align-items:center;gap:0.45rem;color:var(--text);">
+    <p class="form-row">
+      <label class="checkbox-label">
         <input type="checkbox" name="allow_full_copy" value="1">
         Allow storing local full-text copy (only check for open-licensed / permitted sources)
       </label>
     </p>
-    <p style="margin:0.9rem 0 0;">
+    <p class="form-actions">
       <button class="btn btn-primary" type="submit">Add Source</button>
     </p>
   </form>
@@ -69,6 +69,7 @@
     {{if gt .FailingCount 0}}<span class="pill health-failing">{{.FailingCount}} Failing</span>{{end}}
     {{if gt .PendingCount 0}}<span class="pill health-pending">{{.PendingCount}} Pending</span>{{end}}
   </div>
+  <div class="table-wrap">
   <table>
     <thead>
       <tr>
@@ -83,7 +84,7 @@
       <tr class="source-row-{{.Health}}{{if not .Enabled}} is-paused{{end}}">
         <td>
           <strong>{{.Name}}</strong>{{if .KindLabel}} <span class="pill read-badge">{{.KindLabel}}</span>{{end}}<br>
-          <span class="muted" style="font-size:0.8rem;word-break:break-all;">{{.URL}}</span>
+          <span class="source-url">{{.URL}}</span>
         </td>
         <td>
           {{if .License}}<code>{{.License}}</code>{{else}}<span class="muted">Summary + link</span>{{end}}
@@ -123,6 +124,7 @@
       {{end}}
     </tbody>
   </table>
+  </div>
   {{else}}
   <p class="muted">No sources configured yet.</p>
   {{end}}
@@ -130,7 +132,7 @@
 
 <section class="card" id="blocked-domains">
   <h2 class="topic-heading">Blocked Paywall Domains ({{len .BlockedDomains}} Custom)</h2>
-  <p class="muted" style="font-size:0.86rem;margin:0 0 0.85rem;">
+  <p class="form-intro">
     Articles from blocked domains (and their subdomains) are skipped during ingestion. Custom domains are saved in SQLite and merged with <code>config.yaml</code> defaults at runtime.
   </p>
   <form class="blocked-domain-form" method="post" action="/sources/blocked-domains">
@@ -142,7 +144,8 @@
   </form>
 
   {{if .BlockedDomains}}
-  <table style="margin-top:1rem;">
+  <div class="table-wrap table-spaced">
+  <table>
     <thead>
       <tr>
         <th>Domain</th>
@@ -155,7 +158,7 @@
       <tr>
         <td>
           <code>{{.Domain}}</code>
-          {{if .InConfig}}<span class="pill read-badge" style="margin-left:0.35rem;">Also in config</span>{{end}}
+          {{if .InConfig}}<span class="pill read-badge badge-spaced">Also in config</span>{{end}}
         </td>
         <td class="muted">{{if .CreatedAtStr}}{{.CreatedAtStr}}{{else}}&mdash;{{end}}</td>
         <td>
@@ -168,14 +171,15 @@
       {{end}}
     </tbody>
   </table>
+  </div>
   {{else}}
-  <p class="muted" style="margin:0.85rem 0 0;">No custom blocked domains yet. Add one above or click &ldquo;Mark domain paywalled&rdquo; on any story source.</p>
+  <p class="blocked-empty-note">No custom blocked domains yet. Add one above or click &ldquo;Mark domain paywalled&rdquo; on any story source.</p>
   {{end}}
 
   {{if .ConfigBlockedDomains}}
   <details class="blocked-defaults">
     <summary>Built-in &amp; config.yaml defaults ({{len .ConfigBlockedDomains}})</summary>
-    <p class="muted" style="font-size:0.82rem;margin:0.55rem 0 0.5rem;">
+    <p class="blocked-defaults-note">
       Managed via <code>paywall.blocked_domains</code> and <code>paywall.extra_blocked_domains</code> in <code>config.yaml</code>.
     </p>
     <div class="domain-chips">

@@ -1,21 +1,21 @@
 {{template "header" .}}
 
 {{if .Flash}}
-<div class="edition-bar">{{.Flash}}</div>
+<div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
 {{end}}
 
-<p><a class="btn" href="/editions/{{.Story.EditionDate}}">&larr; Back to {{.Story.EditionDate}} Edition</a></p>
+<p class="story-back"><a class="btn" href="/editions/{{.Story.EditionDate}}">&larr; Back to {{.Story.EditionDate}} Edition</a></p>
 
 <article class="card">
   <div class="topic-heading"><a class="topic-link" href="{{.TopicURL}}">{{if .Story.PrimaryTopic}}{{.Story.PrimaryTopic}}{{else}}General{{end}}</a></div>
-  <h1 class="story-title" style="font-size:1.75rem;">
+  <h1 class="story-title story-detail-title">
     {{- if .Story.IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
     {{- if .Story.Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
     {{- if .Story.ReadAt}}<span class="pill read-badge">Read</span> {{end -}}
     {{.Story.Title}}
   </h1>
   <div class="story-detail-bar">
-    <p class="muted" style="font-size:0.85rem;margin:0;">
+    <p class="story-detail-meta">
       Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} · Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} · Summarized via <code>{{.Story.Provider}}</code> · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}{{if .Story.ReadAt}} · Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}
     </p>
     <div class="story-actions">
@@ -57,16 +57,16 @@
         </form>
         {{end}}
       </div>
-      <div class="muted" style="font-size:0.85rem;">
+      <div class="source-item-meta">
         {{.SourceName}}{{if .Domain}} · <code>{{.Domain}}</code>{{end}}{{if .Author}} · {{.Author}}{{end}} · {{.PublishedAt.Format "2006-01-02 15:04 UTC"}}
         {{if .License}} · License: <code>{{.License}}</code>{{end}}
       </div>
       {{if .Excerpt}}
-      <p style="margin:0.5rem 0 0;">{{.Excerpt}}</p>
+      <p class="source-item-excerpt">{{.Excerpt}}</p>
       {{end}}
       {{if and .AllowCopy .FullText}}
-      <details style="margin-top:0.65rem;">
-        <summary style="cursor:pointer;">Read cached open-licensed copy ({{if .License}}{{.License}}{{else}}Permitted source{{end}})</summary>
+      <details class="source-copy-details">
+        <summary>Read cached open-licensed copy ({{if .License}}{{.License}}{{else}}Permitted source{{end}})</summary>
         <div class="copy-box">{{.FullText}}</div>
       </details>
       {{end}}
