@@ -196,3 +196,21 @@ docker run --rm \
 ```
 
 3. **Start the stack** and verify `http://<docker-host>:8080/healthz` returns `{"status":"ok",...}` and your editions/sources appear in the Web UI.
+
+---
+
+## 5. Interactive Setup with an AI Coding Agent (`openlede-setup` Skill)
+
+If you use an AI coding agent (**Claude Code**, **Google Antigravity**, **OpenAI Codex / Agents**, or another Agent Skills-compatible client), OpenLede includes a ready-to-use setup skill at [`.agents/skills/openlede-setup/SKILL.md`](../.agents/skills/openlede-setup/SKILL.md).
+
+The skill guides your agent through:
+- Choosing Portainer Git-stack vs. Docker Compose vs. native Linux/systemd and generating matching env vars or `config.yaml`
+- Wiring up reverse-proxy `Host` headers, timezone/wall-clock scheduling, and optional Ollama/OpenAI/Gemini summarizers & semantic embeddings
+- Iteratively crafting a hierarchical interest tree (`keywords`, `exclude`, `weight`) and validating paywall-free RSS/Atom/OPML and non-RSS sources (`github-releases`, `reddit`, `lemmy`, `mastodon`, `bluesky`)
+- Running post-deploy `/healthz` checks, troubleshooting, and WAL-safe SQLite backups
+
+### Installing the Skill
+
+- **Google Antigravity / OpenAI Codex & Agents:** Discovered automatically from `.agents/skills/openlede-setup/` when opened in this repo, or copy/symlink to `~/.agents/skills/openlede-setup` (or `~/.gemini/config/skills/openlede-setup`).
+- **Claude Code:** Symlink or copy into `.claude/skills/openlede-setup` or `~/.claude/skills/openlede-setup`.
+- **Any supported client via `npx skills`:** Run `npx skills add jcucci/openlede`.

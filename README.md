@@ -95,6 +95,25 @@ summarizer:
   model: "llama3.2"
 ```
 
+## AI Agent Setup Skill (Claude Code, Google Antigravity, OpenAI Agents & Others)
+
+OpenLede ships with a portable, client-agnostic Agent Skill in [`.agents/skills/openlede-setup/SKILL.md`](.agents/skills/openlede-setup/SKILL.md) (following the open Agent Skills specification) so homelabbers can interactively deploy, configure, verify, and tune their local OpenLede instance — including building a tailored hierarchical interest tree and paywall-free source list.
+
+- **Google Antigravity & OpenAI Codex / Agents (automatic):** Clone or open this repository — `.agents/skills/openlede-setup/` is discovered automatically as a workspace skill. For global use outside the repo, copy or symlink `.agents/skills/openlede-setup` into `~/.agents/skills/openlede-setup` (or `~/.gemini/config/skills/openlede-setup` for Antigravity).
+- **Claude Code:** Copy or symlink `.agents/skills/openlede-setup` into `.claude/skills/openlede-setup` (project-local) or `~/.claude/skills/openlede-setup` (global):
+  ```bash
+  mkdir -p ~/.claude/skills
+  ln -s "$(pwd)/.agents/skills/openlede-setup" ~/.claude/skills/openlede-setup
+  ```
+- **Cross-agent CLI (`skills`):** Install into any supported client from GitHub:
+  ```bash
+  npx skills add jcucci/openlede
+  ```
+
+Once installed, ask your agent something like: *"Use the openlede-setup skill to help me deploy OpenLede on my Docker VM and build my initial topics and news sources."*
+
+---
+
 ## Architecture & Roadmap
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data model, pipeline stages, and planned milestones.
