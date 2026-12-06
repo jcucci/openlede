@@ -1,6 +1,7 @@
 .git
 .github
 .gitignore
+.agents/
 bin/
 data/
 *.db
