@@ -141,6 +141,7 @@ type Article struct {
 	PublishedAt    time.Time
 	Excerpt        string
 	FullText       string
+	TransientText  string // optional in-memory extracted text used only for summarization; never persisted to SQLite
 	License        string
 	AllowCopy      bool
 	PaywallStatus  string // "free", "paywalled", "unknown"

@@ -28,6 +28,7 @@ services:
       # OPENLEDE_AI_PROVIDER: ollama
       # OPENLEDE_AI_ENDPOINT: http://host.docker.internal:11434
       # OPENLEDE_AI_MODEL: llama3.2
+      # OPENLEDE_AI_DETAIL_LEVEL: standard
       # OPENLEDE_AI_API_KEY: ${OPENLEDE_AI_API_KEY:-}
     volumes:
       - ./config.yaml:/app/config.yaml:ro

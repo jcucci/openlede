@@ -373,7 +373,12 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	}
 
 	// Step 3: persist results sequentially into storage.
+	// Retain extracted full text transiently in memory for the current run's
+	// summarization pass without persisting copyrighted copies in SQLite.
 	sourceUpsertFailed := make(map[int64]bool)
+	transientTextByID := make(map[int64]string)
+	transientTextByURL := make(map[string]string)
+	transientFetched := make(map[string]bool)
 	for i, a := range analyzed {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
@@ -395,6 +400,17 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			sourceUpsertFailed[candidates[i].source.ID] = true
 			log.Printf("upsert article %q: %v", a.article.CanonicalURL, err)
 			continue
+		}
+		if p.Cfg.Ingest.FetchArticlePages {
+			transientFetched[a.article.CanonicalURL] = true
+		}
+		if a.analysisText != "" {
+			if artID > 0 && len(a.analysisText) > len(transientTextByID[artID]) {
+				transientTextByID[artID] = a.analysisText
+			}
+			if len(a.analysisText) > len(transientTextByURL[a.article.CanonicalURL]) {
+				transientTextByURL[a.article.CanonicalURL] = a.analysisText
+			}
 		}
 		if activeEmbedder != nil && len(a.embedding) > 0 && !a.embeddingCached {
 			if embErr := p.Store.UpsertArticleEmbedding(ctx, store.ArticleEmbedding{
@@ -549,22 +565,43 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		}
 	}
 	targetProvider := summarize.TargetProvider(p.Summarizer)
+	targetDetailLevel := summarize.TargetDetailLevel(p.Summarizer)
+	if targetDetailLevel == "" {
+		targetDetailLevel = config.NormalizeDetailLevel(p.Cfg.Summarizer.DetailLevel)
+	}
+
+	clusterKeys := make([]string, len(clusters))
+	inputHashes := make([]string, len(clusters))
+	cacheMiss := make([]bool, len(clusters))
+	for i, cl := range clusters {
+		key := cl.Key
+		if key == "" {
+			key = store.ClusterKeyFromArticles(cl.Articles)
+		}
+		clusterKeys[i] = key
+		inputHashes[i] = summarize.SummaryInputHashWithDetail(cl.PrimaryTopic, cl.Articles, targetDetailLevel)
+		if cached, ok := cachedByKey[key]; !ok || !canReuseCachedSummary(cached, inputHashes[i], targetProvider) {
+			cacheMiss[i] = true
+		}
+	}
+
+	if err := p.hydrateMissingTransientTexts(ctx, detector, clusters, cacheMiss, transientTextByID, transientTextByURL, transientFetched); err != nil {
+		return stats, err
+	}
 
 	stories := make([]store.Story, 0, len(clusters))
 	articleTotal := 0
 	updatesBuilt := 0
-	for _, cl := range clusters {
+	for i, cl := range clusters {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
 		}
-		clusterKey := cl.Key
-		if clusterKey == "" {
-			clusterKey = store.ClusterKeyFromArticles(cl.Articles)
-		}
-		inputHash := summarize.SummaryInputHash(cl.PrimaryTopic, cl.Articles)
+		clusterKey := clusterKeys[i]
+		inputHash := inputHashes[i]
 
 		var sum summarize.Summary
-		if cached, ok := cachedByKey[clusterKey]; ok && canReuseCachedSummary(cached, inputHash, targetProvider) {
+		if !cacheMiss[i] {
+			cached := cachedByKey[clusterKey]
 			sum = summarize.Summary{
 				Title:    cached.Title,
 				Brief:    cached.BriefSummary,
@@ -573,8 +610,9 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			}
 			stats.SummariesReused++
 		} else {
+			sumArticles := prepareSummaryArticles(cl.Articles, transientTextByID, transientTextByURL)
 			var err error
-			sum, err = p.Summarizer.Summarize(ctx, cl.PrimaryTopic, cl.Articles)
+			sum, err = p.Summarizer.Summarize(ctx, cl.PrimaryTopic, sumArticles)
 			if err != nil {
 				if ctx.Err() != nil {
 					return stats, ctx.Err()
@@ -765,6 +803,160 @@ func canReuseCachedSummary(cached store.Story, inputHash, targetProvider string)
 		targetProvider != "" &&
 		cached.Provider == targetProvider &&
 		strings.TrimSpace(cached.BriefSummary) != ""
+}
+
+const maxOnTheFlySummaryFetches = 5
+
+// hydrateMissingTransientTexts concurrently fetches extracted text (bounded by
+// Ingest.Concurrency) for cache-miss cluster articles that were ingested in an
+// earlier run and have no persisted FullText. Extracted text is kept strictly in
+// memory in transientByID/transientByURL and never persisted to SQLite.
+func (p *Pipeline) hydrateMissingTransientTexts(
+	ctx context.Context,
+	detector *paywall.Detector,
+	clusters []dedup.Cluster,
+	cacheMiss []bool,
+	transientByID map[int64]string,
+	transientByURL map[string]string,
+	fetchedURLs map[string]bool,
+) error {
+	if !p.Cfg.Ingest.FetchArticlePages || p.Fetcher == nil {
+		return nil
+	}
+
+	var toFetch []store.Article
+	for ci, cl := range clusters {
+		if !cacheMiss[ci] {
+			continue
+		}
+		perCluster := 0
+		for _, a := range cl.Articles {
+			if perCluster >= maxOnTheFlySummaryFetches {
+				break
+			}
+			if a.FullText != "" {
+				continue
+			}
+			if a.ID > 0 && len(transientByID[a.ID]) > 0 {
+				continue
+			}
+			if len(transientByURL[a.CanonicalURL]) > 0 {
+				continue
+			}
+			if fetchedURLs[a.CanonicalURL] {
+				continue
+			}
+			fetchedURLs[a.CanonicalURL] = true
+			toFetch = append(toFetch, a)
+			perCluster++
+		}
+	}
+	if len(toFetch) == 0 {
+		return nil
+	}
+
+	concurrency := p.Cfg.Ingest.Concurrency
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	extracted := make([]string, len(toFetch))
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for i, art := range toFetch {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(idx int, a store.Article) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			txt, err := p.fetchTransientText(ctx, detector, a)
+			if err == nil {
+				extracted[idx] = txt
+			}
+		}(i, art)
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	for i, a := range toFetch {
+		txt := extracted[i]
+		if txt == "" {
+			continue
+		}
+		if len(txt) > len(transientByURL[a.CanonicalURL]) {
+			transientByURL[a.CanonicalURL] = txt
+		}
+		if a.ID > 0 && len(txt) > len(transientByID[a.ID]) {
+			transientByID[a.ID] = txt
+		}
+	}
+	return nil
+}
+
+// prepareSummaryArticles returns a shallow copy of articles hydrated with transient
+// extracted full text (in memory only, never persisted to SQLite) for summarization.
+func prepareSummaryArticles(
+	articles []store.Article,
+	transientByID map[int64]string,
+	transientByURL map[string]string,
+) []store.Article {
+	out := make([]store.Article, len(articles))
+	copy(out, articles)
+	for i := range out {
+		a := &out[i]
+		if a.ID > 0 {
+			if txt := transientByID[a.ID]; len(txt) > len(a.FullText) && len(txt) > len(a.TransientText) {
+				a.TransientText = txt
+			}
+		}
+		if txt := transientByURL[a.CanonicalURL]; len(txt) > len(a.FullText) && len(txt) > len(a.TransientText) {
+			a.TransientText = txt
+		}
+	}
+	return out
+}
+
+func (p *Pipeline) fetchTransientText(ctx context.Context, detector *paywall.Detector, art store.Article) (string, error) {
+	fetchURL := strings.TrimSpace(art.OriginalURL)
+	if fetchURL == "" {
+		fetchURL = strings.TrimSpace(art.CanonicalURL)
+	}
+	if fetchURL == "" {
+		return "", nil
+	}
+	if detector != nil && (detector.IsBlockedURL(fetchURL) || detector.IsBlockedURL(art.CanonicalURL)) {
+		return "", nil
+	}
+	body, code, finalURL, err := p.Fetcher.Get(ctx, fetchURL)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	canonical := art.CanonicalURL
+	if finalURL != "" {
+		if detector != nil && detector.IsBlockedURL(finalURL) {
+			return "", nil
+		}
+		canonical = ingest.CanonicalizeURL(finalURL)
+	}
+	if err != nil {
+		return "", nil
+	}
+	if detector == nil {
+		return "", nil
+	}
+	verdict := detector.Analyze(canonical, code, string(body), art.License, art.AllowCopy)
+	if verdict.Status != paywall.StatusFree {
+		return "", nil
+	}
+	return verdict.ExtractedText, nil
 }
 
 func (p *Pipeline) scoreTopics(title, body string, interestTree []store.Interest, sem *topics.SemanticOptions) topics.MatchResult {

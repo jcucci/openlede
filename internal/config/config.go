@@ -123,10 +123,41 @@ type PaywallConfig struct {
 	AllowedCopyLicenses []string `yaml:"allowed_copy_licenses"`
 }
 
+const (
+	DetailLevelConcise       = "concise"
+	DetailLevelStandard      = "standard"
+	DetailLevelComprehensive = "comprehensive"
+)
+
+// ParseDetailLevel normalizes a summarizer detail_level value to one of
+// "concise", "standard", or "comprehensive". It returns ok=false when a
+// non-empty input is unrecognized (defaulting the returned value to "standard").
+func ParseDetailLevel(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case DetailLevelConcise:
+		return DetailLevelConcise, true
+	case DetailLevelStandard, "":
+		return DetailLevelStandard, true
+	case DetailLevelComprehensive:
+		return DetailLevelComprehensive, true
+	default:
+		return DetailLevelStandard, false
+	}
+}
+
+// NormalizeDetailLevel normalizes a summarizer detail_level value to one of
+// "concise", "standard", or "comprehensive", defaulting to "standard".
+func NormalizeDetailLevel(raw string) string {
+	lvl, _ := ParseDetailLevel(raw)
+	return lvl
+}
+
 type SummarizerConfig struct {
 	// Provider: "extractive", "ollama", "openai", or "gemini".
 	Provider        string `yaml:"provider"`
 	FallbackToLocal bool   `yaml:"fallback_to_local"`
+	// DetailLevel controls summary verbosity: "concise", "standard" (default), or "comprehensive".
+	DetailLevel string `yaml:"detail_level"`
 	// Endpoint and Model default per provider inside summarize.New() when empty.
 	Endpoint       string `yaml:"endpoint"`
 	Model          string `yaml:"model"`
@@ -236,6 +267,7 @@ func Default() *Config {
 		Summarizer: SummarizerConfig{
 			Provider:        "extractive",
 			FallbackToLocal: true,
+			DetailLevel:     DetailLevelStandard,
 			APIKeyEnv:       "OPENLEDE_AI_API_KEY",
 			TimeoutSeconds:  45,
 		},
@@ -312,6 +344,9 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("OPENLEDE_AI_MODEL"); v != "" {
 		cfg.Summarizer.Model = v
 	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AI_DETAIL_LEVEL")); v != "" {
+		cfg.Summarizer.DetailLevel = v
+	}
 	embedEnabledSet := false
 	if v := strings.TrimSpace(os.Getenv("OPENLEDE_EMBED_ENABLED")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -370,6 +405,12 @@ func normalizeConfig(cfg *Config) {
 	}
 	if cfg.Summarizer.Provider == "" {
 		cfg.Summarizer.Provider = "extractive"
+	}
+	if lvl, ok := ParseDetailLevel(cfg.Summarizer.DetailLevel); !ok {
+		log.Printf("warning: unknown summarizer.detail_level %q; defaulting to %q", cfg.Summarizer.DetailLevel, lvl)
+		cfg.Summarizer.DetailLevel = lvl
+	} else {
+		cfg.Summarizer.DetailLevel = lvl
 	}
 	if cfg.Summarizer.APIKeyEnv == "" {
 		cfg.Summarizer.APIKeyEnv = "OPENLEDE_AI_API_KEY"
