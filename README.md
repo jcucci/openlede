@@ -15,6 +15,7 @@ No inbox spam, no algorithmic outrage feeds, no paywall dead-ends — just one c
   - `ollama`: Local/LAN LLM summarization via Ollama (`llama3.2`, `qwen2.5`, `gemma3`, etc.).
   - `openai`: Any OpenAI-compatible API endpoint (OpenAI, OpenRouter, Groq, vLLM, llama.cpp).
   - `gemini`: Google Gemini REST API (header auth).
+  - `anthropic`: Anthropic Claude Messages API (header auth).
   - Automatic fallback to local `extractive` mode if your LLM is offline.
 - **Add Sources Over Time**: Manage RSS, Atom, and JSON Feed sources via `config.yaml`, the Web UI (`/sources`), or CLI (`openlede source add ...`).
 - **Docker / Homelab & Local Linux Ready**: Single CGO-free binary with SQLite (WAL mode). First-class support for homelab Docker VMs (Portainer / Docker Compose with split `aggregator` + `web` containers) as well as running natively on Linux.
@@ -82,7 +83,7 @@ openlede source list
 
 ---
 
-## Enabling AI Summaries (Ollama / OpenAI / Gemini)
+## Enabling AI Summaries (Ollama / OpenAI / Gemini / Anthropic)
 
 Set via `config.yaml` or container environment variables (`OPENLEDE_AI_PROVIDER`, `OPENLEDE_AI_ENDPOINT`, `OPENLEDE_AI_MODEL`, `OPENLEDE_AI_DETAIL_LEVEL`, `OPENLEDE_AI_API_KEY`):
 

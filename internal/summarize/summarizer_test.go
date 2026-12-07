@@ -30,6 +30,16 @@ func TestProviderDefaults(t *testing.T) {
 	if ol.Endpoint != "http://127.0.0.1:11434" || ol.Model != "llama3.2" {
 		t.Errorf("unexpected ollama defaults: endpoint=%q model=%q", ol.Endpoint, ol.Model)
 	}
+
+	an := New(config.SummarizerConfig{Provider: "anthropic", APIKeyEnv: "TEST_API_KEY", FallbackToLocal: false}).(*AnthropicSummarizer)
+	if an.Endpoint != "https://api.anthropic.com" || an.Model != "claude-haiku-4-5" || an.APIKey != "secret-123" || an.Name() != "anthropic:claude-haiku-4-5" {
+		t.Errorf("unexpected anthropic defaults: endpoint=%q model=%q apiKey=%q name=%q", an.Endpoint, an.Model, an.APIKey, an.Name())
+	}
+
+	cl := New(config.SummarizerConfig{Provider: "claude", APIKeyEnv: "TEST_API_KEY", FallbackToLocal: false}).(*AnthropicSummarizer)
+	if cl.Endpoint != "https://api.anthropic.com" || cl.Model != "claude-haiku-4-5" || cl.Name() != "anthropic:claude-haiku-4-5" {
+		t.Errorf("unexpected claude alias defaults: endpoint=%q model=%q name=%q", cl.Endpoint, cl.Model, cl.Name())
+	}
 }
 
 func TestGeminiHeaderAuthAndNoQueryLeak(t *testing.T) {
@@ -204,6 +214,9 @@ func TestDetailLevelPropagationAndTargetDetailLevel(t *testing.T) {
 	fb := New(config.SummarizerConfig{Provider: "ollama", DetailLevel: "COMPREHENSIVE", FallbackToLocal: true}).(*FallbackSummarizer)
 	if got := TargetDetailLevel(fb); got != config.DetailLevelComprehensive {
 		t.Errorf("expected TargetDetailLevel(fallback)=comprehensive, got %q", got)
+	}
+	if fb := New(config.SummarizerConfig{Provider: "anthropic", APIKeyEnv: "TEST_API_KEY", DetailLevel: "comprehensive", FallbackToLocal: true}).(*FallbackSummarizer); TargetProvider(fb) != "anthropic:claude-haiku-4-5" || TargetDetailLevel(fb) != config.DetailLevelComprehensive {
+		t.Errorf("unexpected anthropic fallback target: provider=%q detail=%q", TargetProvider(fb), TargetDetailLevel(fb))
 	}
 	if got := TargetDetailLevel(nil); got != "" {
 		t.Errorf("expected TargetDetailLevel(nil)=\"\", got %q", got)
@@ -619,11 +632,104 @@ func TestProviderTokenUsageAndCostCalculation(t *testing.T) {
 			t.Fatalf("unexpected extractive usage: %+v", res)
 		}
 	})
+
+	t.Run("anthropic_usage_pricing_and_overrides", func(t *testing.T) {
+		var includeUsage bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			resp := map[string]any{
+				"id":   "msg_123",
+				"type": "message",
+				"role": "assistant",
+				"content": []map[string]string{
+					{"type": "text", "text": `{"title":"Claude Headline","brief":"Claude brief.","detailed":"Claude detailed."}`},
+				},
+			}
+			if includeUsage {
+				resp["usage"] = map[string]int{
+					"input_tokens":  2000,
+					"output_tokens": 400,
+				}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		// 1. Default model with built-in pricing (claude-haiku-4-5: $1.00/1M in, $5.00/1M out).
+		includeUsage = true
+		an := &AnthropicSummarizer{Endpoint: srv.URL, Model: "claude-haiku-4-5", APIKey: "k", Client: srv.Client()}
+		res, err := an.Summarize(context.Background(), "Tech", art)
+		if err != nil {
+			t.Fatalf("Anthropic Summarize failed: %v", err)
+		}
+		// (2000*1.00 + 400*5.00) / 1e6 = 0.004
+		if res.Provider != "anthropic:claude-haiku-4-5" || res.PromptTokens != 2000 || res.CompletionTokens != 400 || !res.CostKnown {
+			t.Fatalf("unexpected Anthropic usage: %+v", res)
+		}
+		assertAlmostEqual(t, "claude-haiku-4-5 cost", res.CostUSD, 0.004)
+
+		// 2. Dated snapshot model resolves built-in base pricing (claude-sonnet-4-5-20250929: $3/$15).
+		anSnap := &AnthropicSummarizer{Endpoint: srv.URL, Model: "claude-sonnet-4-5-20250929", APIKey: "k", Client: srv.Client()}
+		resSnap, err := anSnap.Summarize(context.Background(), "Tech", art)
+		if err != nil {
+			t.Fatalf("Anthropic snapshot Summarize failed: %v", err)
+		}
+		// (2000*3.00 + 400*15.00) / 1e6 = 0.012
+		if resSnap.Provider != "anthropic:claude-sonnet-4-5-20250929" || !resSnap.CostKnown {
+			t.Fatalf("unexpected Anthropic snapshot usage: %+v", resSnap)
+		}
+		assertAlmostEqual(t, "claude-sonnet-4-5 snapshot cost", resSnap.CostUSD, 0.012)
+
+		// 3. Omitted usage leaves CostKnown=false.
+		includeUsage = false
+		resNoUsage, err := an.Summarize(context.Background(), "Tech", art)
+		if err != nil {
+			t.Fatalf("Anthropic Summarize (no usage) failed: %v", err)
+		}
+		if resNoUsage.PromptTokens != 0 || resNoUsage.CompletionTokens != 0 || resNoUsage.CostKnown || resNoUsage.CostUSD != 0 {
+			t.Errorf("expected unknown cost when usage omitted, got %+v", resNoUsage)
+		}
+
+		// 4. Unpriced custom model captures tokens with CostKnown=false.
+		includeUsage = true
+		anCustom := &AnthropicSummarizer{Endpoint: srv.URL, Model: "claude-custom-internal", APIKey: "k", Client: srv.Client()}
+		resCustom, err := anCustom.Summarize(context.Background(), "Tech", art)
+		if err != nil {
+			t.Fatalf("Anthropic custom Summarize failed: %v", err)
+		}
+		if resCustom.PromptTokens != 2000 || resCustom.CompletionTokens != 400 || resCustom.CostKnown || resCustom.CostUSD != 0 {
+			t.Errorf("expected tokens captured and CostKnown=false for unpriced model, got %+v", resCustom)
+		}
+
+		// 5. Config pricing override via summarize.New(cfg) overrides built-in rates.
+		t.Setenv("TEST_ANTHROPIC_KEY", "k")
+		s := New(config.SummarizerConfig{
+			Provider:        "anthropic",
+			Endpoint:        srv.URL,
+			Model:           "claude-haiku-4-5",
+			APIKeyEnv:       "TEST_ANTHROPIC_KEY",
+			FallbackToLocal: false,
+			Pricing: map[string]config.ModelPricing{
+				"anthropic:claude-haiku-4-5": {InputPer1M: 0.50, OutputPer1M: 2.50},
+			},
+		})
+		resOverride, err := s.Summarize(context.Background(), "Tech", art)
+		if err != nil {
+			t.Fatalf("Anthropic override Summarize failed: %v", err)
+		}
+		// (2000*0.50 + 400*2.50) / 1e6 = 0.002
+		if !resOverride.CostKnown {
+			t.Fatalf("expected CostKnown=true with config override, got %+v", resOverride)
+		}
+		assertAlmostEqual(t, "anthropic override cost", resOverride.CostUSD, 0.002)
+	})
 }
 
 func TestPricingRegistryLookupAndSplitProviderModel(t *testing.T) {
 	if prov, mod := SplitProviderModel("gemini:gemini-2.5-flash"); prov != "gemini" || mod != "gemini-2.5-flash" {
 		t.Errorf("SplitProviderModel(gemini) = (%q, %q)", prov, mod)
+	}
+	if prov, mod := SplitProviderModel("anthropic:claude-haiku-4-5"); prov != "anthropic" || mod != "claude-haiku-4-5" {
+		t.Errorf("SplitProviderModel(anthropic) = (%q, %q)", prov, mod)
 	}
 	if prov, mod := SplitProviderModel("ollama:llama3.2:latest"); prov != "ollama" || mod != "llama3.2:latest" {
 		t.Errorf("SplitProviderModel(ollama tag) = (%q, %q)", prov, mod)
@@ -660,6 +766,18 @@ func TestPricingRegistryLookupAndSplitProviderModel(t *testing.T) {
 	if pGem, ok := DefaultPricingRegistry().Lookup("gemini", "models/gemini-2.5-flash-preview-05-20"); !ok || pGem.InputPer1M != 0.30 {
 		t.Errorf("expected models/ + preview fallback for gemini-2.5-flash, got (%+v, %v)", pGem, ok)
 	}
+	if pClaudeHaiku, ok := DefaultPricingRegistry().Lookup("anthropic", "claude-haiku-4-5-20251001"); !ok || pClaudeHaiku.InputPer1M != 1.00 || pClaudeHaiku.OutputPer1M != 5.00 {
+		t.Errorf("expected dated YYYYMMDD fallback for claude-haiku-4-5, got (%+v, %v)", pClaudeHaiku, ok)
+	}
+	if pClaudeSonnet, ok := DefaultPricingRegistry().Lookup("anthropic", "claude-sonnet-4-6"); !ok || pClaudeSonnet.InputPer1M != 3.00 || pClaudeSonnet.OutputPer1M != 15.00 {
+		t.Errorf("expected built-in pricing for claude-sonnet-4-6, got (%+v, %v)", pClaudeSonnet, ok)
+	}
+	if pClaudeOpus, ok := DefaultPricingRegistry().Lookup("anthropic", "claude-opus-4-6"); !ok || pClaudeOpus.InputPer1M != 5.00 || pClaudeOpus.OutputPer1M != 25.00 {
+		t.Errorf("expected built-in pricing for claude-opus-4-6, got (%+v, %v)", pClaudeOpus, ok)
+	}
+	if _, ok := DefaultPricingRegistry().Lookup("anthropic", "claude-haiku-4-5-custom-unpriced"); ok {
+		t.Errorf("expected unknown custom Claude variant not to falsely match built-in pricing")
+	}
 	if _, ok := DefaultPricingRegistry().Lookup("openai", "gpt-4.1-custom-unpriced"); ok {
 		t.Errorf("expected unknown custom variant not to falsely match built-in pricing")
 	}
@@ -674,6 +792,23 @@ func TestPricingRegistryLookupAndSplitProviderModel(t *testing.T) {
 	}
 	if p, ok := regModelsPrefix.Lookup("gemini", "models/custom-gem"); !ok || p.InputPer1M != 0.11 || p.OutputPer1M != 0.22 {
 		t.Errorf("expected models/ bare override to match, got (%+v, %v)", p, ok)
+	}
+
+	// Override keys using the "claude:" alias must normalize to "anthropic:",
+	// while explicit "anthropic:" overrides retain precedence when both exist.
+	regClaudeAlias := NewPricingRegistry(map[string]config.ModelPricing{
+		"claude:claude-haiku-4-5":     {InputPer1M: 0.77, OutputPer1M: 3.33},
+		"claude:claude-sonnet-4-5":    {InputPer1M: 1.11, OutputPer1M: 2.22},
+		"anthropic:claude-sonnet-4-5": {InputPer1M: 4.44, OutputPer1M: 8.88},
+	})
+	if p, ok := regClaudeAlias.Lookup("anthropic", "claude-haiku-4-5"); !ok || p.InputPer1M != 0.77 || p.OutputPer1M != 3.33 {
+		t.Errorf("expected claude: alias override to match anthropic lookup, got (%+v, %v)", p, ok)
+	}
+	if p, ok := regClaudeAlias.Lookup("claude", "claude-haiku-4-5"); !ok || p.InputPer1M != 0.77 || p.OutputPer1M != 3.33 {
+		t.Errorf("expected claude lookup to match normalized override, got (%+v, %v)", p, ok)
+	}
+	if p, ok := regClaudeAlias.Lookup("anthropic", "claude-sonnet-4-5"); !ok || p.InputPer1M != 4.44 || p.OutputPer1M != 8.88 {
+		t.Errorf("expected canonical anthropic: override to beat claude: alias, got (%+v, %v)", p, ok)
 	}
 }
 
@@ -762,6 +897,300 @@ func TestEmptyUsageObjectAndFailedParseBilling(t *testing.T) {
 		}
 		if fbRes.FailedUsage == nil || fbRes.FailedUsage.Provider != "openai:gpt-4o-mini" || fbRes.FailedUsage.PromptTokens != 1000 || fbRes.FailedUsage.CompletionTokens != 200 || !fbRes.FailedUsage.CostKnown {
 			t.Fatalf("expected FailedUsage preserved through fallback, got %+v", fbRes.FailedUsage)
+		}
+	})
+}
+
+func TestAnthropicRequestHeadersPayloadAndResponse(t *testing.T) {
+	type capturedReq struct {
+		Method      string
+		Path        string
+		RawQuery    string
+		APIKey      string
+		Version     string
+		ContentType string
+		Body        struct {
+			Model     string `json:"model"`
+			MaxTokens int    `json:"max_tokens"`
+			System    string `json:"system"`
+			Messages  []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+	}
+
+	var last capturedReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		last = capturedReq{
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			RawQuery:    r.URL.RawQuery,
+			APIKey:      r.Header.Get("x-api-key"),
+			Version:     r.Header.Get("anthropic-version"),
+			ContentType: r.Header.Get("Content-Type"),
+		}
+		if err := json.NewDecoder(r.Body).Decode(&last.Body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":   "msg_test_01",
+			"type": "message",
+			"role": "assistant",
+			"content": []map[string]string{
+				{"type": "thinking", "text": "internal scratchpad should be ignored"},
+				{"type": "text", "text": "```json\n{\"title\":\"Anthropic Headline\",\"brief\":\"Concise lede.\","},
+				{"type": "text", "text": "\"detailed\":\"Paragraph one.\\n\\nParagraph two.\"}\n```"},
+			},
+			"usage": map[string]int{
+				"input_tokens":  1500,
+				"output_tokens": 300,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	articles := []store.Article{{
+		SourceName:    "NPR News",
+		CanonicalURL:  "https://npr.org/story-42",
+		Title:         "Raw Article Title",
+		Excerpt:       "Short RSS blurb.",
+		TransientText: "Full extracted article detailing the 4,500-kilometer fiber deployment.",
+	}}
+
+	cases := []struct {
+		detailLevel   string
+		wantMaxTokens int
+	}{
+		{config.DetailLevelConcise, 1024},
+		{config.DetailLevelStandard, 2048},
+		{config.DetailLevelComprehensive, 4096},
+	}
+
+	for _, tc := range cases {
+		t.Run("detail_"+tc.detailLevel, func(t *testing.T) {
+			a := &AnthropicSummarizer{
+				Endpoint:    srv.URL,
+				Model:       "claude-haiku-4-5",
+				APIKey:      "sk-ant-secret-key",
+				DetailLevel: tc.detailLevel,
+				Client:      srv.Client(),
+			}
+			res, err := a.Summarize(context.Background(), "Technology", articles)
+			if err != nil {
+				t.Fatalf("Anthropic Summarize (%s) failed: %v", tc.detailLevel, err)
+			}
+			if last.Method != http.MethodPost || last.Path != "/v1/messages" {
+				t.Errorf("unexpected request %s %s, want POST /v1/messages", last.Method, last.Path)
+			}
+			if last.RawQuery != "" {
+				t.Errorf("expected empty query string (no credential leak), got %q", last.RawQuery)
+			}
+			if last.APIKey != "sk-ant-secret-key" {
+				t.Errorf("expected x-api-key header, got %q", last.APIKey)
+			}
+			if last.Version != anthropicAPIVersion {
+				t.Errorf("expected anthropic-version %q, got %q", anthropicAPIVersion, last.Version)
+			}
+			if last.ContentType != "application/json" {
+				t.Errorf("expected Content-Type application/json, got %q", last.ContentType)
+			}
+			if last.Body.Model != "claude-haiku-4-5" {
+				t.Errorf("expected model claude-haiku-4-5, got %q", last.Body.Model)
+			}
+			if last.Body.MaxTokens != tc.wantMaxTokens {
+				t.Errorf("detail_level=%s max_tokens = %d, want %d", tc.detailLevel, last.Body.MaxTokens, tc.wantMaxTokens)
+			}
+			if last.Body.System != systemPromptFor(tc.detailLevel) {
+				t.Errorf("system prompt mismatch for detail_level=%s", tc.detailLevel)
+			}
+			if len(last.Body.Messages) != 1 || last.Body.Messages[0].Role != "user" {
+				t.Fatalf("expected single user message, got %+v", last.Body.Messages)
+			}
+			userMsg := last.Body.Messages[0].Content
+			if !strings.Contains(userMsg, "<source_articles>") || !strings.Contains(userMsg, "</source_articles>") {
+				t.Errorf("expected <source_articles> guardrails in user message: %q", userMsg)
+			}
+			if !strings.Contains(userMsg, "4,500-kilometer fiber deployment") {
+				t.Errorf("expected transient article text forwarded to Anthropic user prompt: %q", userMsg)
+			}
+			if res.Title != "Anthropic Headline" || res.Brief != "Concise lede." || res.Detailed != "Paragraph one.\n\nParagraph two." {
+				t.Errorf("unexpected parsed summary: %+v", res)
+			}
+			if res.Provider != "anthropic:claude-haiku-4-5" {
+				t.Errorf("unexpected provider identity: %q", res.Provider)
+			}
+			if res.PromptTokens != 1500 || res.CompletionTokens != 300 || !res.CostKnown {
+				t.Errorf("unexpected usage metadata: %+v", res)
+			}
+		})
+	}
+}
+
+func TestAnthropicEndpointNormalization(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "https://api.anthropic.com/v1/messages"},
+		{"https://api.anthropic.com", "https://api.anthropic.com/v1/messages"},
+		{"https://api.anthropic.com/", "https://api.anthropic.com/v1/messages"},
+		{"https://api.anthropic.com/v1", "https://api.anthropic.com/v1/messages"},
+		{"https://api.anthropic.com/v1/", "https://api.anthropic.com/v1/messages"},
+		{"https://api.anthropic.com/v1/messages", "https://api.anthropic.com/v1/messages"},
+		{"https://api.anthropic.com/v1/messages/", "https://api.anthropic.com/v1/messages"},
+		{"https://proxy.example.com/anthropic", "https://proxy.example.com/anthropic/v1/messages"},
+		{"https://proxy.example.com/anthropic/v1", "https://proxy.example.com/anthropic/v1/messages"},
+		{"https://proxy.example.com/v1?api-version=1", "https://proxy.example.com/v1/messages?api-version=1"},
+		{"https://proxy.example.com/anthropic?foo=bar", "https://proxy.example.com/anthropic/v1/messages?foo=bar"},
+		{"https://proxy.example.com/anthropic/v1/messages/?foo=bar", "https://proxy.example.com/anthropic/v1/messages?foo=bar"},
+	}
+	for _, tc := range cases {
+		if got := anthropicMessagesURL(tc.in); got != tc.want {
+			t.Errorf("anthropicMessagesURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	var seenPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content": []map[string]string{
+				{"type": "text", "text": `{"title":"H","brief":"Brief.","detailed":"Detail."}`},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	art := []store.Article{{Title: "T", Excerpt: "Some excerpt text."}}
+	for _, ep := range []string{srv.URL, srv.URL + "/", srv.URL + "/v1", srv.URL + "/v1/", srv.URL + "/v1/messages"} {
+		a := &AnthropicSummarizer{Endpoint: ep, Model: "claude-haiku-4-5", APIKey: "k", Client: srv.Client()}
+		if _, err := a.Summarize(context.Background(), "Tech", art); err != nil {
+			t.Fatalf("Summarize(%q) failed: %v", ep, err)
+		}
+	}
+	for i, p := range seenPaths {
+		if p != "/v1/messages" {
+			t.Errorf("request[%d] path = %q, want /v1/messages", i, p)
+		}
+	}
+}
+
+func TestAnthropicErrorsAndFallback(t *testing.T) {
+	art := []store.Article{{
+		SourceName:   "Open Wire",
+		CanonicalURL: "https://openwire.example/claude-err",
+		Title:        "Anthropic Fallback Story",
+		Excerpt:      "Enough context for a fallback extractive summary sentence with forty characters.",
+	}}
+
+	t.Run("missing_api_key_returns_error_without_request", func(t *testing.T) {
+		called := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		a := &AnthropicSummarizer{Endpoint: srv.URL, Model: "claude-haiku-4-5", APIKey: "", Client: srv.Client()}
+		_, err := a.Summarize(context.Background(), "Tech", art)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "missing api key") {
+			t.Fatalf("expected missing API key error, got %v", err)
+		}
+		if called {
+			t.Errorf("expected no HTTP request when API key is missing")
+		}
+	})
+
+	t.Run("http_error_falls_back_to_extractive", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		a := &AnthropicSummarizer{Endpoint: srv.URL, Model: "claude-haiku-4-5", APIKey: "sk-ant-secret", Client: srv.Client()}
+		_, err := a.Summarize(context.Background(), "Tech", art)
+		if err == nil || !strings.Contains(err.Error(), "http 429") {
+			t.Fatalf("expected HTTP 429 error, got %v", err)
+		}
+		if strings.Contains(err.Error(), "sk-ant-secret") {
+			t.Errorf("API key must never appear in error message: %v", err)
+		}
+
+		fb := &FallbackSummarizer{Primary: a, Fallback: &ExtractiveSummarizer{}}
+		fbRes, fbErr := fb.Summarize(context.Background(), "Tech", art)
+		if fbErr != nil {
+			t.Fatalf("FallbackSummarizer failed: %v", fbErr)
+		}
+		if fbRes.Provider != "extractive" || strings.TrimSpace(fbRes.Brief) == "" {
+			t.Errorf("expected extractive fallback summary, got %+v", fbRes)
+		}
+	})
+
+	t.Run("empty_usage_object_reports_unknown_cost", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": []map[string]string{
+					{"type": "text", "text": `{"title":"H","brief":"Brief.","detailed":"Detail."}`},
+				},
+				"usage": map[string]any{},
+			})
+		}))
+		defer srv.Close()
+
+		a := &AnthropicSummarizer{Endpoint: srv.URL, Model: "claude-haiku-4-5", APIKey: "k", Client: srv.Client()}
+		res, err := a.Summarize(context.Background(), "Tech", art)
+		if err != nil {
+			t.Fatalf("Anthropic Summarize failed: %v", err)
+		}
+		if res.CostKnown || res.CostUSD != 0 {
+			t.Errorf("expected empty usage object to leave CostKnown=false, got %+v", res)
+		}
+	})
+
+	t.Run("empty_content_and_malformed_json_preserve_billed_usage_through_fallback", func(t *testing.T) {
+		var mode string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			resp := map[string]any{
+				"usage": map[string]int{
+					"input_tokens":  1000,
+					"output_tokens": 200,
+				},
+			}
+			if mode == "empty" {
+				resp["content"] = []map[string]string{}
+			} else {
+				resp["content"] = []map[string]string{
+					{"type": "text", "text": "not valid json"},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		a := &AnthropicSummarizer{Endpoint: srv.URL, Model: "claude-haiku-4-5", APIKey: "k", Client: srv.Client()}
+		fb := &FallbackSummarizer{Primary: a, Fallback: &ExtractiveSummarizer{}}
+
+		for _, m := range []string{"empty", "malformed"} {
+			mode = m
+			partial, err := a.Summarize(context.Background(), "Tech", art)
+			if err == nil {
+				t.Fatalf("mode %q: expected error", m)
+			}
+			if partial.Provider != "anthropic:claude-haiku-4-5" || partial.PromptTokens != 1000 || partial.CompletionTokens != 200 || !partial.CostKnown {
+				t.Fatalf("mode %q: expected billed usage preserved alongside error, got %+v", m, partial)
+			}
+			fbRes, fbErr := fb.Summarize(context.Background(), "Tech", art)
+			if fbErr != nil {
+				t.Fatalf("mode %q: FallbackSummarizer failed: %v", m, fbErr)
+			}
+			if fbRes.Provider != "extractive" {
+				t.Errorf("mode %q: expected extractive fallback, got %+v", m, fbRes)
+			}
+			if fbRes.FailedUsage == nil || fbRes.FailedUsage.Provider != "anthropic:claude-haiku-4-5" || fbRes.FailedUsage.PromptTokens != 1000 || fbRes.FailedUsage.CompletionTokens != 200 || !fbRes.FailedUsage.CostKnown {
+				t.Fatalf("mode %q: expected FailedUsage preserved through fallback, got %+v", m, fbRes.FailedUsage)
+			}
 		}
 	})
 }

@@ -39,11 +39,11 @@ Environment variables always override values loaded from `config.yaml` (or built
 
 | Variable | Default | Notes |
 |---|---|---|
-| `OPENLEDE_AI_PROVIDER` | `extractive` | One of `extractive`, `ollama`, `openai`, `gemini`. |
-| `OPENLEDE_AI_ENDPOINT` | *(provider default)* | `ollama`: `http://127.0.0.1:11434`; `openai`: `https://api.openai.com/v1` (any OpenAI-compatible API); `gemini`: `https://generativelanguage.googleapis.com/v1beta`. |
-| `OPENLEDE_AI_MODEL` | *(provider default)* | `ollama`: `llama3.2`; `openai`: `gpt-4o-mini`; `gemini`: `gemini-2.5-flash`. |
+| `OPENLEDE_AI_PROVIDER` | `extractive` | One of `extractive`, `ollama`, `openai`, `gemini`, `anthropic`. |
+| `OPENLEDE_AI_ENDPOINT` | *(provider default)* | `ollama`: `http://127.0.0.1:11434`; `openai`: `https://api.openai.com/v1` (any OpenAI-compatible API); `gemini`: `https://generativelanguage.googleapis.com/v1beta`; `anthropic`: `https://api.anthropic.com`. |
+| `OPENLEDE_AI_MODEL` | *(provider default)* | `ollama`: `llama3.2`; `openai`: `gpt-4o-mini`; `gemini`: `gemini-2.5-flash`; `anthropic`: `claude-haiku-4-5`. |
 | `OPENLEDE_AI_DETAIL_LEVEL` | `standard` | Summary verbosity/depth: `concise`, `standard`, or `comprehensive`. |
-| `OPENLEDE_AI_API_KEY` | *(empty)* | Read from env var named by `summarizer.api_key_env` (defaults to `OPENLEDE_AI_API_KEY`). Used for `openai` and `gemini`. |
+| `OPENLEDE_AI_API_KEY` | *(empty)* | Read from env var named by `summarizer.api_key_env` (defaults to `OPENLEDE_AI_API_KEY`). Used for `openai`, `gemini`, and `anthropic`. |
 
 - `summarizer.fallback_to_local` defaults to `true`: if the configured LLM is unreachable or errors, OpenLede falls back to `extractive` summaries and automatically retries the primary provider on future runs when it recovers.
 - Cluster summaries are cached by a deterministic SHA-256 hash of topic + ordered member articles, so unchanged stories are not re-summarized.

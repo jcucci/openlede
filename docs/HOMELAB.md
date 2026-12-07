@@ -31,10 +31,10 @@ The Portainer stack in [`deploy/portainer/stack.yml`](../deploy/portainer/stack.
 | `OPENLEDE_BIND` | `0.0.0.0` | Host interface to bind (`0.0.0.0` for LAN access, or `127.0.0.1` when fronting with a local reverse proxy). |
 | `OPENLEDE_TITLE` | `OpenLede Daily` | Masthead title displayed in the Web UI. |
 | `OPENLEDE_IMAGE` | `ghcr.io/jcucci/openlede:latest` | Container image tag (pin a release tag like `ghcr.io/jcucci/openlede:v0.2.0` if preferred). |
-| `OPENLEDE_AI_PROVIDER` | `extractive` | Summarizer provider: `extractive` (offline default), `ollama`, `openai`, or `gemini`. |
+| `OPENLEDE_AI_PROVIDER` | `extractive` | Summarizer provider: `extractive` (offline default), `ollama`, `openai`, `gemini`, or `anthropic`. |
 | `OPENLEDE_AI_ENDPOINT` | *(provider default)* | Custom LLM endpoint (e.g. `http://host.docker.internal:11434` for Ollama on the Docker host, or a LAN IP). |
-| `OPENLEDE_AI_MODEL` | *(provider default)* | Model name (e.g. `llama3.2`, `qwen2.5`, `gpt-4o-mini`, `gemini-2.5-flash`). |
-| `OPENLEDE_AI_API_KEY` | *(empty)* | API key for `openai` or `gemini` providers. |
+| `OPENLEDE_AI_MODEL` | *(provider default)* | Model name (e.g. `llama3.2`, `qwen2.5`, `gpt-4o-mini`, `gemini-2.5-flash`, `claude-haiku-4-5`). |
+| `OPENLEDE_AI_API_KEY` | *(empty)* | API key for `openai`, `gemini`, or `anthropic` providers. |
 
 5. Click **Deploy the stack**.
 6. Wait a few seconds for the initial ingestion pass to complete, then open `http://<docker-host>:8080`.
@@ -205,7 +205,7 @@ If you use an AI coding agent (**Claude Code**, **Google Antigravity**, **OpenAI
 
 The skill guides your agent through:
 - Choosing Portainer Git-stack vs. Docker Compose vs. native Linux/systemd and generating matching env vars or `config.yaml`
-- Wiring up reverse-proxy `Host` headers, timezone/wall-clock scheduling, and optional Ollama/OpenAI/Gemini summarizers & semantic embeddings
+- Wiring up reverse-proxy `Host` headers, timezone/wall-clock scheduling, and optional Ollama/OpenAI/Gemini/Anthropic summarizers & semantic embeddings
 - Iteratively crafting a hierarchical interest tree (`keywords`, `exclude`, `weight`) and validating paywall-free RSS/Atom/OPML and non-RSS sources (`github-releases`, `reddit`, `lemmy`, `mastodon`, `bluesky`)
 - Running post-deploy `/healthz` checks, troubleshooting, and WAL-safe SQLite backups
 

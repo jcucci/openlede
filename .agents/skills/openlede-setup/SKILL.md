@@ -4,7 +4,7 @@ description: >-
   Guides homelabbers and local users through deploying, configuring, verifying,
   and tuning OpenLede. Use when a user wants to install or run OpenLede locally
   or on a Docker VM (Portainer Git-stack, Docker Compose, or native Linux/systemd),
-  configure timezone/scheduling, reverse proxies, Ollama/OpenAI/Gemini summarization,
+  configure timezone/scheduling, reverse proxies, Ollama/OpenAI/Gemini/Anthropic summarization,
   or semantic embeddings, build or iterate on hierarchical interests and paywall-free
   sources (RSS/Atom/JSON Feed, OPML, Reddit, Lemmy, GitHub Releases, Mastodon,
   Bluesky), or troubleshoot and back up a running OpenLede instance.
@@ -24,7 +24,7 @@ Read only the reference files needed for the user's current step:
 ## Guardrails
 
 - **Never commit secrets or personal runtime files.** Keep `config.yaml`, `config.local.yaml`, `.env`, and `*.db` untracked (they are already in `.gitignore`). Never paste API keys (`OPENLEDE_AI_API_KEY`, `OPENLEDE_EMBED_API_KEY`) into committed files or logs.
-- **Start offline, then layer AI.** Verify feed ingestion, topic matching, and paywall filtering with the default `extractive` summarizer first before troubleshooting Ollama, OpenAI, Gemini, or semantic embeddings.
+- **Start offline, then layer AI.** Verify feed ingestion, topic matching, and paywall filtering with the default `extractive` summarizer first before troubleshooting Ollama, OpenAI, Gemini, Anthropic, or semantic embeddings.
 - **Respect SQLite WAL mode.** Never advise copying `openlede.db` with plain `cp` while containers are running; use SQLite's online `.backup` command as UID `10001` (`openlede`) or stop both `aggregator` and `web` first.
 - **Preserve the `Host` header behind reverse proxies.** OpenLede enforces CSRF protection via Go's `http.CrossOriginProtection` (`Sec-Fetch-Site` / `Origin` vs. `Host`) on all state-changing `POST` routes.
 - **Respect content licensing.** Set `allow_full_copy: true` only when a source explicitly carries a permitted open license (e.g., `CC-BY-4.0`, `CC-BY-SA-4.0`, `CC-BY-ND-4.0`, `CC0-1.0`, `PUBLIC-DOMAIN`). All other sources must remain metadata + summary + canonical outbound links.
@@ -44,7 +44,7 @@ Before editing files or running commands, gather the user's constraints concisel
    - **Native Linux binary / `systemd --user`** (`make build` + `openlede run` or units under `deploy/systemd/`).
 2. **Access model:** Direct LAN (`OPENLEDE_BIND=0.0.0.0`), local-only behind a reverse proxy (`OPENLEDE_BIND=127.0.0.1` + Caddy/Traefik/Nginx), or private VPN (Tailscale/WireGuard). Remind the user OpenLede is a single-user app with no built-in login screen.
 3. **Timezone & schedule:** IANA `TZ` (e.g. `America/New_York`) and daily wall-clock `OPENLEDE_RUN_AT` (e.g. `06:30` or `06:30,18:00`) vs. polling `OPENLEDE_INTERVAL` (default `6h`).
-4. **AI summarizer & embeddings:** Start with offline `extractive`, or configure `ollama` (local host or LAN IP), `openai`, or `gemini` — plus optional semantic `embeddings`.
+4. **AI summarizer & embeddings:** Start with offline `extractive`, or configure `ollama` (local host or LAN IP), `openai`, `gemini`, or `anthropic` — plus optional semantic `embeddings`.
 5. **Interests & starter sources:** Domains, hobbies, teams, tech stacks, regional news, favorite feeds/repos/communities, and topics to explicitly exclude.
 
 Load [references/homelab-operations.md](./references/homelab-operations.md) and [references/config-and-env.md](./references/config-and-env.md) as needed to generate the deployment config or environment variable table.

@@ -25,7 +25,7 @@ Sources (RSS / Atom / JSON Feed)
 [4. Dedup & Clustering]     ──► Exact hash dedup + title/bigram Jaccard clustering
         │                       Collapse N articles on same event -> 1 Story
         ▼
-[5. Pluggable Summarizer]   ──► Ollama / OpenAI / Gemini -> Brief + Detailed summary
+[5. Pluggable Summarizer]   ──► Ollama / OpenAI / Gemini / Anthropic -> Brief + Detailed summary
         │                       (Automatic fallback to local Extractive summarizer)
         ▼
 [6. Daily Edition Snapshot] ──► Saved in SQLite -> Served by Web UI (/, /stories/{id})
@@ -47,7 +47,7 @@ Sources (RSS / Atom / JSON Feed)
 - Domain blocklist + HTML/JSON-LD paywall detection + CC license detection
 - Hierarchical interest tree with exclusions and specificity weighting
 - Exact + Jaccard bigram story clustering
-- Pluggable summarizers (`extractive`, `ollama`, `openai`, `gemini`) with fallback
+- Pluggable summarizers (`extractive`, `ollama`, `openai`, `gemini`, `anthropic`) with fallback
 - Embedded editorial Web UI (editions, story details, sources, interests)
 - Linux `systemd` units + 2-container `docker-compose.yml`
 

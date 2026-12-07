@@ -42,23 +42,24 @@ paywall:
     - APACHE-2.0
 
 summarizer:
-  # Options: "extractive" (offline, zero-LLM), "ollama", "openai", "gemini"
+  # Options: "extractive" (offline, zero-LLM), "ollama", "openai", "gemini", "anthropic"
   provider: "extractive"
   fallback_to_local: true
   # Summary depth/verbosity: "concise", "standard" (default), or "comprehensive"
   # Can also be overridden via OPENLEDE_AI_DETAIL_LEVEL.
   detail_level: "standard"
   # endpoint & model automatically pick provider defaults when omitted:
-  #   ollama -> http://127.0.0.1:11434 / llama3.2
-  #   openai -> https://api.openai.com/v1 / gpt-4o-mini (set OPENLEDE_AI_API_KEY)
-  #   gemini -> https://generativelanguage.googleapis.com/v1beta / gemini-2.5-flash (set OPENLEDE_AI_API_KEY)
+  #   ollama    -> http://127.0.0.1:11434 / llama3.2
+  #   openai    -> https://api.openai.com/v1 / gpt-4o-mini (set OPENLEDE_AI_API_KEY)
+  #   gemini    -> https://generativelanguage.googleapis.com/v1beta / gemini-2.5-flash (set OPENLEDE_AI_API_KEY)
+  #   anthropic -> https://api.anthropic.com / claude-haiku-4-5 (set OPENLEDE_AI_API_KEY)
   # endpoint: ""
   # model: ""
   api_key_env: "OPENLEDE_AI_API_KEY"
   timeout_seconds: 45
   # Optional per-model pricing overrides (USD per 1M input/output tokens).
   # Keys may be "provider:model" (e.g. "openai:gpt-4o-mini") or just "model".
-  # Built-in defaults cover common OpenAI and Gemini models; ollama and extractive default to $0.
+  # Built-in defaults cover common OpenAI, Gemini, and Anthropic Claude models; ollama and extractive default to $0.
   # pricing:
   #   gpt-4o-mini:
   #     input_per_1m: 0.15
@@ -66,6 +67,9 @@ summarizer:
   #   gemini:gemini-2.5-flash:
   #     input_per_1m: 0.30
   #     output_per_1m: 2.50
+  #   anthropic:claude-haiku-4-5:
+  #     input_per_1m: 1.00
+  #     output_per_1m: 5.00
 
 embeddings:
   # Optional semantic deduplication and topic matching using vector embeddings.
