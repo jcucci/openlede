@@ -35,13 +35,15 @@
         {{end}}
       </div>
     </nav>
-    {{if or .ScheduleStatus .LastRunShort}}
+    {{if or .ScheduleStatus .LastRunShort .MonthlyAISpend.Label}}
     <div class="status-bar" aria-live="polite">
       <span class="status-dot{{if .RefreshStatus}} status-dot-{{.RefreshStatus}}{{end}}" aria-hidden="true"></span>
       <div class="status-items">
         {{if .ScheduleStatus}}<span>{{.ScheduleStatus}}</span>{{end}}
         {{if and .ScheduleStatus .LastRunShort}}<span class="status-sep" aria-hidden="true">&middot;</span>{{end}}
         {{if .LastRunShort}}<span>{{.LastRunShort}}</span>{{end}}
+        {{if and (or .ScheduleStatus .LastRunShort) .MonthlyAISpend.Label}}<span class="status-sep" aria-hidden="true">&middot;</span>{{end}}
+        {{if .MonthlyAISpend.Label}}<a class="status-spend" href="/usage"{{if .MonthlyAISpend.Tooltip}} title="{{.MonthlyAISpend.Tooltip}}"{{end}}>{{.MonthlyAISpend.Label}}</a>{{end}}
       </div>
     </div>
     {{end}}
@@ -49,11 +51,13 @@
 {{end}}
 
 {{define "footer"}}
-  {{if or .LastRunDetail .NextRunFooter}}
+  {{if or .LastRunDetail .NextRunFooter .MonthlyAISpend.Label}}
   <footer class="site-footer" aria-live="polite">
     {{if .LastRunDetail}}<span>{{.LastRunDetail}}</span>{{end}}
     {{if and .LastRunDetail .NextRunFooter}}<span class="status-sep" aria-hidden="true">&middot;</span>{{end}}
     {{if .NextRunFooter}}<span>{{.NextRunFooter}}</span>{{end}}
+    {{if and (or .LastRunDetail .NextRunFooter) .MonthlyAISpend.Label}}<span class="status-sep" aria-hidden="true">&middot;</span>{{end}}
+    {{if .MonthlyAISpend.Label}}<a class="status-spend" href="/usage"{{if .MonthlyAISpend.Tooltip}} title="{{.MonthlyAISpend.Tooltip}}"{{end}}>{{.MonthlyAISpend.Label}}</a>{{end}}
   </footer>
   {{end}}
 </div>

@@ -1826,13 +1826,15 @@ func TestWebAddAndRetryNonRSSSourceAdapter(t *testing.T) {
 type memoryWebRepo struct {
 	store.Repository // nil embed; panics if an unexpected method is called
 
-	edition       *store.Edition
-	sources       []store.Source
-	interests     []store.Interest
-	runtimeStatus store.RuntimeStatus
-	refreshQueued bool
-	readMarked    bool
-	savedMarked   bool
+	edition        *store.Edition
+	sources        []store.Source
+	interests      []store.Interest
+	runtimeStatus  store.RuntimeStatus
+	aiUsageSummary store.AIUsageSummary
+	aiUsageCalls   int
+	refreshQueued  bool
+	readMarked     bool
+	savedMarked    bool
 }
 
 func (m *memoryWebRepo) Close() error { return nil }
@@ -1913,6 +1915,10 @@ func (m *memoryWebRepo) RequestRefresh(context.Context) (store.RefreshRequest, b
 	m.refreshQueued = true
 	return store.RefreshRequest{State: store.RefreshStatePending, RequestedAt: time.Now().UTC()}, true, nil
 }
+func (m *memoryWebRepo) GetAIUsageSummary(context.Context, time.Time, time.Time) (store.AIUsageSummary, error) {
+	m.aiUsageCalls++
+	return m.aiUsageSummary, nil
+}
 
 func TestServerServesWithNonSQLiteRepository(t *testing.T) {
 	now := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)
@@ -1958,6 +1964,7 @@ func TestServerServesWithNonSQLiteRepository(t *testing.T) {
 		{"/stories/42", "Web UI works seamlessly against any store.Repository implementation"},
 		{"/sources", "Memory Feed"},
 		{"/interests", "Technology"},
+		{"/usage", "June 2026 AI Usage"},
 		{"/healthz", `"status":"ok"`},
 	} {
 		rec := httptest.NewRecorder()
@@ -1968,6 +1975,17 @@ func TestServerServesWithNonSQLiteRepository(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), tc.want) {
 			t.Errorf("GET %s body missing %q", tc.path, tc.want)
 		}
+	}
+
+	// Verify GET /usage for the current month only queries GetAIUsageSummary once (no duplicate header+body query).
+	beforeCalls := repo.aiUsageCalls
+	usageRec := httptest.NewRecorder()
+	h.ServeHTTP(usageRec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	if usageRec.Code != http.StatusOK {
+		t.Fatalf("GET /usage returned %d", usageRec.Code)
+	}
+	if got := repo.aiUsageCalls - beforeCalls; got != 1 {
+		t.Errorf("expected GET /usage (current month) to call GetAIUsageSummary once, called %d times", got)
 	}
 
 	// State-changing endpoints work with zero auth friction in single-user mode.
@@ -2322,6 +2340,7 @@ func TestWebThemePreferenceSwitcher(t *testing.T) {
 		{"/search?q=theme&saved=1", "/search?q=theme&saved=1"},
 		{"/sources", "/sources"},
 		{"/interests", "/interests"},
+		{"/usage", "/usage"},
 	}
 	for _, mode := range []string{"light", "dark", "system"} {
 		for _, page := range pages {
@@ -2527,5 +2546,424 @@ func TestFormatStoryCostAndIntCommasEdgeCases(t *testing.T) {
 	}
 	if got := formatIntCommas(-1234567); got != "-1,234,567" {
 		t.Errorf("formatIntCommas(-1234567) = %q, want -1,234,567", got)
+	}
+}
+
+func TestCalendarMonthBoundsTimezoneHandling(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Negative UTC offset + year rollover: Dec 2026 in America/New_York (EST = UTC-5).
+	start, end, label := calendarMonthBounds(time.Date(2026, 12, 15, 10, 0, 0, 0, ny), ny)
+	if wantStart := time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC); !start.Equal(wantStart) {
+		t.Errorf("NY Dec start = %v, want %v", start, wantStart)
+	}
+	if wantEnd := time.Date(2027, 1, 1, 5, 0, 0, 0, time.UTC); !end.Equal(wantEnd) {
+		t.Errorf("NY Dec end = %v, want %v", end, wantEnd)
+	}
+	if label != "Dec" {
+		t.Errorf("NY Dec label = %q, want Dec", label)
+	}
+
+	// Positive UTC offset crossing month boundary ahead of UTC:
+	// 2026-11-30T16:00:00Z is already 2026-12-01 01:00 JST in Tokyo.
+	start, end, label = calendarMonthBounds(time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC), tokyo)
+	if wantStart := time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC); !start.Equal(wantStart) {
+		t.Errorf("Tokyo Dec start = %v, want %v", start, wantStart)
+	}
+	if wantEnd := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC); !end.Equal(wantEnd) {
+		t.Errorf("Tokyo Dec end = %v, want %v", end, wantEnd)
+	}
+	if label != "Dec" {
+		t.Errorf("Tokyo Dec label = %q, want Dec", label)
+	}
+
+	// DST transition month (March 2026 in America/New_York: EST -> EDT).
+	start, end, label = calendarMonthBounds(time.Date(2026, 3, 15, 12, 0, 0, 0, ny), ny)
+	if wantStart := time.Date(2026, 3, 1, 5, 0, 0, 0, time.UTC); !start.Equal(wantStart) {
+		t.Errorf("NY Mar start = %v, want %v", start, wantStart)
+	}
+	if wantEnd := time.Date(2026, 4, 1, 4, 0, 0, 0, time.UTC); !end.Equal(wantEnd) {
+		t.Errorf("NY Mar end = %v, want %v", end, wantEnd)
+	}
+	if label != "Mar" {
+		t.Errorf("NY Mar label = %q, want Mar", label)
+	}
+
+	// Leap-year February 2028 in UTC.
+	start, end, label = calendarMonthBounds(time.Date(2028, 2, 29, 23, 0, 0, 0, time.UTC), time.UTC)
+	if wantStart := time.Date(2028, 2, 1, 0, 0, 0, 0, time.UTC); !start.Equal(wantStart) {
+		t.Errorf("Leap Feb start = %v, want %v", start, wantStart)
+	}
+	if wantEnd := time.Date(2028, 3, 1, 0, 0, 0, 0, time.UTC); !end.Equal(wantEnd) {
+		t.Errorf("Leap Feb end = %v, want %v", end, wantEnd)
+	}
+	if label != "Feb" {
+		t.Errorf("Leap Feb label = %q, want Feb", label)
+	}
+}
+
+func TestFormatMonthlyAISpendCases(t *testing.T) {
+	// Empty -> hidden.
+	if got := formatMonthlyAISpend(store.AIUsageSummary{}, "Dec"); got.Label != "" {
+		t.Errorf("expected empty spend hidden, got %+v", got)
+	}
+	// Extractive-only -> hidden.
+	if got := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount: 3,
+		Breakdown: []store.AIUsageBreakdown{{Operation: store.AIUsageOpSummarize, Provider: "extractive", CallCount: 3}},
+	}, "Dec"); got.Label != "" {
+		t.Errorf("expected extractive-only spend hidden, got %+v", got)
+	}
+	// Ollama-only -> Free (local).
+	ollamaDisp := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount:        4,
+		PromptTokens:     3200,
+		CompletionTokens: 800,
+		CostUSD:          0,
+		Breakdown: []store.AIUsageBreakdown{{
+			Operation: store.AIUsageOpSummarize, Provider: "ollama", Model: "llama3.2",
+			CallCount: 4, PromptTokens: 3200, CompletionTokens: 800,
+		}},
+	}, "Dec")
+	if ollamaDisp.Label != "Dec AI spend: Free (local)" {
+		t.Errorf("ollama label = %q, want %q", ollamaDisp.Label, "Dec AI spend: Free (local)")
+	}
+	if !strings.Contains(ollamaDisp.Tooltip, "4 calls") || !strings.Contains(ollamaDisp.Tooltip, "ollama:llama3.2") {
+		t.Errorf("ollama tooltip missing details: %q", ollamaDisp.Tooltip)
+	}
+
+	// Priced cloud multi-operation -> $0.14.
+	pricedDisp := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount:        18,
+		PromptTokens:     40000,
+		CompletionTokens: 8000,
+		CostUSD:          0.14,
+		Breakdown: []store.AIUsageBreakdown{
+			{Operation: store.AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash", CallCount: 15, CostUSD: 0.12},
+			{Operation: "embed", Provider: "openai", Model: "text-embedding-3-small", CallCount: 3, CostUSD: 0.02},
+		},
+	}, "Dec")
+	if pricedDisp.Label != "Dec AI spend: $0.14" {
+		t.Errorf("priced label = %q, want %q", pricedDisp.Label, "Dec AI spend: $0.14")
+	}
+	if !strings.Contains(pricedDisp.Tooltip, "18 calls") || !strings.Contains(pricedDisp.Tooltip, "40,000 input + 8,000 output tokens") ||
+		!strings.Contains(pricedDisp.Tooltip, "summarize (gemini:gemini-2.5-flash)") || !strings.Contains(pricedDisp.Tooltip, "embed (openai:text-embedding-3-small)") {
+		t.Errorf("priced tooltip missing expected breakdown: %q", pricedDisp.Tooltip)
+	}
+
+	// Sub-cent cloud cost keeps 4 decimals; micro cost uses <$0.0001.
+	subCent := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount: 2, CostUSD: 0.0042,
+		Breakdown: []store.AIUsageBreakdown{{Operation: store.AIUsageOpSummarize, Provider: "openai", Model: "gpt-4o-mini", CallCount: 2, CostUSD: 0.0042}},
+	}, "Dec")
+	if subCent.Label != "Dec AI spend: $0.0042" {
+		t.Errorf("sub-cent label = %q, want %q", subCent.Label, "Dec AI spend: $0.0042")
+	}
+	micro := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount: 1, CostUSD: 0.00005,
+		Breakdown: []store.AIUsageBreakdown{{Operation: store.AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash-lite", CallCount: 1, CostUSD: 0.00005}},
+	}, "Dec")
+	if micro.Label != "Dec AI spend: <$0.0001" {
+		t.Errorf("micro label = %q, want %q", micro.Label, "Dec AI spend: <$0.0001")
+	}
+
+	// Mixed priced + unpriced -> $0.14+ with pricing hint in tooltip.
+	mixed := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount: 5, CostUSD: 0.14, UnknownCostCalls: 2,
+		Breakdown: []store.AIUsageBreakdown{
+			{Operation: store.AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash", CallCount: 3, CostUSD: 0.14},
+			{Operation: "grade", Provider: "openai", Model: "custom-grader", CallCount: 2, UnknownCostCalls: 2},
+		},
+	}, "Dec")
+	if mixed.Label != "Dec AI spend: $0.14+" {
+		t.Errorf("mixed label = %q, want %q", mixed.Label, "Dec AI spend: $0.14+")
+	}
+	if !strings.Contains(mixed.Tooltip, "2 calls unpriced") || !strings.Contains(mixed.Tooltip, "summarizer.pricing") {
+		t.Errorf("mixed tooltip missing unpriced hint: %q", mixed.Tooltip)
+	}
+
+	// Mixed micro cost (<$0.0001) + unpriced -> "$0.00+" (never contradictory "<$0.0001+").
+	microMixed := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount: 2, CostUSD: 0.00004, UnknownCostCalls: 1,
+		Breakdown: []store.AIUsageBreakdown{
+			{Operation: store.AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash-lite", CallCount: 1, CostUSD: 0.00004},
+			{Operation: "grade", Provider: "openai", Model: "custom-grader", CallCount: 1, UnknownCostCalls: 1},
+		},
+	}, "Dec")
+	if microMixed.Label != "Dec AI spend: $0.00+" {
+		t.Errorf("micro mixed label = %q, want %q", microMixed.Label, "Dec AI spend: $0.00+")
+	}
+
+	// Extractive rows mixed with LLM rows are excluded consistently from totals and tooltip.
+	mixedExtractive := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount: 5, PromptTokens: 1000, CompletionTokens: 200, CostUSD: 0.14,
+		Breakdown: []store.AIUsageBreakdown{
+			{Operation: store.AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash", CallCount: 2, PromptTokens: 1000, CompletionTokens: 200, CostUSD: 0.14},
+			{Operation: store.AIUsageOpSummarize, Provider: "extractive", CallCount: 3},
+		},
+	}, "Dec")
+	if mixedExtractive.Label != "Dec AI spend: $0.14" || !strings.HasPrefix(mixedExtractive.Tooltip, "2 calls ·") || strings.Contains(mixedExtractive.Tooltip, "extractive") {
+		t.Errorf("expected extractive rows excluded from totals and tooltip, got %+v", mixedExtractive)
+	}
+
+	// All unpriced -> Cost n/a.
+	unpriced := formatMonthlyAISpend(store.AIUsageSummary{
+		CallCount: 3, UnknownCostCalls: 3,
+		Breakdown: []store.AIUsageBreakdown{{Operation: store.AIUsageOpSummarize, Provider: "openai", Model: "my-custom", CallCount: 3, UnknownCostCalls: 3}},
+	}, "Dec")
+	if unpriced.Label != "Dec AI spend: Cost n/a" {
+		t.Errorf("unpriced label = %q, want %q", unpriced.Label, "Dec AI spend: Cost n/a")
+	}
+
+	// Non-finite cost guard -> Cost n/a.
+	nanDisp := formatMonthlyAISpend(store.AIUsageSummary{CallCount: 1, CostUSD: math.NaN()}, "Dec")
+	if nanDisp.Label != "Dec AI spend: Cost n/a" {
+		t.Errorf("NaN label = %q, want %q", nanDisp.Label, "Dec AI spend: Cost n/a")
+	}
+}
+
+func TestWebMonthlyAISpendDisplayAndUsagePage(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede Spend", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run server clock in America/New_York on Dec 10, 2026.
+	srv.nowFunc = func() time.Time { return time.Date(2026, 12, 10, 9, 0, 0, 0, ny) }
+	h := srv.Handler()
+
+	// 1. With no AI usage, status bar and footer are omitted and /usage renders clean empty state.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "status-spend") || strings.Contains(rec.Body.String(), "AI spend") {
+		t.Errorf("expected no AI spend display when ledger is empty")
+	}
+
+	usageRec := httptest.NewRecorder()
+	h.ServeHTTP(usageRec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	if usageRec.Code != http.StatusOK {
+		t.Fatalf("GET /usage (empty) returned %d", usageRec.Code)
+	}
+	if !strings.Contains(usageRec.Body.String(), "No AI Usage Recorded for December 2026") {
+		t.Errorf("expected empty state on /usage, got:\n%s", usageRec.Body.String())
+	}
+	if strings.Contains(usageRec.Body.String(), "<script") {
+		t.Errorf("/usage must not emit <script> tags")
+	}
+
+	// 2. Record usage across timezone boundaries and operations:
+	//    - Nov 30 21:00 EST (2026-12-01T02:00:00Z) -> belongs to November, NOT December in America/New_York.
+	//    - Dec 1 00:15 EST  (2026-12-01T05:15:00Z) -> December summarize (gemini:gemini-2.5-flash, $0.10).
+	//    - Dec 31 22:00 EST (2027-01-01T03:00:00Z) -> December embed (openai:text-embedding-3-small, $0.04).
+	for _, u := range []store.AIUsage{
+		{
+			CreatedAt:        time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC),
+			Operation:        store.AIUsageOpSummarize,
+			Provider:         "openai",
+			Model:            "gpt-4o",
+			PromptTokens:     5000,
+			CompletionTokens: 1000,
+			CostUSD:          0.95,
+			CostKnown:        true,
+		},
+		{
+			CreatedAt:        time.Date(2026, 12, 1, 5, 15, 0, 0, time.UTC),
+			Operation:        store.AIUsageOpSummarize,
+			Provider:         "gemini",
+			Model:            "gemini-2.5-flash",
+			PromptTokens:     12000,
+			CompletionTokens: 2500,
+			CostUSD:          0.10,
+			CostKnown:        true,
+		},
+		{
+			CreatedAt:        time.Date(2027, 1, 1, 3, 0, 0, 0, time.UTC),
+			Operation:        "embed",
+			Provider:         "openai",
+			Model:            "text-embedding-3-small",
+			PromptTokens:     8000,
+			CompletionTokens: 0,
+			CostUSD:          0.04,
+			CostKnown:        true,
+		},
+	} {
+		if _, err := st.RecordAIUsage(ctx, u); err != nil {
+			t.Fatalf("RecordAIUsage: %v", err)
+		}
+	}
+
+	// 3. Layout renders "Dec AI spend: $0.14" in status-bar and site-footer (excluding the Nov 30 EST $0.95 call).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `class="status-bar"`) || !strings.Contains(body, `class="site-footer"`) {
+		t.Errorf("expected both status-bar and site-footer visible when monthly AI spend exists")
+	}
+	if !strings.Contains(body, `>Dec AI spend: $0.14</a>`) {
+		t.Errorf("expected 'Dec AI spend: $0.14' link in layout, got body:\n%s", body)
+	}
+	if strings.Contains(body, "$1.09") || strings.Contains(body, "$0.95") {
+		t.Errorf("November EST usage leaked into December spend display")
+	}
+	if !strings.Contains(body, `href="/usage"`) || !strings.Contains(body, "20,000 input &#43; 2,500 output tokens (22,500 total)") {
+		t.Errorf("expected /usage link and token breakdown tooltip in layout")
+	}
+
+	// 4. Dedicated /usage page shows December summary and breakdown by operation & provider:model.
+	usageRec = httptest.NewRecorder()
+	h.ServeHTTP(usageRec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	if usageRec.Code != http.StatusOK {
+		t.Fatalf("GET /usage returned %d", usageRec.Code)
+	}
+	uBody := usageRec.Body.String()
+	for _, want := range []string{
+		"December 2026 AI Usage",
+		"Calendar month in America/New_York",
+		"$0.14",
+		"20,000",
+		"2,500",
+		"22,500",
+		"<code>gemini:gemini-2.5-flash</code>",
+		"<code>openai:text-embedding-3-small</code>",
+		"summarize",
+		"embed",
+		`href="/usage?month=2026-11"`,
+	} {
+		if !strings.Contains(uBody, want) {
+			t.Errorf("GET /usage missing %q", want)
+		}
+	}
+
+	// 5. Navigating to previous month (?month=2026-11) shows the Nov 30 EST ($0.95) record and canonical return_to.
+	novRec := httptest.NewRecorder()
+	h.ServeHTTP(novRec, httptest.NewRequest(http.MethodGet, "/usage?month=2026-11", nil))
+	if novRec.Code != http.StatusOK {
+		t.Fatalf("GET /usage?month=2026-11 returned %d", novRec.Code)
+	}
+	novBody := novRec.Body.String()
+	for _, want := range []string{
+		"November 2026 AI Usage",
+		"$0.95",
+		"<code>openai:gpt-4o</code>",
+		`<a class="pill active" href="/usage">Current Month</a>`,
+		`<input type="hidden" name="return_to" value="/usage?month=2026-11">`,
+	} {
+		if !strings.Contains(novBody, want) {
+			t.Errorf("GET /usage?month=2026-11 missing %q", want)
+		}
+	}
+
+	// 5b. Out-of-range months (below minUsageYear or in the future) fall back safely to the current month,
+	// and the minimum supported month (2000-01) omits the Prev link.
+	for _, badMonth := range []string{"0001-01", "1999-12", "2099-05", "not-a-month"} {
+		badRec := httptest.NewRecorder()
+		h.ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, "/usage?month="+badMonth, nil))
+		if badRec.Code != http.StatusOK || !strings.Contains(badRec.Body.String(), "December 2026 AI Usage") {
+			t.Errorf("GET /usage?month=%s should fall back to December 2026, got status=%d", badMonth, badRec.Code)
+		}
+	}
+	minRec := httptest.NewRecorder()
+	h.ServeHTTP(minRec, httptest.NewRequest(http.MethodGet, "/usage?month=2000-01", nil))
+	if minRec.Code != http.StatusOK || !strings.Contains(minRec.Body.String(), "January 2000 AI Usage") {
+		t.Fatalf("GET /usage?month=2000-01 returned %d", minRec.Code)
+	}
+	if strings.Contains(minRec.Body.String(), "1999-12") {
+		t.Errorf("GET /usage?month=2000-01 must omit Prev link below minUsageYear")
+	}
+
+	// 6. Adding an unpriced custom model call in December updates label to "$0.14+" and displays config guidance on /usage.
+	if _, err := st.RecordAIUsage(ctx, store.AIUsage{
+		CreatedAt:        time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC),
+		Operation:        "grade",
+		Provider:         "openai",
+		Model:            "custom-grader",
+		PromptTokens:     500,
+		CompletionTokens: 100,
+		CostUSD:          0,
+		CostKnown:        false,
+	}); err != nil {
+		t.Fatalf("RecordAIUsage unpriced: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	if !strings.Contains(rec.Body.String(), `>Dec AI spend: $0.14&#43;</a>`) {
+		t.Errorf("expected partial spend indicator '$0.14+' when unpriced calls exist")
+	}
+	if !strings.Contains(rec.Body.String(), "1 call lacked pricing") || !strings.Contains(rec.Body.String(), "summarizer.pricing") {
+		t.Errorf("expected unpriced call guidance on /usage page")
+	}
+
+	// 6b. Split-container mode: server clock in UTC inherits SchedulerState.Timezone (America/New_York)
+	// so the calendar-month window stays aligned to the daemon's configured timezone.
+	if err := st.SetSchedulerState(ctx, store.SchedulerState{
+		Mode:      "daily",
+		Spec:      "06:30",
+		Timezone:  "America/New_York",
+		NextRunAt: time.Date(2026, 12, 11, 6, 30, 0, 0, ny),
+	}); err != nil {
+		t.Fatalf("SetSchedulerState: %v", err)
+	}
+	srv.nowFunc = func() time.Time { return time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC) }
+	splitRec := httptest.NewRecorder()
+	h.ServeHTTP(splitRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	splitBody := splitRec.Body.String()
+	if !strings.Contains(splitBody, `>Dec AI spend: $0.14&#43;</a>`) {
+		t.Errorf("expected split-container UTC server to inherit NY month bounds ($0.14+), got:\n%s", splitBody)
+	}
+	if strings.Contains(splitBody, "$1.09") {
+		t.Errorf("split-container UTC server leaked Nov EST usage into December")
+	}
+
+	// 7. Separate Ollama-only store displays "Free (local)" cleanly.
+	ollamaStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ollamaStore.Close()
+	if _, err := ollamaStore.RecordAIUsage(ctx, store.AIUsage{
+		CreatedAt:        time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC),
+		Operation:        store.AIUsageOpSummarize,
+		Provider:         "ollama",
+		Model:            "llama3.2",
+		PromptTokens:     1100,
+		CompletionTokens: 250,
+		CostUSD:          0,
+		CostKnown:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ollamaSrv, err := NewServer("OpenLede Local", ollamaStore, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ollamaSrv.nowFunc = func() time.Time { return time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC) }
+	localRec := httptest.NewRecorder()
+	ollamaSrv.Handler().ServeHTTP(localRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(localRec.Body.String(), `>Dec AI spend: Free (local)</a>`) {
+		t.Errorf("expected 'Dec AI spend: Free (local)' for Ollama-only instance")
 	}
 }

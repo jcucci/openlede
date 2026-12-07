@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -2504,5 +2505,136 @@ VALUES ('2026-12-01', 'ck-legacy-1', 'h-1', 'Tech', 'Pre-Cost Story', 'Brief', '
 	rows, err := st.ListAIUsage(ctx, AIUsageListOptions{StoryID: &storyID})
 	if err != nil || len(rows) != 1 || rows[0].PromptTokens != 500 || !rows[0].CostKnown {
 		t.Fatalf("ListAIUsage after migration failed: (%+v, %v)", rows, err)
+	}
+}
+
+func TestGetAIUsageSummaryTimezoneBoundariesAndDeletionPreservation(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Empty ledger returns zero summary with CostKnown() == true.
+	empty, err := st.GetAIUsageSummary(ctx, time.Time{}, time.Time{})
+	if err != nil || empty.CallCount != 0 || empty.CostUSD != 0 || !empty.CostKnown() || len(empty.Breakdown) != 0 {
+		t.Fatalf("expected empty AIUsageSummary, got (%+v, %v)", empty, err)
+	}
+
+	// Inverted range returns zero summary cleanly.
+	tStart := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	tEnd := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	inv, err := st.GetAIUsageSummary(ctx, tStart, tEnd)
+	if err != nil || inv.CallCount != 0 {
+		t.Fatalf("expected empty summary for inverted range, got (%+v, %v)", inv, err)
+	}
+
+	// Set up a source, article, edition, and story so we can verify pruning/deletion preserves ledger spend.
+	srcID, err := st.AddSource(ctx, Source{Name: "Ledger Feed", URL: "https://ledger.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	artID, err := st.UpsertArticle(ctx, Article{
+		SourceID:       srcID,
+		CanonicalURL:   "https://ledger.example/post-1",
+		OriginalURL:    "https://ledger.example/post-1",
+		Title:          "Boundary Test Article",
+		PublishedAt:    time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+		PaywallStatus:  "free",
+		ContentHash:    "hash-boundary-1",
+		RelevanceScore: 3.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEdition(ctx, Edition{
+		Date: "2026-12-01", GeneratedAt: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), StoryCount: 1, ArticleCount: 1,
+		Stories: []Story{{
+			ClusterKey:      "ck-boundary",
+			PrimaryTopic:    "Tech",
+			Title:           "Boundary Story",
+			BriefSummary:    "Brief",
+			DetailedSummary: "Detail",
+			Provider:        "gemini:gemini-2.5-flash",
+			Articles:        []Article{{ID: artID}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ed, err := st.GetEdition(ctx, "2026-12-01")
+	if err != nil || ed == nil || len(ed.Stories) != 1 {
+		t.Fatalf("GetEdition: (%+v, %v)", ed, err)
+	}
+	storyID := ed.Stories[0].ID
+
+	// America/New_York December 2026 is [2026-12-01T05:00:00Z, 2027-01-01T05:00:00Z).
+	decStartUTC := time.Date(2026, 12, 1, 0, 0, 0, 0, ny).UTC()
+	decEndUTC := time.Date(2027, 1, 1, 0, 0, 0, 0, ny).UTC()
+
+	records := []AIUsage{
+		// 2026-12-01T04:59:59Z = Nov 30 23:59:59 EST -> OUTSIDE Dec in NY (excluded).
+		{CreatedAt: decStartUTC.Add(-time.Second), Operation: AIUsageOpSummarize, Provider: "openai", Model: "gpt-4o-mini", PromptTokens: 1000, CompletionTokens: 100, CostUSD: 0.50, CostKnown: true},
+		// 2026-12-01T05:00:00Z = Dec 1 00:00:00 EST -> INSIDE Dec in NY (included, linked to storyID).
+		{CreatedAt: decStartUTC, Operation: AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash", StoryID: &storyID, PromptTokens: 1200, CompletionTokens: 300, CostUSD: 0.08, CostKnown: true},
+		// 2027-01-01T04:59:59Z = Dec 31 23:59:59 EST -> INSIDE Dec in NY (included).
+		{CreatedAt: decEndUTC.Add(-time.Second), Operation: "embed", Provider: "openai", Model: "text-embedding-3-small", PromptTokens: 2000, CompletionTokens: 0, CostUSD: 0.06, CostKnown: true},
+		// Unpriced row with bogus non-zero CostUSD -> CostUSD must be ignored because cost_known=0.
+		{CreatedAt: decStartUTC.Add(24 * time.Hour), Operation: "grade", Provider: "openai", Model: "custom-model", PromptTokens: 400, CompletionTokens: 50, CostUSD: 99.0, CostKnown: false},
+		// 2027-01-01T05:00:00Z = Jan 1 00:00:00 EST -> OUTSIDE Dec in NY (exclusive upper bound).
+		{CreatedAt: decEndUTC, Operation: AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash", PromptTokens: 1000, CompletionTokens: 100, CostUSD: 0.75, CostKnown: true},
+	}
+	for i, r := range records {
+		if _, err := st.RecordAIUsage(ctx, r); err != nil {
+			t.Fatalf("RecordAIUsage[%d]: %v", i, err)
+		}
+	}
+
+	got, err := st.GetAIUsageSummary(ctx, decStartUTC, decEndUTC)
+	if err != nil {
+		t.Fatalf("GetAIUsageSummary(NY Dec): %v", err)
+	}
+	if got.CallCount != 3 || got.PromptTokens != 3600 || got.CompletionTokens != 350 || got.UnknownCostCalls != 1 || got.CostKnown() {
+		t.Fatalf("unexpected NY Dec totals: %+v", got)
+	}
+	if got.CostUSD < 0.1399 || got.CostUSD > 0.1401 {
+		t.Errorf("expected NY Dec CostUSD ~= 0.14 (ignoring unpriced bogus cost), got %.6f", got.CostUSD)
+	}
+	if len(got.Breakdown) != 3 {
+		t.Fatalf("expected 3 breakdown rows, got %+v", got.Breakdown)
+	}
+
+	// Prune old articles and delete the edition/stories directly; historical monthly spend must remain intact.
+	if _, err := st.PruneOldArticles(ctx, time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("PruneOldArticles: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM editions WHERE edition_date = '2026-12-01'`); err != nil {
+		t.Fatalf("delete edition: %v", err)
+	}
+
+	afterPrune, err := st.GetAIUsageSummary(ctx, decStartUTC, decEndUTC)
+	if err != nil {
+		t.Fatalf("GetAIUsageSummary after prune/delete: %v", err)
+	}
+	if afterPrune.CallCount != got.CallCount || afterPrune.PromptTokens != got.PromptTokens ||
+		afterPrune.CompletionTokens != got.CompletionTokens || afterPrune.UnknownCostCalls != got.UnknownCostCalls ||
+		math.Abs(afterPrune.CostUSD-got.CostUSD) > 1e-9 || len(afterPrune.Breakdown) != len(got.Breakdown) {
+		t.Errorf("deleting editions/articles altered historical AI usage summary: before=%+v after=%+v", got, afterPrune)
+	}
+
+	// Sub-second [start, end) bounds must filter whole-second RFC3339 timestamps accurately:
+	// decStartUTC has a row at exact .000s; [decStartUTC+500ms, decStartUTC+900ms) excludes it,
+	// while [decStartUTC, decStartUTC+500ms) includes it.
+	subExcluded, err := st.GetAIUsageSummary(ctx, decStartUTC.Add(500*time.Millisecond), decStartUTC.Add(900*time.Millisecond))
+	if err != nil || subExcluded.CallCount != 0 {
+		t.Errorf("expected 0 calls in sub-second window after whole-second row, got (%+v, %v)", subExcluded, err)
+	}
+	subIncluded, err := st.GetAIUsageSummary(ctx, decStartUTC, decStartUTC.Add(500*time.Millisecond))
+	if err != nil || subIncluded.CallCount != 1 {
+		t.Errorf("expected 1 call in [decStartUTC, decStartUTC+500ms), got (%+v, %v)", subIncluded, err)
 	}
 }

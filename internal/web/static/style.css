@@ -335,6 +335,18 @@ nav.main-nav a.active:visited {
   opacity: 0.65;
 }
 
+.status-spend,
+.status-spend:visited {
+  color: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 0.18em;
+}
+
+.status-spend:hover {
+  color: var(--link-hover);
+  text-decoration: underline solid;
+}
+
 .status-dot {
   width: 8px;
   height: 8px;
@@ -1470,6 +1482,47 @@ tr.is-paused:focus-within {
   padding: 0;
   font-size: inherit;
   color: inherit;
+}
+
+.usage-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 0.75rem;
+}
+
+.usage-stat {
+  padding: 0.75rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.usage-stat-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.usage-stat-value {
+  margin-top: 0.2rem;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-note {
+  margin: 0.9rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.usage-table .usage-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 @media (max-width: 640px) {

@@ -3039,6 +3039,15 @@ func TestPipelineTokenCostCachePreservationAndAIUsageLedger(t *testing.T) {
 	if err != nil || len(usage2) != 1 {
 		t.Fatalf("expected still 1 ai_usage row after cached rerun (no double-counting), got %d rows (err=%v)", len(usage2), err)
 	}
+	decStart := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	decEnd := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	sumAfterCache, err := st.GetAIUsageSummary(ctx, decStart, decEnd)
+	if err != nil {
+		t.Fatalf("GetAIUsageSummary after cached rerun: %v", err)
+	}
+	if sumAfterCache.CallCount != 1 || sumAfterCache.PromptTokens != 1400 || sumAfterCache.CompletionTokens != 320 || sumAfterCache.CostUSD != 0.00122 || !sumAfterCache.CostKnown() {
+		t.Errorf("cached summary reuse must not inflate monthly AIUsageSummary: got %+v", sumAfterCache)
+	}
 
 	// Run 3: detail level changes -> cache invalidated; new LLM call updates story and appends a 2nd ai_usage row.
 	now = now.Add(30 * time.Minute)
@@ -3122,5 +3131,12 @@ func TestPipelineTokenCostCachePreservationAndAIUsageLedger(t *testing.T) {
 	}
 	if usage5[0].StoryID == nil || *usage5[0].StoryID != ed5.Stories[0].ID {
 		t.Errorf("expected failed-attempt ai_usage linked to story %d, got %v", ed5.Stories[0].ID, usage5[0].StoryID)
+	}
+	sumFinal, err := st.GetAIUsageSummary(ctx, decStart, decEnd)
+	if err != nil {
+		t.Fatalf("GetAIUsageSummary after Run 5: %v", err)
+	}
+	if sumFinal.CallCount != 3 || sumFinal.PromptTokens != 4400 || sumFinal.CompletionTokens != 1010 || !sumFinal.CostKnown() || len(sumFinal.Breakdown) != 2 {
+		t.Errorf("unexpected multi-provider monthly AIUsageSummary after Run 5: %+v", sumFinal)
 	}
 }

@@ -385,5 +385,78 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 		if afterDelete[0].StoryID != nil {
 			t.Errorf("expected StoryID to become nil after story deletion, got %v", *afterDelete[0].StoryID)
 		}
+
+		// Record additional calls across operations, models, unknown-cost models, and another month
+		// to exercise GetAIUsageSummary totals, breakdown ordering, and half-open [start, end) filtering.
+		t3 := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
+		tNextMonth := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+		if _, err := repo.RecordAIUsage(ctx, store.AIUsage{
+			CreatedAt:        t3,
+			Operation:        store.AIUsageOpSummarize,
+			Provider:         "openai",
+			Model:            "gpt-4o-mini",
+			PromptTokens:     2000,
+			CompletionTokens: 500,
+			CostUSD:          0.0006,
+			CostKnown:        true,
+		}); err != nil {
+			t.Fatalf("RecordAIUsage #3: %v", err)
+		}
+		if _, err := repo.RecordAIUsage(ctx, store.AIUsage{
+			CreatedAt:        t3.Add(time.Minute),
+			Operation:        "embed",
+			Provider:         "openai",
+			Model:            "custom-embed",
+			PromptTokens:     800,
+			CompletionTokens: 0,
+			CostUSD:          0,
+			CostKnown:        false,
+		}); err != nil {
+			t.Fatalf("RecordAIUsage #4 (unpriced): %v", err)
+		}
+		if _, err := repo.RecordAIUsage(ctx, store.AIUsage{
+			CreatedAt:        tNextMonth,
+			Operation:        store.AIUsageOpSummarize,
+			Provider:         "openai",
+			Model:            "gpt-4o-mini",
+			PromptTokens:     9999,
+			CompletionTokens: 999,
+			CostUSD:          0.99,
+			CostKnown:        true,
+		}); err != nil {
+			t.Fatalf("RecordAIUsage #5 (next month): %v", err)
+		}
+
+		juneStart := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		juneEnd := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+		summary, err := repo.GetAIUsageSummary(ctx, juneStart, juneEnd)
+		if err != nil {
+			t.Fatalf("GetAIUsageSummary(June): %v", err)
+		}
+		if summary.CallCount != 4 || summary.PromptTokens != 4300 || summary.CompletionTokens != 850 || summary.UnknownCostCalls != 1 || summary.CostKnown() {
+			t.Fatalf("unexpected June AIUsageSummary totals: %+v", summary)
+		}
+		if summary.CostUSD < 0.00129 || summary.CostUSD > 0.00131 {
+			t.Errorf("expected June CostUSD ~= 0.0013, got %.6f", summary.CostUSD)
+		}
+		if len(summary.Breakdown) != 3 {
+			t.Fatalf("expected 3 breakdown groups for June, got %+v", summary.Breakdown)
+		}
+		// Ordered by cost_usd DESC: summarize/openai:gpt-4o-mini (0.0009), grade/gemini:gemini-2.5-flash (0.0004), embed/openai:custom-embed (0, unknown=1).
+		if summary.Breakdown[0].Operation != store.AIUsageOpSummarize || summary.Breakdown[0].ProviderModel() != "openai:gpt-4o-mini" || summary.Breakdown[0].CallCount != 2 || !summary.Breakdown[0].CostKnown() {
+			t.Errorf("unexpected breakdown[0]: %+v", summary.Breakdown[0])
+		}
+		if summary.Breakdown[1].Operation != "grade" || summary.Breakdown[1].ProviderModel() != "gemini:gemini-2.5-flash" || summary.Breakdown[1].CallCount != 1 {
+			t.Errorf("unexpected breakdown[1]: %+v", summary.Breakdown[1])
+		}
+		if summary.Breakdown[2].Operation != "embed" || summary.Breakdown[2].ProviderModel() != "openai:custom-embed" || summary.Breakdown[2].UnknownCostCalls != 1 || summary.Breakdown[2].CostKnown() {
+			t.Errorf("unexpected breakdown[2]: %+v", summary.Breakdown[2])
+		}
+
+		// Empty range returns zero summary cleanly.
+		emptySum, err := repo.GetAIUsageSummary(ctx, juneEnd, juneEnd)
+		if err != nil || emptySum.CallCount != 0 || len(emptySum.Breakdown) != 0 || !emptySum.CostKnown() {
+			t.Fatalf("expected empty summary for [juneEnd, juneEnd), got (%+v, %v)", emptySum, err)
+		}
 	})
 }

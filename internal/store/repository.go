@@ -90,6 +90,7 @@ type EditionRepository interface {
 type AIUsageRepository interface {
 	RecordAIUsage(ctx context.Context, usage AIUsage) (int64, error)
 	ListAIUsage(ctx context.Context, opts AIUsageListOptions) ([]AIUsage, error)
+	GetAIUsageSummary(ctx context.Context, start, end time.Time) (AIUsageSummary, error)
 }
 
 // RuntimeRepository manages config seeding/syncing, scheduler telemetry, and cross-process refresh coordination.

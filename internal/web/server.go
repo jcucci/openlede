@@ -68,7 +68,7 @@ func NewServer(siteTitle string, st store.Repository, pipe *pipeline.Pipeline, l
 			return ingest.SanitizeOutboundURL(a.CanonicalURL)
 		},
 	}
-	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html"}
+	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html", "usage.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		t, err := template.New(p).Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+p)
@@ -130,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /stories/{id}/save", s.handleSetStorySaved)
 	mux.HandleFunc("POST /stories/{id}/block-domain", s.handleBlockStoryDomain)
 	mux.HandleFunc("GET /search", s.handleSearch)
+	mux.HandleFunc("GET /usage", s.handleUsage)
 
 	mux.HandleFunc("GET /sources", s.handleSourcesPage)
 	mux.HandleFunc("POST /sources", s.handleAddSource)
@@ -179,6 +180,11 @@ var statusMessages = map[string]string{
 	"refresh_busy":           "An edition refresh is already in progress.",
 }
 
+type monthlyAISpendDisplay struct {
+	Label   string
+	Tooltip string
+}
+
 type baseView struct {
 	SiteTitle      string
 	PageTitle      string
@@ -192,6 +198,7 @@ type baseView struct {
 	LastRunShort   string
 	LastRunDetail  string
 	NextRunFooter  string
+	MonthlyAISpend monthlyAISpendDisplay
 }
 
 const (
@@ -213,11 +220,24 @@ func (s *Server) now() time.Time {
 }
 
 func (s *Server) buildBaseView(r *http.Request, pageTitle, activeNav, returnTo, flash string) baseView {
-	bv, _ := s.buildBaseViewWithLoc(r, pageTitle, activeNav, returnTo, flash)
-	return bv
+	state := s.buildBaseViewState(r, pageTitle, activeNav, returnTo, flash)
+	return state.view
 }
 
 func (s *Server) buildBaseViewWithLoc(r *http.Request, pageTitle, activeNav, returnTo, flash string) (baseView, *time.Location) {
+	state := s.buildBaseViewState(r, pageTitle, activeNav, returnTo, flash)
+	return state.view, state.displayLoc
+}
+
+type baseViewState struct {
+	view              baseView
+	displayLoc        *time.Location
+	now               time.Time
+	currentMonthUsage store.AIUsageSummary
+	currentMonthErr   error
+}
+
+func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, returnTo, flash string) baseViewState {
 	ctx := r.Context()
 	now := s.now()
 	runtimeStatus, _ := s.Store.GetRuntimeStatus(ctx)
@@ -258,20 +278,40 @@ func (s *Server) buildBaseViewWithLoc(r *http.Request, pageTitle, activeNav, ret
 			schedState.NextRunAt.Format("Mon, Jan 2, 15:04 MST"), scheduleSpecSuffix(schedState))
 	}
 
-	return baseView{
-		SiteTitle:      s.SiteTitle,
-		PageTitle:      pageTitle,
-		ActiveNav:      activeNav,
-		Theme:          readThemePreference(r),
-		ReturnTo:       safeRedirectTarget(returnTo, "/"),
-		CanIngest:      s.Pipeline != nil || s.Store != nil,
-		Flash:          flash,
-		ScheduleStatus: schedStatus,
-		RefreshStatus:  refreshStatus,
-		LastRunShort:   lastRunShort,
-		LastRunDetail:  lastRunDetail,
-		NextRunFooter:  nextRunFooter,
-	}, displayLoc
+	var (
+		monthlySpend      monthlyAISpendDisplay
+		currentMonthUsage store.AIUsageSummary
+		currentMonthErr   error
+	)
+	if s.Store != nil {
+		startUTC, endUTC, monthLabel := calendarMonthBounds(now, displayLoc)
+		currentMonthUsage, currentMonthErr = s.Store.GetAIUsageSummary(ctx, startUTC, endUTC)
+		if currentMonthErr == nil {
+			monthlySpend = formatMonthlyAISpend(currentMonthUsage, monthLabel)
+		}
+	}
+
+	return baseViewState{
+		view: baseView{
+			SiteTitle:      s.SiteTitle,
+			PageTitle:      pageTitle,
+			ActiveNav:      activeNav,
+			Theme:          readThemePreference(r),
+			ReturnTo:       safeRedirectTarget(returnTo, "/"),
+			CanIngest:      s.Pipeline != nil || s.Store != nil,
+			Flash:          flash,
+			ScheduleStatus: schedStatus,
+			RefreshStatus:  refreshStatus,
+			LastRunShort:   lastRunShort,
+			LastRunDetail:  lastRunDetail,
+			NextRunFooter:  nextRunFooter,
+			MonthlyAISpend: monthlySpend,
+		},
+		displayLoc:        displayLoc,
+		now:               now,
+		currentMonthUsage: currentMonthUsage,
+		currentMonthErr:   currentMonthErr,
+	}
 }
 
 func formatScheduleStatus(state *store.SchedulerState, now time.Time) string {
@@ -606,6 +646,291 @@ func formatCostUSD(cost float64) string {
 		return fmt.Sprintf("$%.4f", cost)
 	}
 	return fmt.Sprintf("$%.2f", cost)
+}
+
+func formatMonthlyCostUSD(cost float64) string {
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost <= 0 {
+		return "$0.00"
+	}
+	if cost < 0.0001 {
+		return "<$0.0001"
+	}
+	if cost < 0.01 {
+		return fmt.Sprintf("$%.4f", cost)
+	}
+	return fmt.Sprintf("$%.2f", cost)
+}
+
+func formatPartialMonthlyCostUSD(cost float64) string {
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost <= 0 {
+		return "Cost n/a"
+	}
+	if cost < 0.0001 {
+		return "$0.00+"
+	}
+	return formatMonthlyCostUSD(cost) + "+"
+}
+
+func isFiniteNonNeg(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+// calendarMonthBounds returns the half-open UTC bounds [startUTC, endUTC) and short
+// month label (e.g. "Dec") for the calendar month containing now in loc.
+func calendarMonthBounds(now time.Time, loc *time.Location) (startUTC, endUTC time.Time, monthLabel string) {
+	if loc == nil {
+		loc = now.Location()
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	localNow := now.In(loc)
+	y, m, _ := localNow.Date()
+	startLocal := time.Date(y, m, 1, 0, 0, 0, 0, loc)
+	endLocal := time.Date(y, m+1, 1, 0, 0, 0, 0, loc)
+	return startLocal.UTC(), endLocal.UTC(), startLocal.Format("Jan")
+}
+
+// filterLLMUsageSummary excludes non-LLM "extractive" breakdown rows and recomputes totals so
+// status-bar labels, tooltips, and the /usage table remain consistent even if extractive rows exist.
+func filterLLMUsageSummary(summary store.AIUsageSummary) store.AIUsageSummary {
+	if len(summary.Breakdown) == 0 {
+		return summary
+	}
+	hasExtractive := false
+	for _, b := range summary.Breakdown {
+		if strings.ToLower(strings.TrimSpace(b.Provider)) == "extractive" {
+			hasExtractive = true
+			break
+		}
+	}
+	if !hasExtractive {
+		return summary
+	}
+	var out store.AIUsageSummary
+	for _, b := range summary.Breakdown {
+		if strings.ToLower(strings.TrimSpace(b.Provider)) == "extractive" {
+			continue
+		}
+		out.CallCount += b.CallCount
+		out.PromptTokens += b.PromptTokens
+		out.CompletionTokens += b.CompletionTokens
+		if isFiniteNonNeg(b.CostUSD) {
+			out.CostUSD += b.CostUSD
+		}
+		out.UnknownCostCalls += b.UnknownCostCalls
+		out.Breakdown = append(out.Breakdown, b)
+	}
+	return out
+}
+
+func isAllLocalFreeUsage(summary store.AIUsageSummary) bool {
+	if len(summary.Breakdown) == 0 || summary.UnknownCostCalls > 0 || !isFiniteNonNeg(summary.CostUSD) || summary.CostUSD > 0 {
+		return false
+	}
+	for _, b := range summary.Breakdown {
+		if strings.ToLower(strings.TrimSpace(b.Provider)) != "ollama" {
+			return false
+		}
+	}
+	return true
+}
+
+func formatMonthlySpendAmount(summary store.AIUsageSummary) string {
+	summary = filterLLMUsageSummary(summary)
+	if summary.CallCount <= 0 {
+		return "$0.00"
+	}
+	if isAllLocalFreeUsage(summary) {
+		return "Free (local)"
+	}
+	if !isFiniteNonNeg(summary.CostUSD) {
+		return "Cost n/a"
+	}
+	if summary.UnknownCostCalls == 0 {
+		return formatMonthlyCostUSD(summary.CostUSD)
+	}
+	if summary.UnknownCostCalls >= summary.CallCount || summary.CostUSD <= 0 {
+		return "Cost n/a"
+	}
+	return formatPartialMonthlyCostUSD(summary.CostUSD)
+}
+
+func formatBreakdownCost(b store.AIUsageBreakdown) string {
+	prov := strings.ToLower(strings.TrimSpace(b.Provider))
+	if prov == "ollama" && b.UnknownCostCalls == 0 && isFiniteNonNeg(b.CostUSD) && b.CostUSD <= 0 {
+		return "Free (local)"
+	}
+	if !isFiniteNonNeg(b.CostUSD) {
+		return "Cost n/a"
+	}
+	if b.UnknownCostCalls == 0 {
+		return formatMonthlyCostUSD(b.CostUSD)
+	}
+	if b.UnknownCostCalls >= b.CallCount || b.CostUSD <= 0 {
+		return "Cost n/a"
+	}
+	return formatPartialMonthlyCostUSD(b.CostUSD)
+}
+
+func formatMonthlyAISpend(summary store.AIUsageSummary, monthLabel string) monthlyAISpendDisplay {
+	summary = filterLLMUsageSummary(summary)
+	if summary.CallCount <= 0 {
+		return monthlyAISpendDisplay{}
+	}
+	amount := formatMonthlySpendAmount(summary)
+	label := fmt.Sprintf("%s AI spend: %s", monthLabel, amount)
+
+	parts := []string{pluralizeCount(summary.CallCount, "call", "calls")}
+	if summary.PromptTokens > 0 || summary.CompletionTokens > 0 {
+		parts = append(parts, formatTokenTooltip(summary.PromptTokens, summary.CompletionTokens))
+	}
+	if summary.UnknownCostCalls > 0 {
+		parts = append(parts, fmt.Sprintf("%s unpriced (configure summarizer.pricing to estimate cost)",
+			pluralizeCount(summary.UnknownCostCalls, "call", "calls")))
+	}
+	for _, b := range summary.Breakdown {
+		parts = append(parts, fmt.Sprintf("%s (%s): %s, %s",
+			b.Operation, b.ProviderModel(), pluralizeCount(b.CallCount, "call", "calls"), formatBreakdownCost(b)))
+	}
+	return monthlyAISpendDisplay{
+		Label:   label,
+		Tooltip: strings.Join(parts, " · "),
+	}
+}
+
+type usageBreakdownView struct {
+	Operation        string
+	ProviderModel    string
+	Calls            string
+	PromptTokens     string
+	CompletionTokens string
+	TotalTokens      string
+	CostLabel        string
+	UnknownCostCalls int
+}
+
+const minUsageYear = 2000
+
+func formatUsageTimezone(t time.Time, loc *time.Location) string {
+	if loc != nil {
+		if name := loc.String(); name != "" && name != "Local" {
+			return name
+		}
+	}
+	return t.Format("MST")
+}
+
+func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
+	state := s.buildBaseViewState(r, "AI Usage", "usage", "/usage", "")
+	bv := state.view
+	displayLoc := state.displayLoc
+	nowLocal := state.now.In(displayLoc)
+	currentMonthStart := time.Date(nowLocal.Year(), nowLocal.Month(), 1, 0, 0, 0, 0, displayLoc)
+
+	selectedStart := currentMonthStart
+	if rawMonth := strings.TrimSpace(r.URL.Query().Get("month")); rawMonth != "" {
+		if parsed, err := time.ParseInLocation("2006-01", rawMonth, displayLoc); err == nil {
+			candidate := time.Date(parsed.Year(), parsed.Month(), 1, 0, 0, 0, 0, displayLoc)
+			if candidate.Year() >= minUsageYear && !candidate.After(currentMonthStart) {
+				selectedStart = candidate
+			}
+		}
+	}
+	isCurrentMonth := selectedStart.Year() == currentMonthStart.Year() && selectedStart.Month() == currentMonthStart.Month()
+	if !isCurrentMonth {
+		bv.ReturnTo = "/usage?month=" + selectedStart.Format("2006-01")
+	}
+
+	selectedEnd := time.Date(selectedStart.Year(), selectedStart.Month()+1, 1, 0, 0, 0, 0, displayLoc)
+	var (
+		summary store.AIUsageSummary
+		err     error
+	)
+	if isCurrentMonth {
+		summary, err = state.currentMonthUsage, state.currentMonthErr
+	} else {
+		summary, err = s.Store.GetAIUsageSummary(r.Context(), selectedStart.UTC(), selectedEnd.UTC())
+	}
+	if err != nil {
+		s.internalError(w, "get ai usage summary", err)
+		return
+	}
+	summary = filterLLMUsageSummary(summary)
+
+	var prevURL, prevLabel string
+	prevStart := time.Date(selectedStart.Year(), selectedStart.Month()-1, 1, 0, 0, 0, 0, displayLoc)
+	if prevStart.Year() >= minUsageYear {
+		prevURL = "/usage?month=" + prevStart.Format("2006-01")
+		prevLabel = prevStart.Format("Jan 2006")
+	}
+
+	var nextURL, nextLabel string
+	if selectedStart.Before(currentMonthStart) {
+		nextStart := selectedEnd
+		nextLabel = nextStart.Format("Jan 2006")
+		if nextStart.Year() == currentMonthStart.Year() && nextStart.Month() == currentMonthStart.Month() {
+			nextURL = "/usage"
+		} else {
+			nextURL = "/usage?month=" + nextStart.Format("2006-01")
+		}
+	}
+
+	rows := make([]usageBreakdownView, 0, len(summary.Breakdown))
+	for _, b := range summary.Breakdown {
+		rows = append(rows, usageBreakdownView{
+			Operation:        b.Operation,
+			ProviderModel:    b.ProviderModel(),
+			Calls:            formatIntCommas(b.CallCount),
+			PromptTokens:     formatIntCommas(b.PromptTokens),
+			CompletionTokens: formatIntCommas(b.CompletionTokens),
+			TotalTokens:      formatIntCommas(b.PromptTokens + b.CompletionTokens),
+			CostLabel:        formatBreakdownCost(b),
+			UnknownCostCalls: b.UnknownCostCalls,
+		})
+	}
+
+	monthHeading := selectedStart.Format("January 2006")
+	bv.PageTitle = "AI Usage — " + monthHeading
+
+	data := struct {
+		baseView
+		MonthHeading     string
+		TimezoneLabel    string
+		PrevMonthURL     string
+		PrevMonthLabel   string
+		NextMonthURL     string
+		NextMonthLabel   string
+		IsCurrentMonth   bool
+		HasUsage         bool
+		TotalSpendLabel  string
+		TotalCalls       string
+		PromptTokens     string
+		CompletionTokens string
+		TotalTokens      string
+		UnknownCostCalls int
+		UnknownCallsText string
+		Breakdown        []usageBreakdownView
+	}{
+		baseView:         bv,
+		MonthHeading:     monthHeading,
+		TimezoneLabel:    formatUsageTimezone(selectedStart, displayLoc),
+		PrevMonthURL:     prevURL,
+		PrevMonthLabel:   prevLabel,
+		NextMonthURL:     nextURL,
+		NextMonthLabel:   nextLabel,
+		IsCurrentMonth:   isCurrentMonth,
+		HasUsage:         summary.CallCount > 0,
+		TotalSpendLabel:  formatMonthlySpendAmount(summary),
+		TotalCalls:       formatIntCommas(summary.CallCount),
+		PromptTokens:     formatIntCommas(summary.PromptTokens),
+		CompletionTokens: formatIntCommas(summary.CompletionTokens),
+		TotalTokens:      formatIntCommas(summary.PromptTokens + summary.CompletionTokens),
+		UnknownCostCalls: summary.UnknownCostCalls,
+		UnknownCallsText: pluralizeCount(summary.UnknownCostCalls, "call", "calls"),
+		Breakdown:        rows,
+	}
+	s.render(w, "usage.html", data)
 }
 
 func formatTokenTooltip(promptTokens, completionTokens int) string {
