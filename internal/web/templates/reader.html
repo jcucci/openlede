@@ -1,0 +1,84 @@
+{{template "header" .}}
+
+<div class="reader-nav">
+  <a class="btn" href="{{.StoryURL}}">&larr; Back to Story</a>
+  {{if .OutboundURL}}
+  <a class="btn btn-primary" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
+  {{end}}
+</div>
+
+<article class="card reader-article">
+  <div class="topic-heading">
+    Reader View{{if .Article.SourceName}} &middot; {{.Article.SourceName}}{{end}}
+  </div>
+  <h1 class="story-title story-detail-title">{{.DisplayTitle}}</h1>
+
+  <div class="reader-meta-bar">
+    {{$hasMeta := false}}
+    <p class="story-detail-meta">
+      {{- if .Article.SourceName}}{{.Article.SourceName}}{{$hasMeta = true}}{{end -}}
+      {{- if .Domain}}{{if $hasMeta}} &middot; {{end}}<code>{{.Domain}}</code>{{$hasMeta = true}}{{end -}}
+      {{- if .Byline}}{{if $hasMeta}} &middot; {{end}}By {{.Byline}}{{$hasMeta = true}}{{end -}}
+      {{- if not .Article.PublishedAt.IsZero}}{{if $hasMeta}} &middot; {{end}}{{.Article.PublishedAt.Format "2006-01-02 15:04 UTC"}}{{$hasMeta = true}}{{end -}}
+      {{- if .License}}{{if $hasMeta}} &middot; {{end}}License: <code>{{.License}}</code>{{$hasMeta = true}}{{end -}}
+      {{- if and (not .Notice) (gt .ReadMinutes 0)}}{{if $hasMeta}} &middot; {{end}}{{.ReadMinutes}} min read{{end -}}
+    </p>
+    <p class="reader-ephemeral-note">Fetched live on demand &mdash; not saved to disk.</p>
+  </div>
+
+  {{if .Notice}}
+  <div class="reader-notice{{if .Notice.Blocked}} reader-notice-blocked{{end}}" role="status">
+    <h2 class="reader-notice-title">{{.Notice.Title}}</h2>
+    <p class="reader-notice-message">{{.Notice.Message}}</p>
+    <div class="reader-notice-actions">
+      {{if .OutboundURL}}
+      <a class="btn btn-primary" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
+      {{end}}
+      <a class="btn" href="{{.StoryURL}}">&larr; Back to Story</a>
+    </div>
+  </div>
+  {{else}}
+  <div class="reader-body">
+    {{range .Blocks}}
+      {{- if eq .Kind "heading" -}}
+        {{- if eq .Level 2}}
+          <h2>{{.Text}}</h2>
+        {{- else if eq .Level 3}}
+          <h3>{{.Text}}</h3>
+        {{- else}}
+          <h4>{{.Text}}</h4>
+        {{- end}}
+      {{- else if eq .Kind "paragraph"}}
+        <p>{{.Text}}</p>
+      {{- else if eq .Kind "blockquote"}}
+        <blockquote><p>{{.Text}}</p></blockquote>
+      {{- else if eq .Kind "list"}}
+        {{- if .Ordered}}
+        <ol>
+          {{range .Items}}<li>{{.}}</li>{{end}}
+        </ol>
+        {{- else}}
+        <ul>
+          {{range .Items}}<li>{{.}}</li>{{end}}
+        </ul>
+        {{- end}}
+      {{- end -}}
+    {{end}}
+  </div>
+
+  <footer class="reader-attribution">
+    <p class="reader-attribution-text">
+      Originally published{{if .Article.SourceName}} by <strong>{{.Article.SourceName}}</strong>{{end}}{{if .Domain}} (<code>{{.Domain}}</code>){{end}}.
+      OpenLede fetched this article live for in-app reading and did not store its text.
+    </p>
+    <div class="reader-attribution-actions">
+      {{if .OutboundURL}}
+      <a class="btn btn-primary" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
+      {{end}}
+      <a class="btn" href="{{.StoryURL}}">&larr; Back to Story</a>
+    </div>
+  </footer>
+  {{end}}
+</article>
+
+{{template "footer" .}}

@@ -36,6 +36,7 @@ type Result struct {
 	License       string
 	AllowCopy     bool
 	ExtractedText string
+	Article       ExtractedArticle
 }
 
 func NewDetector(blockedDomains, allowedCopyLicenses []string) *Detector {
@@ -292,10 +293,22 @@ func (d *Detector) Analyze(rawURL string, statusCode int, htmlBody string, sourc
 				return res
 			}
 
-			extracted := extractTextFromDoc(doc)
-			lowerText := strings.ToLower(extracted)
+			article := extractArticleFromDoc(doc, meta)
+			extracted := article.PlainText()
+			rawContainerText := extractRawContainerText(doc)
+			if extracted == "" {
+				extracted = rawContainerText
+			}
+			// Check paywall phrases against both extracted article text and the raw
+			// main content container (excluding nav/footer/aside/scripts) so in-article
+			// paywall gates with "paywall"/"subscribe" classes cannot evade detection.
+			paywallCheckText := strings.ToLower(extracted)
+			lowerRaw := paywallCheckText
+			if rawContainerText != extracted {
+				lowerRaw = strings.ToLower(rawContainerText)
+			}
 			for _, phrase := range paywallPhrases {
-				if strings.Contains(lowerText, phrase) {
+				if strings.Contains(paywallCheckText, phrase) || (lowerRaw != paywallCheckText && strings.Contains(lowerRaw, phrase)) {
 					res.Status = StatusPaywalled
 					res.Reason = "paywall phrase: " + phrase
 					return res
@@ -303,6 +316,7 @@ func (d *Detector) Analyze(rawURL string, statusCode int, htmlBody string, sourc
 			}
 
 			res.ExtractedText = extracted
+			res.Article = article
 			if res.License == "" && meta.license != "" {
 				res.License = normalizeLicense(meta.license)
 			}
@@ -315,19 +329,29 @@ func (d *Detector) Analyze(rawURL string, statusCode int, htmlBody string, sourc
 	return res
 }
 
-// ExtractReadableText parses HTML and extracts clean paragraph text from <article> or <main>.
+// ExtractReadableText parses HTML and extracts clean readable article text.
 func ExtractReadableText(htmlBody string) string {
+	if strings.TrimSpace(htmlBody) == "" {
+		return ""
+	}
 	doc, err := html.Parse(strings.NewReader(htmlBody))
 	if err != nil {
 		return ingest.StripHTML(htmlBody)
 	}
-	return extractTextFromDoc(doc)
+	meta := inspectDocument(doc)
+	if text := extractArticleFromDoc(doc, meta).PlainText(); text != "" {
+		return text
+	}
+	return extractRawContainerText(doc)
 }
 
 type docMeta struct {
 	paywalled     bool
 	paywallReason string
 	license       string
+	author        string
+	headline      string
+	ogTitle       string
 }
 
 func inspectDocument(doc *html.Node) docMeta {
@@ -373,7 +397,8 @@ func checkMetaTag(n *html.Node, meta *docMeta) {
 	if key == "" {
 		key = strings.ToLower(strings.TrimSpace(getAttr(n, "name")))
 	}
-	val := strings.ToLower(strings.TrimSpace(getAttr(n, "content")))
+	rawVal := strings.TrimSpace(getAttr(n, "content"))
+	val := strings.ToLower(rawVal)
 	if key == "" || val == "" {
 		return
 	}
@@ -382,6 +407,22 @@ func checkMetaTag(n *html.Node, meta *docMeta) {
 		case "locked", "subscriber", "subscribers", "metered", "premium", "true":
 			meta.paywalled = true
 			meta.paywallReason = "locked meta " + key + "=" + val
+		}
+	}
+	if meta.author == "" {
+		switch key {
+		case "author", "byl", "article:author", "parsely-author", "dc.creator":
+			if cleaned := cleanByline(rawVal); cleaned != "" {
+				meta.author = cleaned
+			}
+		}
+	}
+	if meta.ogTitle == "" {
+		switch key {
+		case "og:title", "twitter:title":
+			if cleaned := ingest.CleanWhitespace(rawVal); cleaned != "" {
+				meta.ogTitle = cleaned
+			}
 		}
 	}
 }
@@ -420,6 +461,20 @@ func inspectJSONLDNode(v any, isTopLevel bool, meta *docMeta) {
 						meta.license = lic
 					} else if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(licVal)), "CC") {
 						meta.license = normalizeLicense(licVal)
+					}
+				}
+			}
+			if meta.author == "" {
+				if authVal, exists := node["author"]; exists {
+					if cleaned := extractJSONLDAuthor(authVal); cleaned != "" {
+						meta.author = cleaned
+					}
+				}
+			}
+			if meta.headline == "" {
+				if hl, ok := node["headline"].(string); ok {
+					if cleaned := ingest.CleanWhitespace(hl); cleaned != "" {
+						meta.headline = cleaned
 					}
 				}
 			}
@@ -471,8 +526,8 @@ func parseLicenseURL(raw string) string {
 	return ""
 }
 
-func extractTextFromDoc(doc *html.Node) string {
-	// Prefer the largest <article> or <main> subtree, skipping boilerplate containers.
+func extractRawContainerText(doc *html.Node) string {
+	// Prefer the largest <article> or <main> subtree, skipping structural boilerplate tags.
 	root := findBestContainer(doc, "article")
 	if root == nil {
 		root = findBestContainer(doc, "main")
@@ -482,32 +537,6 @@ func extractTextFromDoc(doc *html.Node) string {
 	}
 	if root == nil {
 		root = doc
-	}
-
-	var paras []string
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode {
-			tag := strings.ToLower(n.Data)
-			if isBoilerplateTag(tag) {
-				return
-			}
-			if tag == "p" {
-				txt := collectNodeText(n)
-				if len(txt) >= 35 {
-					paras = append(paras, txt)
-				}
-				return
-			}
-		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
-		}
-	}
-	walk(root)
-
-	if len(paras) > 0 {
-		return strings.Join(paras, "\n\n")
 	}
 	return collectNodeText(root)
 }

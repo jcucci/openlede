@@ -35,6 +35,28 @@ const (
 // ErrBlockedAddress is returned when SSRF protection blocks a connection to a non-public IP address.
 var ErrBlockedAddress = errors.New("blocked connection to non-public address")
 
+// ErrBlockedRedirect is returned when a redirect targets a disallowed scheme or invalid URL.
+var ErrBlockedRedirect = errors.New("blocked redirect")
+
+type redirectCheckCtxKey struct{}
+
+// WithRedirectCheck attaches an optional per-request redirect validator to ctx.
+// Fetcher invokes fn inside http.Client.CheckRedirect before following each redirect.
+func WithRedirectCheck(ctx context.Context, fn func(*url.URL) error) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, redirectCheckCtxKey{}, fn)
+}
+
+func redirectCheckFromContext(ctx context.Context) func(*url.URL) error {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(redirectCheckCtxKey{}).(func(*url.URL) error)
+	return fn
+}
+
 // FeedItem is a normalized article entry parsed from RSS, Atom, or JSON Feed.
 type FeedItem struct {
 	Title       string
@@ -101,7 +123,12 @@ func NewFetcher(userAgent string, timeout time.Duration) *Fetcher {
 				return errors.New("stopped after 5 redirects")
 			}
 			if _, err := ValidateHTTPURL(req.URL.String()); err != nil {
-				return fmt.Errorf("blocked redirect: %w", err)
+				return fmt.Errorf("%w: %v", ErrBlockedRedirect, err)
+			}
+			if check := redirectCheckFromContext(req.Context()); check != nil {
+				if err := check(req.URL); err != nil {
+					return err
+				}
 			}
 			return nil
 		},

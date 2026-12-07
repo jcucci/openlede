@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -65,7 +66,7 @@ func NewServer(siteTitle string, st store.Repository, pipe *pipeline.Pipeline, l
 			return ingest.SanitizeOutboundURL(a.CanonicalURL)
 		},
 	}
-	pages := []string{"edition.html", "story.html", "search.html", "sources.html", "interests.html"}
+	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		t, err := template.New(p).Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+p)
@@ -122,6 +123,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handleLatestEdition)
 	mux.HandleFunc("GET /editions/{date}", s.handleEditionByDate)
 	mux.HandleFunc("GET /stories/{id}", s.handleStory)
+	mux.HandleFunc("GET /stories/{storyID}/reader/{articleID}", s.handleStoryReader)
 	mux.HandleFunc("POST /stories/{id}/read", s.handleSetStoryRead)
 	mux.HandleFunc("POST /stories/{id}/save", s.handleSetStorySaved)
 	mux.HandleFunc("POST /stories/{id}/block-domain", s.handleBlockStoryDomain)
@@ -543,10 +545,19 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 type storyArticleView struct {
 	store.Article
 	OutboundURL   string
+	ReaderURL     string
 	Domain        string
 	IsPaywalled   bool
 	DomainBlocked bool
 }
+
+type readerNotice struct {
+	Title   string
+	Message string
+	Blocked bool
+}
+
+const readerFetchTimeout = 15 * time.Second
 
 func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -586,13 +597,19 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	for _, art := range st.Articles {
 		outURL := sanitizeArticleOutboundURL(art)
 		domain := extractArticleDomain(art, outURL)
+		isPaywalled := art.PaywallStatus == paywall.StatusPaywalled
 		domainBlocked := (outURL != "" && detector.IsBlockedURL(outURL)) ||
 			(art.CanonicalURL != "" && detector.IsBlockedURL(art.CanonicalURL))
+		var readerURL string
+		if !isPaywalled && !domainBlocked && outURL != "" && art.ID > 0 {
+			readerURL = fmt.Sprintf("/stories/%d/reader/%d", st.ID, art.ID)
+		}
 		articles = append(articles, storyArticleView{
 			Article:       art,
 			OutboundURL:   outURL,
+			ReaderURL:     readerURL,
 			Domain:        domain,
-			IsPaywalled:   art.PaywallStatus == paywall.StatusPaywalled,
+			IsPaywalled:   isPaywalled,
 			DomainBlocked: domainBlocked,
 		})
 	}
@@ -615,6 +632,321 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		TopicURL:   buildEditionURL("/editions/"+st.EditionDate, normalizeTopic(st.PrimaryTopic), ""),
 	}
 	s.render(w, "story.html", data)
+}
+
+var errReaderBlockedRedirect = errors.New("redirect to blocked paywall domain")
+
+type readerViewData struct {
+	baseView
+	Story        *store.Story
+	Article      store.Article
+	StoryURL     string
+	OutboundURL  string
+	Domain       string
+	DisplayTitle string
+	Byline       string
+	License      string
+	ReadMinutes  int
+	Blocks       []paywall.ContentBlock
+	Notice       *readerNotice
+}
+
+type readerRequestMeta struct {
+	story        *store.Story
+	article      store.Article
+	storyURL     string
+	readerURL    string
+	outboundURL  string
+	domain       string
+	displayTitle string
+	author       string
+}
+
+func (s *Server) handleStoryReader(w http.ResponseWriter, r *http.Request) {
+	// Never cache live-fetched copyrighted article text in browser or proxy caches.
+	w.Header().Set("Cache-Control", "no-store")
+
+	st, art, ok := s.lookupStoryArticle(w, r)
+	if !ok {
+		return
+	}
+
+	detector, _, _, err := s.effectivePaywallState(r.Context())
+	if err != nil {
+		s.internalError(w, "load blocked domains for reader", err)
+		return
+	}
+
+	meta := newReaderRequestMeta(st, art)
+
+	// Re-verify stored paywall status and both config + persisted blocked domains before fetching.
+	if art.PaywallStatus == paywall.StatusPaywalled {
+		s.renderReaderNotice(w, r, meta, http.StatusForbidden, true, false,
+			"Reader View unavailable",
+			"This article is marked as paywalled, so OpenLede will not fetch or display its full text. You can still open the original article directly on the publisher's site.")
+		return
+	}
+	if isArticleDomainBlocked(detector, art, meta.outboundURL) {
+		s.renderReaderNotice(w, r, meta, http.StatusForbidden, true, false,
+			"Reader View unavailable — blocked domain",
+			"This article's domain is on the paywall blocklist, so OpenLede will not fetch or display its full text. You can still visit the publisher directly.")
+		return
+	}
+	if meta.outboundURL == "" {
+		s.renderReaderNotice(w, r, meta, http.StatusBadRequest, true, true,
+			"Reader View unavailable",
+			"This article does not have a valid HTTP or HTTPS address to fetch.")
+		return
+	}
+
+	fetchCtx, cancel := context.WithTimeout(r.Context(), readerFetchTimeout)
+	defer cancel()
+	fetchCtx = ingest.WithRedirectCheck(fetchCtx, func(u *url.URL) error {
+		if u != nil && detector.IsBlockedURL(u.String()) {
+			return errReaderBlockedRedirect
+		}
+		return nil
+	})
+
+	body, statusCode, finalURL, fetchErr := s.fetcher().Get(fetchCtx, meta.outboundURL)
+	if r.Context().Err() != nil {
+		return
+	}
+
+	// Defense-in-depth check in case a custom transport resolved to a blocked final URL.
+	if errors.Is(fetchErr, errReaderBlockedRedirect) || (finalURL != "" && detector.IsBlockedURL(finalURL)) {
+		s.renderReaderNotice(w, r, meta, http.StatusForbidden, true, false,
+			"Reader View unavailable — blocked domain",
+			"This article redirected to a domain on the paywall blocklist, so OpenLede will not display its full text. You can open the original link directly.")
+		return
+	}
+
+	if fetchErr != nil {
+		code, blocked, hideOutbound, title, msg := classifyReaderFetchError(statusCode, fetchErr)
+		s.renderReaderNotice(w, r, meta, code, blocked, hideOutbound, title, msg)
+		return
+	}
+
+	if isNonHTMLBinaryBody(body) {
+		s.renderReaderNotice(w, r, meta, http.StatusOK, false, false,
+			"Unsupported document format",
+			"This link points to a non-HTML document that cannot be displayed in Reader View. Open the original article in a new tab to view it.")
+		return
+	}
+
+	checkURL := finalURL
+	if checkURL == "" {
+		checkURL = meta.outboundURL
+	}
+	verdict := detector.Analyze(checkURL, statusCode, string(body), art.License, art.AllowCopy)
+	if verdict.Status == paywall.StatusPaywalled {
+		s.renderReaderNotice(w, r, meta, http.StatusForbidden, true, false,
+			"Paywall detected",
+			"OpenLede detected paywall or subscriber-only signals on this page and will not display its full text. You can open the original article directly on the publisher's site.")
+		return
+	}
+	if verdict.Status != paywall.StatusFree {
+		s.renderReaderNotice(w, r, meta, http.StatusOK, false, false,
+			"Could not verify free access",
+			"OpenLede could not confirm that this article is freely accessible. You can open the original article directly in a new tab.")
+		return
+	}
+
+	extracted := verdict.Article
+	if !extracted.HasReadableContent() {
+		s.renderReaderNotice(w, r, meta, http.StatusOK, false, false,
+			"Readable content could not be extracted",
+			"OpenLede could not extract clean article text from this page — it may require JavaScript or use an unsupported layout. You can open the original article directly in a new tab.")
+		return
+	}
+
+	s.renderReaderExtracted(w, r, meta, verdict)
+}
+
+func (s *Server) lookupStoryArticle(w http.ResponseWriter, r *http.Request) (*store.Story, store.Article, bool) {
+	storyID, err := strconv.ParseInt(r.PathValue("storyID"), 10, 64)
+	if err != nil || storyID <= 0 {
+		http.NotFound(w, r)
+		return nil, store.Article{}, false
+	}
+	articleID, err := strconv.ParseInt(r.PathValue("articleID"), 10, 64)
+	if err != nil || articleID <= 0 {
+		http.NotFound(w, r)
+		return nil, store.Article{}, false
+	}
+	st, err := s.Store.GetStory(r.Context(), storyID)
+	if err != nil {
+		s.internalError(w, "get story for reader", err)
+		return nil, store.Article{}, false
+	}
+	if st == nil {
+		http.NotFound(w, r)
+		return nil, store.Article{}, false
+	}
+	for _, candidate := range st.Articles {
+		if candidate.ID == articleID {
+			return st, candidate, true
+		}
+	}
+	http.NotFound(w, r)
+	return nil, store.Article{}, false
+}
+
+func newReaderRequestMeta(st *store.Story, art store.Article) readerRequestMeta {
+	outboundURL := sanitizeArticleOutboundURL(art)
+	displayTitle := strings.TrimSpace(art.Title)
+	if displayTitle == "" {
+		displayTitle = st.Title
+	}
+	return readerRequestMeta{
+		story:        st,
+		article:      art,
+		storyURL:     fmt.Sprintf("/stories/%d", st.ID),
+		readerURL:    fmt.Sprintf("/stories/%d/reader/%d", st.ID, art.ID),
+		outboundURL:  outboundURL,
+		domain:       extractArticleDomain(art, outboundURL),
+		displayTitle: displayTitle,
+		author:       paywall.NormalizeByline(art.Author),
+	}
+}
+
+func isArticleDomainBlocked(detector *paywall.Detector, art store.Article, outboundURL string) bool {
+	return (art.OriginalURL != "" && detector.IsBlockedURL(art.OriginalURL)) ||
+		(art.CanonicalURL != "" && detector.IsBlockedURL(art.CanonicalURL)) ||
+		(outboundURL != "" && detector.IsBlockedURL(outboundURL))
+}
+
+func classifyReaderFetchError(statusCode int, fetchErr error) (httpStatus int, blocked, hideOutbound bool, title, message string) {
+	switch {
+	case errors.Is(fetchErr, ingest.ErrBlockedAddress) || errors.Is(fetchErr, ingest.ErrBlockedRedirect):
+		return http.StatusForbidden, true, true,
+			"Reader View blocked for security",
+			"This article URL resolves to a restricted or non-public network address, so OpenLede blocked the fetch."
+	case statusCode == http.StatusPaymentRequired:
+		return http.StatusForbidden, true, false,
+			"Paywall detected",
+			"The publisher indicated this article requires payment or a subscription (HTTP 402), so OpenLede will not display it in Reader View."
+	case statusCode == http.StatusForbidden:
+		return http.StatusOK, false, false,
+			"Publisher blocked automated access",
+			"The publisher returned HTTP 403 Forbidden for automated requests. You can open the original article directly in a new tab."
+	case statusCode == http.StatusTooManyRequests:
+		return http.StatusOK, false, false,
+			"Publisher rate-limited request",
+			"The publisher temporarily rate-limited automated requests (HTTP 429). Try again shortly or open the original article directly in a new tab."
+	case isTimeoutError(fetchErr):
+		return http.StatusOK, false, false,
+			"Publisher request timed out",
+			"The publisher took too long to respond while loading this article. You can open the original article directly in a new tab."
+	case statusCode >= 400:
+		return http.StatusOK, false, false,
+			"Could not load article",
+			fmt.Sprintf("The publisher returned HTTP %d while loading this article. You can try opening the original article directly in a new tab.", statusCode)
+	default:
+		return http.StatusOK, false, false,
+			"Could not reach publisher",
+			"OpenLede could not connect to the publisher right now. You can try opening the original article directly in a new tab."
+	}
+}
+
+func (s *Server) renderReaderNotice(w http.ResponseWriter, r *http.Request, meta readerRequestMeta, statusCode int, blocked, hideOutbound bool, title, message string) {
+	out := meta.outboundURL
+	if hideOutbound {
+		out = ""
+	}
+	s.renderReaderPage(w, r, meta, statusCode, meta.displayTitle, meta.author, meta.article.License, out, 0, nil, &readerNotice{
+		Title:   title,
+		Message: message,
+		Blocked: blocked,
+	})
+}
+
+func (s *Server) renderReaderExtracted(w http.ResponseWriter, r *http.Request, meta readerRequestMeta, verdict paywall.Result) {
+	extracted := verdict.Article
+	title := meta.displayTitle
+	if title == "" && extracted.Title != "" {
+		title = extracted.Title
+	}
+	blocks := trimDuplicateLeadingHeading(extracted.Blocks, title)
+	byline := extracted.Byline
+	if byline == "" {
+		byline = meta.author
+	}
+	license := meta.article.License
+	if license == "" {
+		license = verdict.License
+	}
+	readMinutes := (extracted.WordCount + 199) / 200
+	if readMinutes < 1 {
+		readMinutes = 1
+	}
+	s.renderReaderPage(w, r, meta, http.StatusOK, title, byline, license, meta.outboundURL, readMinutes, blocks, nil)
+}
+
+func (s *Server) renderReaderPage(w http.ResponseWriter, r *http.Request, meta readerRequestMeta, statusCode int, title, byline, license, outURL string, readMinutes int, blocks []paywall.ContentBlock, notice *readerNotice) {
+	pageTitle := "Reader View"
+	if title != "" {
+		pageTitle = title + " — Reader View"
+	}
+	data := readerViewData{
+		baseView:     s.buildBaseView(r, pageTitle, "edition", meta.readerURL, ""),
+		Story:        meta.story,
+		Article:      meta.article,
+		StoryURL:     meta.storyURL,
+		OutboundURL:  outURL,
+		Domain:       meta.domain,
+		DisplayTitle: title,
+		Byline:       byline,
+		License:      license,
+		ReadMinutes:  readMinutes,
+		Blocks:       blocks,
+		Notice:       notice,
+	}
+	s.renderStatus(w, statusCode, "reader.html", data)
+}
+
+func trimDuplicateLeadingHeading(blocks []paywall.ContentBlock, title string) []paywall.ContentBlock {
+	if len(blocks) == 0 || blocks[0].Kind != paywall.BlockHeading {
+		return blocks
+	}
+	normTitle := strings.ToLower(ingest.CleanWhitespace(title))
+	normHeading := strings.ToLower(ingest.CleanWhitespace(blocks[0].Text))
+	if normTitle != "" && normHeading == normTitle {
+		return blocks[1:]
+	}
+	return blocks
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func isNonHTMLBinaryBody(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	ct := strings.ToLower(http.DetectContentType(body))
+	for _, prefix := range []string{
+		"application/pdf",
+		"application/zip",
+		"application/x-gzip",
+		"application/octet-stream",
+		"image/",
+		"audio/",
+		"video/",
+	} {
+		if strings.HasPrefix(ct, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleBlockStoryDomain(w http.ResponseWriter, r *http.Request) {
@@ -1657,12 +1989,17 @@ func isHTTPSRequest(r *http.Request) bool {
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data any) {
+	s.renderStatus(w, http.StatusOK, name, data)
+}
+
+func (s *Server) renderStatus(w http.ResponseWriter, statusCode int, name string, data any) {
 	var buf bytes.Buffer
 	if err := s.templates[name].ExecuteTemplate(&buf, name, data); err != nil {
 		s.internalError(w, "render "+name, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(statusCode)
 	_, _ = buf.WriteTo(w)
 }
 

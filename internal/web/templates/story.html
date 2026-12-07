@@ -49,13 +49,18 @@
           <strong><a href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a></strong>
           {{if .IsPaywalled}}<span class="pill paywalled-badge">Paywalled</span>{{else if .DomainBlocked}}<span class="pill paywalled-badge">Domain blocked</span>{{end}}
         </div>
-        {{if and .Domain (not (and .DomainBlocked .IsPaywalled))}}
-        <form class="inline-form" method="post" action="/stories/{{$.Story.ID}}/block-domain">
-          <input type="hidden" name="domain" value="{{.Domain}}">
-          <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
-          <button class="btn btn-sm btn-danger" type="submit" title="Add {{.Domain}} to paywall blocklist">Mark domain paywalled</button>
-        </form>
-        {{end}}
+        <div class="source-item-actions">
+          {{if .ReaderURL}}
+          <a class="btn btn-sm" href="{{.ReaderURL}}">Reader View</a>
+          {{end}}
+          {{if and .Domain (not (and .DomainBlocked .IsPaywalled))}}
+          <form class="inline-form" method="post" action="/stories/{{$.Story.ID}}/block-domain">
+            <input type="hidden" name="domain" value="{{.Domain}}">
+            <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+            <button class="btn btn-sm btn-danger" type="submit" title="Add {{.Domain}} to paywall blocklist">Mark domain paywalled</button>
+          </form>
+          {{end}}
+        </div>
       </div>
       <div class="source-item-meta">
         {{.SourceName}}{{if .Domain}} · <code>{{.Domain}}</code>{{end}}{{if .Author}} · {{.Author}}{{end}} · {{.PublishedAt.Format "2006-01-02 15:04 UTC"}}
