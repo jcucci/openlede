@@ -6,7 +6,7 @@
       {{if .IsOnboarding}}
       <div class="wizard-steps" aria-label="Onboarding progress">
         <span class="pill active">Step 1: Choose Interests</span>
-        <span class="pill wizard-step-upcoming">Next: Review Sources &amp; Build Edition</span>
+        <a class="pill wizard-step-upcoming" href="/onboarding/sources">Step 2: Pick Paywall-Free Sources</a>
       </div>
       <h1 class="onboarding-title">Personalize Your Daily Briefing</h1>
       <p class="onboarding-subtitle">
@@ -121,7 +121,7 @@
 
   <div class="catalog-action-bar card">
     <div class="catalog-action-buttons">
-      <button class="btn btn-primary" type="submit" name="action" value="save">Save Interests</button>
+      <button class="btn btn-primary" type="submit" name="action" value="save">{{if .IsOnboarding}}Save &amp; Continue to Sources{{else}}Save Interests{{end}}</button>
       <a class="btn" href="{{.FormAction}}">Back to Topic Picker</a>
     </div>
   </div>
@@ -340,7 +340,7 @@
     </div>
     <div class="catalog-action-buttons">
       <button class="btn" type="submit" name="action" value="review">Review &amp; Customize</button>
-      <button class="btn btn-primary" type="submit" name="action" value="save" data-save-btn>Save Selected Interests</button>
+      <button class="btn btn-primary" type="submit" name="action" value="save" data-save-btn data-is-onboarding="{{if .IsOnboarding}}1{{else}}0{{end}}">{{if .IsOnboarding}}Save &amp; Continue to Sources{{else}}Save Selected Interests{{end}}</button>
     </div>
   </div>
 </form>

@@ -143,17 +143,36 @@ func formatEditionFlash(q url.Values) string {
 	if q.Get("status") == "onboarding_complete" {
 		added := parseNonNegInt(q.Get("added"))
 		skipped := parseNonNegInt(q.Get("skipped"))
+		sourcesAdded := parseNonNegInt(q.Get("sources_added"))
+		sourcesSkipped := parseNonNegInt(q.Get("sources_skipped"))
+
+		var addedParts []string
+		if added > 0 {
+			addedParts = append(addedParts, pluralizeCount(added, "interest", "interests"))
+		}
+		if sourcesAdded > 0 {
+			addedParts = append(addedParts, pluralizeCount(sourcesAdded, "source", "sources"))
+		}
+
+		var skippedParts []string
+		if skipped > 0 {
+			skippedParts = append(skippedParts, pluralizeCount(skipped, "topic", "topics"))
+		}
+		if sourcesSkipped > 0 {
+			skippedParts = append(skippedParts, pluralizeCount(sourcesSkipped, "source", "sources"))
+		}
+
 		switch {
-		case added > 0 && skipped > 0:
+		case len(addedParts) > 0 && len(skippedParts) > 0:
 			return fmt.Sprintf("Onboarding complete: %s added (%s already configured). Click Refresh Edition to build your personalized briefing.",
-				pluralizeCount(added, "interest", "interests"), pluralizeCount(skipped, "topic", "topics"))
-		case added > 0:
+				strings.Join(addedParts, " and "), strings.Join(skippedParts, " and "))
+		case len(addedParts) > 0:
 			return fmt.Sprintf("Onboarding complete: %s added. Click Refresh Edition to build your personalized briefing.",
-				pluralizeCount(added, "interest", "interests"))
-		case skipped > 0:
-			return "Selected interests are already configured. Click Refresh Edition whenever you're ready."
+				strings.Join(addedParts, " and "))
+		case len(skippedParts) > 0:
+			return "Selected setup items are already configured. Click Refresh Edition whenever you're ready."
 		default:
-			return "Onboarding complete."
+			return "Onboarding complete. Click Refresh Edition whenever you're ready."
 		}
 	}
 	return statusMessages[q.Get("status")]
@@ -432,10 +451,9 @@ func (s *Server) persistInterestSelection(
 func (s *Server) redirectAfterInterestSave(w http.ResponseWriter, r *http.Request, isOnboarding bool, added, skipped int) {
 	if isOnboarding {
 		setOnboardingSkippedCookie(w, r, false)
-		target := appendQueryParams("/", map[string]string{
-			"status":  "onboarding_complete",
-			"added":   strconv.Itoa(added),
-			"skipped": strconv.Itoa(skipped),
+		target := appendQueryParams("/onboarding/sources", map[string]string{
+			"interests_added":   strconv.Itoa(added),
+			"interests_skipped": strconv.Itoa(skipped),
 		})
 		http.Redirect(w, r, target, http.StatusSeeOther)
 		return

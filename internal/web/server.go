@@ -39,6 +39,7 @@ type Server struct {
 	SiteTitle            string
 	Store                store.Repository
 	Catalog              *catalog.InterestCatalog // embedded curated interest catalog; defaults to catalog.DefaultInterests()
+	SourceCatalog        *catalog.SourceCatalog   // embedded curated paywall-free source catalog; defaults to catalog.DefaultSources()
 	Pipeline             *pipeline.Pipeline       // optional; nil in read-only web container mode
 	Fetcher              *ingest.Fetcher    // SSRF-safe fetcher used for feed auto-discovery
 	ConfigBlockedDomains []string           // configured paywall domains merged with persisted blocklist at runtime
@@ -70,7 +71,7 @@ func NewServer(siteTitle string, st store.Repository, pipe *pipeline.Pipeline, l
 			return ingest.SanitizeOutboundURL(a.CanonicalURL)
 		},
 	}
-	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html", "onboarding.html", "usage.html"}
+	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html", "onboarding.html", "onboarding_sources.html", "usage.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		t, err := template.New(p).Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+p)
@@ -98,6 +99,7 @@ func NewServer(siteTitle string, st store.Repository, pipe *pipeline.Pipeline, l
 		SiteTitle:            siteTitle,
 		Store:                normalizeRepository(st),
 		Catalog:              catalog.DefaultInterests(),
+		SourceCatalog:        catalog.DefaultSources(),
 		Pipeline:             pipe,
 		Fetcher:              fetcher,
 		ConfigBlockedDomains: configBlocked,
@@ -137,6 +139,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /sources", s.handleSourcesPage)
 	mux.HandleFunc("POST /sources", s.handleAddSource)
+	mux.HandleFunc("POST /sources/catalog", s.handleAddCatalogSource)
 	mux.HandleFunc("POST /sources/blocked-domains", s.handleAddBlockedDomain)
 	mux.HandleFunc("POST /sources/blocked-domains/delete", s.handleDeleteBlockedDomain)
 	mux.HandleFunc("POST /sources/import", s.handleImportOPML)
@@ -147,6 +150,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /onboarding", s.handleOnboardingPage)
 	mux.HandleFunc("POST /onboarding", s.handleOnboardingSubmit)
+	mux.HandleFunc("GET /onboarding/sources", s.handleOnboardingSourcesPage)
+	mux.HandleFunc("POST /onboarding/sources", s.handleOnboardingSourcesSubmit)
 	mux.HandleFunc("POST /onboarding/skip", s.handleOnboardingSkip)
 
 	mux.HandleFunc("GET /interests", s.handleInterestsPage)
@@ -1665,8 +1670,23 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 		configSet[d] = struct{}{}
 	}
 
-	base, displayLoc := s.buildBaseViewWithLoc(r, "Sources", "sources", "/sources", formatSourcesFlash(r.URL.Query(), knownBlocked))
+	curatedFilter := parseCuratedSourceFilter(r.URL.Query())
+	curatedReturnTo := buildCuratedSourcesURL(curatedFilter)
+
+	base, displayLoc := s.buildBaseViewWithLoc(r, "Sources", "sources", curatedReturnTo, formatSourcesFlash(r.URL.Query(), knownBlocked))
+	base.PageScript = sourcesPageScriptPath
 	now := s.now()
+
+	existingNorm := existingNormalizedSourceURLs(sources)
+	srcCat := s.sourceCatalog()
+	allCurated := srcCat.All()
+	curatedViews := make([]curatedSourceView, 0, len(allCurated))
+	for _, entry := range allCurated {
+		view := buildCuratedSourceView(entry, existingNorm, nil, false, false)
+		if matchesCuratedSourceFilter(view, curatedFilter) {
+			curatedViews = append(curatedViews, view)
+		}
+	}
 
 	var healthyCount, warningCount, failingCount, pendingCount int
 	rows := make([]sourceRowView, 0, len(sources))
@@ -1731,6 +1751,12 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 		PendingCount         int
 		BlockedDomains       []blockedDomainRowView
 		ConfigBlockedDomains []string
+		CuratedSources       []curatedSourceView
+		CuratedTotalCount    int
+		CuratedCategories    []string
+		CuratedRegions       []string
+		CuratedFilter        curatedSourceFilter
+		CuratedReturnTo      string
 	}{
 		baseView:             base,
 		Sources:              rows,
@@ -1741,6 +1767,12 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 		PendingCount:         pendingCount,
 		BlockedDomains:       blockedRows,
 		ConfigBlockedDomains: configBlocked,
+		CuratedSources:       curatedViews,
+		CuratedTotalCount:    len(allCurated),
+		CuratedCategories:    srcCat.Categories(),
+		CuratedRegions:       srcCat.Regions(),
+		CuratedFilter:        curatedFilter,
+		CuratedReturnTo:      curatedReturnTo,
 	}
 	s.render(w, "sources.html", data)
 }
@@ -1752,6 +1784,22 @@ func formatSourcesFlash(q url.Values, knownBlocked map[string]struct{}) string {
 	switch q.Get("status") {
 	case "source_added":
 		return "Source added."
+	case "catalog_source_added":
+		added := parseNonNegInt(q.Get("added"))
+		skipped := parseNonNegInt(q.Get("skipped"))
+		switch {
+		case added == 1 && skipped == 0:
+			return "Curated source added."
+		case added > 0 && skipped > 0:
+			return fmt.Sprintf("Added %s (%s already configured).",
+				pluralizeCount(added, "curated source", "curated sources"), pluralizeCount(skipped, "source", "sources"))
+		case added > 1:
+			return fmt.Sprintf("Added %s.", pluralizeCount(added, "curated source", "curated sources"))
+		case skipped > 0:
+			return "Selected curated source is already configured."
+		default:
+			return "Curated sources updated."
+		}
 	case "source_discovered":
 		return "Feed auto-discovered and source added."
 	case "source_retry_ok":

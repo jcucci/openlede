@@ -4,8 +4,114 @@
 <div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
 {{end}}
 
+<section class="card" id="curated-sources" data-source-catalog>
+  <div class="curated-sources-header">
+    <div>
+      <h2 class="topic-heading">Browse Curated Sources</h2>
+      <p class="form-intro">
+        Verified, paywall-free public broadcasters, open-licensed newsrooms, and community feeds. Click <strong>Add</strong> to enable any source in one click — duplicates are automatically prevented.
+      </p>
+    </div>
+    <div class="curated-sources-count muted" data-source-count aria-live="polite">
+      Showing {{len .CuratedSources}} of {{.CuratedTotalCount}} curated sources
+    </div>
+  </div>
+
+  <form class="curated-filter-bar" method="get" action="/sources#curated-sources" data-source-filter-form data-server-filtered="{{if .CuratedFilter.Active}}1{{else}}0{{end}}">
+    <div class="curated-filter-grid">
+      <div class="curated-filter-search">
+        <label for="curated-q">Search sources, topics, or regions</label>
+        <input id="curated-q" name="q" type="search" value="{{.CuratedFilter.Query}}" placeholder="e.g. bbc, npr, cc-by, linux, rugby, europe..." data-source-search>
+      </div>
+      <div>
+        <label for="curated-category">Category</label>
+        <select id="curated-category" name="category" data-source-category>
+          <option value="">All categories</option>
+          {{range .CuratedCategories}}
+          <option value="{{.}}"{{if eq $.CuratedFilter.Category .}} selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div>
+        <label for="curated-region">Region</label>
+        <select id="curated-region" name="region" data-source-region>
+          <option value="">All regions</option>
+          {{range .CuratedRegions}}
+          <option value="{{.}}"{{if eq $.CuratedFilter.Region .}} selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div>
+        <label for="curated-license">License</label>
+        <select id="curated-license" name="license" data-source-license>
+          <option value="">All paywall-free</option>
+          <option value="open"{{if eq .CuratedFilter.License "open"}} selected{{end}}>CC-BY / Open License</option>
+          <option value="free"{{if eq .CuratedFilter.License "free"}} selected{{end}}>Free to read</option>
+        </select>
+      </div>
+    </div>
+    <div class="curated-filter-actions">
+      <button class="btn btn-sm" type="submit" data-source-filter-submit>Apply Filters</button>
+      {{if .CuratedFilter.Active}}
+      <a class="btn btn-sm" href="/sources#curated-sources">Clear Filters</a>
+      {{else}}
+      <button class="btn btn-sm" type="button" data-source-filter-clear hidden>Clear Filters</button>
+      {{end}}
+    </div>
+  </form>
+
+  {{if .CuratedSources}}
+  <div class="curated-sources-grid" data-source-grid>
+    {{range .CuratedSources}}
+    <article class="curated-source-card{{if .AlreadyAdded}} is-added{{end}}"
+      data-source-card
+      data-category="{{.Category}}"
+      data-region="{{.Region}}"
+      data-license-type="{{if .IsOpenLicense}}open{{else}}free{{end}}"
+      data-search-text="{{.SearchText}}">
+      <div class="curated-source-top">
+        <div class="curated-source-title-wrap">
+          <strong class="curated-source-name">{{.Name}}</strong>
+          <div class="curated-source-badges">
+            {{if .AllowFullCopy}}
+              <span class="pill open-copy">{{.LicenseBadgeText}}</span>
+            {{else if .IsOpenLicense}}
+              <span class="pill open-copy">{{.LicenseBadgeText}}</span>
+              <span class="pill read-badge">Free to read</span>
+            {{else}}
+              <span class="pill read-badge">Free to read</span>
+            {{end}}
+            <span class="pill">{{.Region}}</span>
+            <span class="pill">{{.Category}}</span>
+          </div>
+        </div>
+        <div class="curated-source-action">
+          {{if .AlreadyAdded}}
+            <span class="pill open-copy">Added</span>
+          {{else}}
+            <form class="inline-form" method="post" action="/sources/catalog">
+              <input type="hidden" name="source_id" value="{{.ID}}">
+              <input type="hidden" name="return_to" value="{{$.CuratedReturnTo}}">
+              <button class="btn btn-sm btn-primary" type="submit">Add</button>
+            </form>
+          {{end}}
+        </div>
+      </div>
+      <p class="curated-source-desc">{{.Description}}</p>
+      <div class="curated-source-topics">
+        {{range .Topics}}<span class="topic-tag">{{.}}</span>{{end}}
+      </div>
+    </article>
+    {{end}}
+  </div>
+  <p class="muted curated-empty-note" data-source-empty hidden>No curated sources match your current filters.</p>
+  {{else}}
+  <p class="muted curated-empty-note">No curated sources match your current filters. <a href="/sources#curated-sources">Show all curated sources</a>.</p>
+  {{end}}
+</section>
+
 <section class="card">
-  <h2 class="topic-heading">Add a News Source</h2>
+  <h2 class="topic-heading">Add a Custom News Source</h2>
   <form method="post" action="/sources">
     <div class="form-grid">
       <div>
