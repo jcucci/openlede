@@ -67,11 +67,11 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 	t.Run("interests_tree_and_updates", func(t *testing.T) {
 		repo := newRepo(t)
 
-		parentID, err := repo.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0)
+		parentID, err := repo.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0, 4)
 		if err != nil {
 			t.Fatalf("AddInterest parent: %v", err)
 		}
-		childID, err := repo.AddInterest(ctx, &parentID, "Go", []string{"golang"}, []string{"go kart"}, 1.8)
+		childID, err := repo.AddInterest(ctx, &parentID, "Go", []string{"golang"}, []string{"go kart"}, 1.8, 0)
 		if err != nil {
 			t.Fatalf("AddInterest child: %v", err)
 		}
@@ -80,22 +80,46 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 		if err != nil || len(tree) != 1 || len(tree[0].Children) != 1 {
 			t.Fatalf("unexpected interest tree: (%+v, %v)", tree, err)
 		}
+		if tree[0].MaxStories != 4 || tree[0].Children[0].MaxStories != 0 {
+			t.Errorf("unexpected MaxStories in tree: parent=%d child=%d", tree[0].MaxStories, tree[0].Children[0].MaxStories)
+		}
 
-		if err := repo.UpdateInterest(ctx, parentID, "Tech", []string{"software", "systems"}, nil, 1.2); err != nil {
+		if err := repo.UpdateInterest(ctx, parentID, "Tech", []string{"software", "systems"}, nil, 1.2, 6); err != nil {
 			t.Fatalf("UpdateInterest: %v", err)
+		}
+		if err := repo.UpdateInterest(ctx, childID, "Go", []string{"golang"}, []string{"go kart"}, 1.8, 3); err != nil {
+			t.Fatalf("UpdateInterest child maxStories: %v", err)
 		}
 		flat, err := repo.ListInterestsFlat(ctx, false)
 		if err != nil || len(flat) != 2 {
 			t.Fatalf("ListInterestsFlat: (%+v, %v)", flat, err)
 		}
 		var childPath string
+		var parentMax, childMax int
 		for _, it := range flat {
+			if it.ID == parentID {
+				parentMax = it.MaxStories
+			}
 			if it.ID == childID {
 				childPath = it.Path
+				childMax = it.MaxStories
 			}
 		}
 		if childPath != "Tech > Go" {
 			t.Errorf("expected descendant path cascaded to %q, got %q", "Tech > Go", childPath)
+		}
+		if parentMax != 6 || childMax != 3 {
+			t.Errorf("expected updated MaxStories parent=6 child=3, got parent=%d child=%d", parentMax, childMax)
+		}
+
+		if err := repo.UpdateInterest(ctx, childID, "Go", []string{"golang"}, []string{"go kart"}, 1.8, 0); err != nil {
+			t.Fatalf("UpdateInterest reset child maxStories to 0: %v", err)
+		}
+		if _, err := repo.AddInterest(ctx, nil, "BadCap", []string{"x"}, nil, 1.0, -1); err == nil {
+			t.Errorf("expected error for negative maxStories on AddInterest")
+		}
+		if err := repo.UpdateInterest(ctx, parentID, "Tech", []string{"software"}, nil, 1.2, -2); err == nil {
+			t.Errorf("expected error for negative maxStories on UpdateInterest")
 		}
 
 		found, err := repo.SetInterestEnabled(ctx, childID, false)

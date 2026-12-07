@@ -29,6 +29,10 @@
         <label for="weight">Priority Weight</label>
         <input id="weight" name="weight" type="number" step="0.1" min="0.1" max="20" value="1.5">
       </div>
+      <div>
+        <label for="max_stories">Max Stories (optional)</label>
+        <input id="max_stories" name="max_stories" type="number" step="1" min="0" placeholder="Default / inherit">
+      </div>
     </div>
     <p class="form-actions">
       <button class="btn btn-primary" type="submit">Add Interest</button>
@@ -53,6 +57,9 @@
             <span class="pill open-copy">Active</span>
           {{end}}
           <span class="pill">Weight {{printf "%.1f" .Weight}}</span>
+          {{if gt .MaxStories 0}}
+            <span class="pill" title="Maximum stories per daily edition for this topic">Max {{.MaxStories}}/day</span>
+          {{end}}
         </div>
         <div class="interest-actions">
           <form class="inline-form" method="post" action="/interests/{{.ID}}/toggle">
@@ -91,6 +98,10 @@
             <div>
               <label for="edit-weight-{{.ID}}">Priority Weight</label>
               <input id="edit-weight-{{.ID}}" name="weight" type="number" step="any" min="0.1" max="20" value="{{formatWeight .Weight}}" required>
+            </div>
+            <div>
+              <label for="edit-max-stories-{{.ID}}">Max Stories (optional)</label>
+              <input id="edit-max-stories-{{.ID}}" name="max_stories" type="number" step="1" min="0" placeholder="Default / inherit"{{if gt .MaxStories 0}} value="{{.MaxStories}}"{{end}}>
             </div>
           </div>
           <p class="form-actions">

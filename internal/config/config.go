@@ -191,12 +191,13 @@ type EmbeddingsConfig struct {
 }
 
 type EditionConfig struct {
-	MaxStoriesPerDay     int     `yaml:"max_stories_per_day"`
-	MinRelevanceScore    float64 `yaml:"min_relevance_score"`
-	DedupSimilarity      float64 `yaml:"dedup_similarity"`
-	IncludeGeneralMatch  bool    `yaml:"include_general_match"`
-	CrossDayLookbackDays int     `yaml:"cross_day_lookback_days"`
-	MinUpdateArticles    int     `yaml:"min_update_articles"`
+	MaxStoriesPerDay      int     `yaml:"max_stories_per_day"`
+	MaxStoriesPerInterest int     `yaml:"max_stories_per_interest"`
+	MinRelevanceScore     float64 `yaml:"min_relevance_score"`
+	DedupSimilarity       float64 `yaml:"dedup_similarity"`
+	IncludeGeneralMatch   bool    `yaml:"include_general_match"`
+	CrossDayLookbackDays  int     `yaml:"cross_day_lookback_days"`
+	MinUpdateArticles     int     `yaml:"min_update_articles"`
 }
 
 type SourceConfig struct {
@@ -211,12 +212,13 @@ type SourceConfig struct {
 // InterestConfig represents a node in a general-to-specific interest hierarchy.
 // Example: Sports -> Rugby -> NZ All Blacks.
 type InterestConfig struct {
-	Name     string           `yaml:"name"`
-	Slug     string           `yaml:"slug,omitempty"`
-	Keywords []string         `yaml:"keywords"`
-	Exclude  []string         `yaml:"exclude,omitempty"`
-	Weight   float64          `yaml:"weight,omitempty"`
-	Children []InterestConfig `yaml:"children,omitempty"`
+	Name       string           `yaml:"name"`
+	Slug       string           `yaml:"slug,omitempty"`
+	Keywords   []string         `yaml:"keywords"`
+	Exclude    []string         `yaml:"exclude,omitempty"`
+	Weight     float64          `yaml:"weight,omitempty"`
+	MaxStories int              `yaml:"max_stories,omitempty"`
+	Children   []InterestConfig `yaml:"children,omitempty"`
 }
 
 // Default returns a ready-to-use configuration with conservative, open defaults.
@@ -287,12 +289,13 @@ func Default() *Config {
 			TopicThreshold: 0.62,
 		},
 		Edition: EditionConfig{
-			MaxStoriesPerDay:     25,
-			MinRelevanceScore:    1.0,
-			DedupSimilarity:      0.38,
-			IncludeGeneralMatch:  false,
-			CrossDayLookbackDays: 7,
-			MinUpdateArticles:    2,
+			MaxStoriesPerDay:      25,
+			MaxStoriesPerInterest: 0,
+			MinRelevanceScore:     1.0,
+			DedupSimilarity:       0.38,
+			IncludeGeneralMatch:   false,
+			CrossDayLookbackDays:  7,
+			MinUpdateArticles:     2,
 		},
 	}
 }
@@ -382,6 +385,14 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("OPENLEDE_EMBED_MODEL")); v != "" {
 		cfg.Embeddings.Model = v
 	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_MAX_STORIES_PER_INTEREST")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil && n >= 0 {
+			cfg.Edition.MaxStoriesPerInterest = n
+		} else {
+			log.Printf("warning: invalid OPENLEDE_MAX_STORIES_PER_INTEREST %q (must be integer >= 0); ignoring", v)
+		}
+	}
 }
 
 func normalizeConfig(cfg *Config) {
@@ -462,6 +473,9 @@ func normalizeConfig(cfg *Config) {
 	if cfg.Edition.MaxStoriesPerDay <= 0 {
 		cfg.Edition.MaxStoriesPerDay = 25
 	}
+	if cfg.Edition.MaxStoriesPerInterest < 0 {
+		cfg.Edition.MaxStoriesPerInterest = 0
+	}
 	if cfg.Edition.DedupSimilarity <= 0 || cfg.Edition.DedupSimilarity > 1 {
 		cfg.Edition.DedupSimilarity = 0.38
 	}
@@ -482,6 +496,9 @@ func normalizeInterest(node *InterestConfig, defaultWeight float64) {
 	}
 	if node.Weight <= 0 {
 		node.Weight = defaultWeight
+	}
+	if node.MaxStories < 0 {
+		node.MaxStories = 0
 	}
 	for i := range node.Children {
 		normalizeInterest(&node.Children[i], node.Weight+0.5)

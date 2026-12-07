@@ -439,3 +439,95 @@ summarizer:
 		t.Errorf("expected negative pricing entry to be ignored")
 	}
 }
+
+func TestMaxStoriesPerInterestDefaultsYAMLAndEnvOverride(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load(\"\") failed: %v", err)
+	}
+	if cfg.Edition.MaxStoriesPerInterest != 0 {
+		t.Fatalf("expected default max_stories_per_interest=0 (unlimited), got %d", cfg.Edition.MaxStoriesPerInterest)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "limits.yaml")
+	raw := `
+edition:
+  max_stories_per_day: 20
+  max_stories_per_interest: 4
+interests:
+  - name: "Finance"
+    keywords: ["markets"]
+    max_stories: 3
+  - name: "Sports"
+    keywords: ["championship"]
+    max_stories: -2
+    children:
+      - name: "NZ All Blacks"
+        keywords: ["all blacks"]
+        max_stories: 8
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load(limits.yaml) failed: %v", err)
+	}
+	if loaded.Edition.MaxStoriesPerInterest != 4 {
+		t.Errorf("expected YAML max_stories_per_interest=4, got %d", loaded.Edition.MaxStoriesPerInterest)
+	}
+	if len(loaded.Interests) != 2 || loaded.Interests[0].MaxStories != 3 {
+		t.Fatalf("expected Finance max_stories=3, got %+v", loaded.Interests)
+	}
+	if loaded.Interests[1].MaxStories != 0 {
+		t.Errorf("expected negative Sports max_stories clamped to 0, got %d", loaded.Interests[1].MaxStories)
+	}
+	if len(loaded.Interests[1].Children) != 1 || loaded.Interests[1].Children[0].MaxStories != 8 {
+		t.Errorf("expected NZ All Blacks max_stories=8, got %+v", loaded.Interests[1].Children)
+	}
+
+	// Negative edition.max_stories_per_interest normalizes to 0.
+	negPath := filepath.Join(dir, "neg.yaml")
+	if err := os.WriteFile(negPath, []byte("edition:\n  max_stories_per_interest: -5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	negCfg, err := Load(negPath)
+	if err != nil {
+		t.Fatalf("Load(neg.yaml) failed: %v", err)
+	}
+	if negCfg.Edition.MaxStoriesPerInterest != 0 {
+		t.Errorf("expected negative max_stories_per_interest clamped to 0, got %d", negCfg.Edition.MaxStoriesPerInterest)
+	}
+
+	// OPENLEDE_MAX_STORIES_PER_INTEREST overrides YAML (including 0 to unset cap).
+	t.Setenv("OPENLEDE_MAX_STORIES_PER_INTEREST", "6")
+	envCfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_MAX_STORIES_PER_INTEREST=6 failed: %v", err)
+	}
+	if envCfg.Edition.MaxStoriesPerInterest != 6 {
+		t.Errorf("expected env override 6, got %d", envCfg.Edition.MaxStoriesPerInterest)
+	}
+
+	t.Setenv("OPENLEDE_MAX_STORIES_PER_INTEREST", "0")
+	envCfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_MAX_STORIES_PER_INTEREST=0 failed: %v", err)
+	}
+	if envCfg.Edition.MaxStoriesPerInterest != 0 {
+		t.Errorf("expected env override 0, got %d", envCfg.Edition.MaxStoriesPerInterest)
+	}
+
+	// Invalid / negative env values are ignored, preserving YAML value.
+	for _, bad := range []string{"-1", "abc", "   "} {
+		t.Setenv("OPENLEDE_MAX_STORIES_PER_INTEREST", bad)
+		envCfg, err = Load(path)
+		if err != nil {
+			t.Fatalf("Load with OPENLEDE_MAX_STORIES_PER_INTEREST=%q failed: %v", bad, err)
+		}
+		if envCfg.Edition.MaxStoriesPerInterest != 4 {
+			t.Errorf("OPENLEDE_MAX_STORIES_PER_INTEREST=%q: expected YAML value 4 preserved, got %d", bad, envCfg.Edition.MaxStoriesPerInterest)
+		}
+	}
+}

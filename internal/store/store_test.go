@@ -1582,29 +1582,29 @@ func TestUpdateInterestAndAtomicParentRename(t *testing.T) {
 	}
 	defer st.Close()
 
-	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0)
+	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, []string{"nrl"}, 1.4)
+	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, []string{"nrl"}, 1.4, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	abID, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks"}, nil, 2.0)
+	abID, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks"}, nil, 2.0, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
-	techID, err := st.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0)
+	techID, err := st.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	linuxID, err := st.AddInterest(ctx, &techID, "Linux", []string{"kernel"}, nil, 1.5)
+	linuxID, err := st.AddInterest(ctx, &techID, "Linux", []string{"kernel"}, nil, 1.5, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. Edit keywords, exclusions, and weight without renaming; children remain intact.
-	if err := st.UpdateInterest(ctx, rugbyID, "Rugby", []string{"rugby union", "six nations"}, []string{"nrl", "rugby league"}, 1.8); err != nil {
+	// 1. Edit keywords, exclusions, weight, and max_stories without renaming; children remain intact.
+	if err := st.UpdateInterest(ctx, rugbyID, "Rugby", []string{"rugby union", "six nations"}, []string{"nrl", "rugby league"}, 1.8, 4); err != nil {
 		t.Fatalf("UpdateInterest same-name edit failed: %v", err)
 	}
 
@@ -1624,19 +1624,19 @@ func TestUpdateInterestAndAtomicParentRename(t *testing.T) {
 	got := byID()
 	if !reflect.DeepEqual(got[rugbyID].Keywords, []string{"rugby union", "six nations"}) ||
 		!reflect.DeepEqual(got[rugbyID].Exclude, []string{"nrl", "rugby league"}) ||
-		got[rugbyID].Weight != 1.8 {
+		got[rugbyID].Weight != 1.8 || got[rugbyID].MaxStories != 4 {
 		t.Errorf("unexpected updated Rugby node: %+v", got[rugbyID])
 	}
-	if got[abID].ParentID == nil || *got[abID].ParentID != rugbyID || got[abID].Path != "Sports > Rugby > NZ All Blacks" {
+	if got[abID].ParentID == nil || *got[abID].ParentID != rugbyID || got[abID].Path != "Sports > Rugby > NZ All Blacks" || got[abID].MaxStories != 8 {
 		t.Errorf("expected child NZ All Blacks preserved after parent edit, got %+v", got[abID])
 	}
 
 	// 2. Rename root parent -> cascades path updates atomically to children and grandchildren.
-	if err := st.UpdateInterest(ctx, sportsID, "Athletics", []string{"world cup", "test match"}, []string{"esports"}, 1.2); err != nil {
+	if err := st.UpdateInterest(ctx, sportsID, "Athletics", []string{"world cup", "test match"}, []string{"esports"}, 1.2, 6); err != nil {
 		t.Fatalf("UpdateInterest root rename failed: %v", err)
 	}
 	got = byID()
-	if got[sportsID].Name != "Athletics" || got[sportsID].Slug != "athletics" || got[sportsID].Path != "Athletics" {
+	if got[sportsID].Name != "Athletics" || got[sportsID].Slug != "athletics" || got[sportsID].Path != "Athletics" || got[sportsID].MaxStories != 6 {
 		t.Errorf("unexpected renamed root: %+v", got[sportsID])
 	}
 	if got[rugbyID].Path != "Athletics > Rugby" {
@@ -1650,11 +1650,11 @@ func TestUpdateInterestAndAtomicParentRename(t *testing.T) {
 	}
 
 	// 3. Rename middle node -> updates middle node and its grandchild while leaving root intact.
-	if err := st.UpdateInterest(ctx, rugbyID, "Rugby Union", []string{"rugby union"}, nil, 1.9); err != nil {
+	if err := st.UpdateInterest(ctx, rugbyID, "Rugby Union", []string{"rugby union"}, nil, 1.9, 0); err != nil {
 		t.Fatalf("UpdateInterest middle rename failed: %v", err)
 	}
 	got = byID()
-	if got[rugbyID].Path != "Athletics > Rugby Union" || got[rugbyID].Slug != "rugby-union" || len(got[rugbyID].Exclude) != 0 {
+	if got[rugbyID].Path != "Athletics > Rugby Union" || got[rugbyID].Slug != "rugby-union" || len(got[rugbyID].Exclude) != 0 || got[rugbyID].MaxStories != 0 {
 		t.Errorf("unexpected renamed middle node: %+v", got[rugbyID])
 	}
 	if got[abID].Path != "Athletics > Rugby Union > NZ All Blacks" {
@@ -1662,7 +1662,7 @@ func TestUpdateInterestAndAtomicParentRename(t *testing.T) {
 	}
 
 	// 4. Conflicting rename rolls back atomically with ErrInterestConflict.
-	if err := st.UpdateInterest(ctx, sportsID, "Technology", []string{"conflict"}, nil, 3.0); !errors.Is(err, ErrInterestConflict) {
+	if err := st.UpdateInterest(ctx, sportsID, "Technology", []string{"conflict"}, nil, 3.0, 2); !errors.Is(err, ErrInterestConflict) {
 		t.Fatalf("expected ErrInterestConflict on duplicate path, got %v", err)
 	}
 	got = byID()
@@ -1675,7 +1675,7 @@ func TestUpdateInterestAndAtomicParentRename(t *testing.T) {
 	if found, err := st.SetInterestEnabled(ctx, sportsID, false); err != nil || !found {
 		t.Fatalf("SetInterestEnabled(false): found=%v err=%v", found, err)
 	}
-	if err := st.UpdateInterest(ctx, sportsID, "World Athletics", []string{"track"}, nil, 1.3); err != nil {
+	if err := st.UpdateInterest(ctx, sportsID, "World Athletics", []string{"track"}, nil, 1.3, 6); err != nil {
 		t.Fatalf("UpdateInterest on paused node failed: %v", err)
 	}
 	got = byID()
@@ -1687,15 +1687,15 @@ func TestUpdateInterestAndAtomicParentRename(t *testing.T) {
 	}
 
 	// 6. Names containing SQL LIKE metacharacters (% and _) only update their actual parent_id descendants.
-	pctID, err := st.AddInterest(ctx, nil, "100% C_Sharp", []string{"csharp"}, nil, 1.0)
+	pctID, err := st.AddInterest(ctx, nil, "100% C_Sharp", []string{"csharp"}, nil, 1.0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pctChildID, err := st.AddInterest(ctx, &pctID, "ASP.NET", []string{"aspnet"}, nil, 1.2)
+	pctChildID, err := st.AddInterest(ctx, &pctID, "ASP.NET", []string{"aspnet"}, nil, 1.2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateInterest(ctx, pctID, "C#", []string{"C#", ".NET"}, nil, 1.5); err != nil {
+	if err := st.UpdateInterest(ctx, pctID, "C#", []string{"C#", ".NET"}, nil, 1.5, 0); err != nil {
 		t.Fatalf("rename with LIKE metacharacters failed: %v", err)
 	}
 	got = byID()
@@ -1704,16 +1704,22 @@ func TestUpdateInterestAndAtomicParentRename(t *testing.T) {
 	}
 
 	// 7. Validation & not-found errors.
-	if err := st.UpdateInterest(ctx, 999999, "Ghost", nil, nil, 1.0); !errors.Is(err, ErrInterestNotFound) {
+	if err := st.UpdateInterest(ctx, 999999, "Ghost", nil, nil, 1.0, 0); !errors.Is(err, ErrInterestNotFound) {
 		t.Errorf("expected ErrInterestNotFound for missing ID, got %v", err)
 	}
 	for _, badName := range []string{"   ", "Sports > Rugby", "Bad\x00Name"} {
-		if _, err := st.AddInterest(ctx, nil, badName, nil, nil, 1.0); !errors.Is(err, ErrInvalidInterest) {
+		if _, err := st.AddInterest(ctx, nil, badName, nil, nil, 1.0, 0); !errors.Is(err, ErrInvalidInterest) {
 			t.Errorf("AddInterest(%q): expected ErrInvalidInterest, got %v", badName, err)
 		}
-		if err := st.UpdateInterest(ctx, techID, badName, nil, nil, 1.0); !errors.Is(err, ErrInvalidInterest) {
+		if err := st.UpdateInterest(ctx, techID, badName, nil, nil, 1.0, 0); !errors.Is(err, ErrInvalidInterest) {
 			t.Errorf("UpdateInterest(%q): expected ErrInvalidInterest, got %v", badName, err)
 		}
+	}
+	if _, err := st.AddInterest(ctx, nil, "NegCap", []string{"x"}, nil, 1.0, -1); !errors.Is(err, ErrInvalidInterest) {
+		t.Errorf("AddInterest negative maxStories: expected ErrInvalidInterest, got %v", err)
+	}
+	if err := st.UpdateInterest(ctx, techID, "Technology", []string{"software"}, nil, 1.0, -3); !errors.Is(err, ErrInvalidInterest) {
+		t.Errorf("UpdateInterest negative maxStories: expected ErrInvalidInterest, got %v", err)
 	}
 }
 
@@ -1725,22 +1731,22 @@ func TestSetInterestEnabledAndParentSuppression(t *testing.T) {
 	}
 	defer st.Close()
 
-	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0)
+	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, nil, 1.4)
+	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, nil, 1.4, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks"}, nil, 2.0); err != nil {
+	if _, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks"}, nil, 2.0, 0); err != nil {
 		t.Fatal(err)
 	}
-	techID, err := st.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0)
+	techID, err := st.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AddInterest(ctx, &techID, "Go", []string{"golang"}, nil, 1.5); err != nil {
+	if _, err := st.AddInterest(ctx, &techID, "Go", []string{"golang"}, nil, 1.5, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2324,7 +2330,7 @@ func TestArticleAndInterestEmbeddingsPersistenceAndCascade(t *testing.T) {
 	}
 
 	// Interest embedding upsert & cascade delete.
-	intID, err := st.AddInterest(ctx, nil, "Economics", []string{"inflation", "central bank"}, nil, 1.0)
+	intID, err := st.AddInterest(ctx, nil, "Economics", []string{"inflation", "central bank"}, nil, 1.0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2636,5 +2642,101 @@ func TestGetAIUsageSummaryTimezoneBoundariesAndDeletionPreservation(t *testing.T
 	subIncluded, err := st.GetAIUsageSummary(ctx, decStartUTC, decStartUTC.Add(500*time.Millisecond))
 	if err != nil || subIncluded.CallCount != 1 {
 		t.Errorf("expected 1 call in [decStartUTC, decStartUTC+500ms), got (%+v, %v)", subIncluded, err)
+	}
+}
+
+func TestMigrateLegacyInterestsAddsMaxStoriesColumn(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy_interests.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+CREATE TABLE interests (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	parent_id INTEGER REFERENCES interests(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	slug TEXT NOT NULL,
+	path TEXT NOT NULL UNIQUE,
+	keywords_json TEXT NOT NULL DEFAULT '[]',
+	exclude_json TEXT NOT NULL DEFAULT '[]',
+	weight REAL NOT NULL DEFAULT 1.0,
+	enabled INTEGER NOT NULL DEFAULT 1
+);
+INSERT INTO interests (name, slug, path, keywords_json, exclude_json, weight, enabled)
+VALUES ('Finance', 'finance', 'Finance', '["markets"]', '[]', 1.2, 1);
+`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy DB failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	flat, err := st.ListInterestsFlat(ctx, false)
+	if err != nil || len(flat) != 1 {
+		t.Fatalf("ListInterestsFlat after migration: (%+v, %v)", flat, err)
+	}
+	if flat[0].Name != "Finance" || flat[0].MaxStories != 0 {
+		t.Errorf("expected legacy Finance interest with MaxStories=0, got %+v", flat[0])
+	}
+
+	if err := st.UpdateInterest(ctx, flat[0].ID, "Finance", []string{"markets", "rates"}, nil, 1.2, 3); err != nil {
+		t.Fatalf("UpdateInterest after migration: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Interests = []config.InterestConfig{
+		{
+			Name:       "Sports",
+			Keywords:   []string{"rugby"},
+			MaxStories: 4,
+			Children: []config.InterestConfig{
+				{Name: "NZ All Blacks", Keywords: []string{"all blacks"}, MaxStories: 8},
+			},
+		},
+	}
+	if err := st.SyncFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("SyncFromConfig after migration: %v", err)
+	}
+
+	flat, err = st.ListInterestsFlat(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := make(map[string]Interest, len(flat))
+	for _, it := range flat {
+		byPath[it.Path] = it
+	}
+	if byPath["Finance"].MaxStories != 3 {
+		t.Errorf("expected Finance MaxStories=3, got %+v", byPath["Finance"])
+	}
+	if byPath["Sports"].MaxStories != 4 {
+		t.Errorf("expected Sports MaxStories=4, got %+v", byPath["Sports"])
+	}
+	if byPath["Sports > NZ All Blacks"].MaxStories != 8 {
+		t.Errorf("expected Sports > NZ All Blacks MaxStories=8, got %+v", byPath["Sports > NZ All Blacks"])
+	}
+
+	// Re-syncing with MaxStories=0 clears override cleanly.
+	cfg.Interests[0].MaxStories = -1 // clamped to 0
+	cfg.Interests[0].Children[0].MaxStories = 0
+	if err := st.SyncFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("re-SyncFromConfig: %v", err)
+	}
+	flat, err = st.ListInterestsFlat(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range flat {
+		if (it.Path == "Sports" || it.Path == "Sports > NZ All Blacks") && it.MaxStories != 0 {
+			t.Errorf("expected %q MaxStories reset to 0 after re-sync, got %d", it.Path, it.MaxStories)
+		}
 	}
 }

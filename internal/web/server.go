@@ -2174,6 +2174,18 @@ func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "interests.html", data)
 }
 
+func parseOptionalMaxStories(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 func (s *Server) handleAddInterest(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := r.ParseForm(); err != nil {
@@ -2198,9 +2210,14 @@ func (s *Server) handleAddInterest(w http.ResponseWriter, r *http.Request) {
 		}
 		weight = wVal
 	}
+	maxStories, ok := parseOptionalMaxStories(r.FormValue("max_stories"))
+	if !ok {
+		http.Error(w, "max_stories must be a non-negative integer (0 for default)", http.StatusBadRequest)
+		return
+	}
 	keywords := splitCSV(r.FormValue("keywords"))
 	exclude := splitCSV(r.FormValue("exclude"))
-	if _, err := s.Store.AddInterest(r.Context(), parentID, r.FormValue("name"), keywords, exclude, weight); err != nil {
+	if _, err := s.Store.AddInterest(r.Context(), parentID, r.FormValue("name"), keywords, exclude, weight, maxStories); err != nil {
 		log.Printf("add interest failed: %v", err)
 		http.Error(w, "unable to add interest (check name, parent, and uniqueness)", http.StatusBadRequest)
 		return
@@ -2230,9 +2247,14 @@ func (s *Server) handleUpdateInterest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "weight must be a positive number up to 20", http.StatusBadRequest)
 		return
 	}
+	maxStories, ok := parseOptionalMaxStories(r.FormValue("max_stories"))
+	if !ok {
+		http.Error(w, "max_stories must be a non-negative integer (0 for default)", http.StatusBadRequest)
+		return
+	}
 	keywords := splitCSV(r.FormValue("keywords"))
 	exclude := splitCSV(r.FormValue("exclude"))
-	if err := s.Store.UpdateInterest(r.Context(), id, name, keywords, exclude, weight); err != nil {
+	if err := s.Store.UpdateInterest(r.Context(), id, name, keywords, exclude, weight, maxStories); err != nil {
 		switch {
 		case errors.Is(err, store.ErrInterestNotFound):
 			http.NotFound(w, r)

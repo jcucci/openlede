@@ -38,8 +38,8 @@ type SourceRepository interface {
 type InterestRepository interface {
 	ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error)
 	ListInterestTree(ctx context.Context, onlyEnabled bool) ([]Interest, error)
-	AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64) (int64, error)
-	UpdateInterest(ctx context.Context, id int64, name string, keywords, exclude []string, weight float64) error
+	AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64, maxStories int) (int64, error)
+	UpdateInterest(ctx context.Context, id int64, name string, keywords, exclude []string, weight float64, maxStories int) error
 	SetInterestEnabled(ctx context.Context, id int64, enabled bool) (bool, error)
 	DeleteInterest(ctx context.Context, id int64) error
 }

@@ -547,10 +547,16 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	stats.PriorArticlesSkipped = dedupRes.SkippedPriorArticles
 	stats.PriorStoriesSkipped = dedupRes.SkippedPriorStories
 
-	clusters := dedupRes.Clusters
-	if len(clusters) > p.Cfg.Edition.MaxStoriesPerDay {
-		clusters = clusters[:p.Cfg.Edition.MaxStoriesPerDay]
+	maxStoriesPerDay := p.Cfg.Edition.MaxStoriesPerDay
+	if maxStoriesPerDay <= 0 {
+		maxStoriesPerDay = 25
 	}
+	clusters := SelectBalancedClusters(
+		dedupRes.Clusters,
+		interestTree,
+		p.Cfg.Edition.MaxStoriesPerInterest,
+		maxStoriesPerDay,
+	)
 
 	existingEd, err := p.Store.GetEdition(ctx, editionDate)
 	if err != nil {

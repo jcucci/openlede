@@ -118,16 +118,17 @@ func SourceBackoffDuration(consecutiveFailures int) time.Duration {
 }
 
 type Interest struct {
-	ID       int64
-	ParentID *int64
-	Name     string
-	Slug     string
-	Path     string
-	Keywords []string
-	Exclude  []string
-	Weight   float64
-	Enabled  bool
-	Children []Interest
+	ID         int64
+	ParentID   *int64
+	Name       string
+	Slug       string
+	Path       string
+	Keywords   []string
+	Exclude    []string
+	Weight     float64
+	MaxStories int
+	Enabled    bool
+	Children   []Interest
 }
 
 type Article struct {
@@ -462,6 +463,7 @@ CREATE TABLE IF NOT EXISTS interests (
 	keywords_json TEXT NOT NULL DEFAULT '[]',
 	exclude_json TEXT NOT NULL DEFAULT '[]',
 	weight REAL NOT NULL DEFAULT 1.0,
+	max_stories INTEGER NOT NULL DEFAULT 0,
 	enabled INTEGER NOT NULL DEFAULT 1
 );
 
@@ -622,6 +624,9 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 	if err := ensureSourceColumnsTx(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureInterestColumnsTx(ctx, conn); err != nil {
+		return err
+	}
 	if err := ensurePublishedStoryColumnsTx(ctx, conn); err != nil {
 		return err
 	}
@@ -762,6 +767,46 @@ func ensureSourceColumnsTx(ctx context.Context, conn *sql.Conn) error {
 		}
 		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
 			return fmt.Errorf("add sources.%s: %w", m.column, err)
+		}
+	}
+	return nil
+}
+
+func ensureInterestColumnsTx(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(interests)`)
+	if err != nil {
+		return fmt.Errorf("inspect interests table: %w", err)
+	}
+	existing := make(map[string]struct{})
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan interests table_info: %w", err)
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	migrations := []struct {
+		column string
+		ddl    string
+	}{
+		{"max_stories", `ALTER TABLE interests ADD COLUMN max_stories INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, m := range migrations {
+		if _, ok := existing[m.column]; ok {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
+			return fmt.Errorf("add interests.%s: %w", m.column, err)
 		}
 	}
 	return nil
@@ -1468,20 +1513,25 @@ func (s *Store) syncInterestTree(ctx context.Context, parentID *int64, parentPat
 	if weight <= 0 {
 		weight = 1.0
 	}
+	maxStories := node.MaxStories
+	if maxStories < 0 {
+		maxStories = 0
+	}
 	kwJSON := marshalStringSlice(node.Keywords)
 	exJSON := marshalStringSlice(node.Exclude)
 
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO interests (parent_id, name, slug, path, keywords_json, exclude_json, weight, enabled)
-VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+INSERT INTO interests (parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
 ON CONFLICT(path) DO UPDATE SET
 	parent_id = excluded.parent_id,
 	name = excluded.name,
 	slug = excluded.slug,
 	keywords_json = excluded.keywords_json,
 	exclude_json = excluded.exclude_json,
-	weight = excluded.weight`,
-		parentID, node.Name, slug, path, kwJSON, exJSON, weight,
+	weight = excluded.weight,
+	max_stories = excluded.max_stories`,
+		parentID, node.Name, slug, path, kwJSON, exJSON, weight, maxStories,
 	)
 	if err != nil {
 		return fmt.Errorf("sync interest %q: %w", path, err)
@@ -1951,7 +2001,7 @@ var (
 )
 
 func (s *Store) ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, parent_id, name, slug, path, keywords_json, exclude_json, weight, enabled FROM interests ORDER BY path ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled FROM interests ORDER BY path ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1963,8 +2013,11 @@ func (s *Store) ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Inte
 		var parentID sql.NullInt64
 		var kwJSON, exJSON string
 		var enabled int
-		if err := rows.Scan(&it.ID, &parentID, &it.Name, &it.Slug, &it.Path, &kwJSON, &exJSON, &it.Weight, &enabled); err != nil {
+		if err := rows.Scan(&it.ID, &parentID, &it.Name, &it.Slug, &it.Path, &kwJSON, &exJSON, &it.Weight, &it.MaxStories, &enabled); err != nil {
 			return nil, err
+		}
+		if it.MaxStories < 0 {
+			it.MaxStories = 0
 		}
 		if parentID.Valid {
 			v := parentID.Int64
@@ -2063,7 +2116,7 @@ func validateInterestName(raw string) (string, error) {
 	return name, nil
 }
 
-func (s *Store) AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64) (int64, error) {
+func (s *Store) AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64, maxStories int) (int64, error) {
 	name, err := validateInterestName(name)
 	if err != nil {
 		return 0, err
@@ -2074,6 +2127,9 @@ func (s *Store) AddInterest(ctx context.Context, parentID *int64, name string, k
 	if weight <= 0 {
 		weight = 1.0
 	}
+	if maxStories < 0 {
+		return 0, fmt.Errorf("%w: interest max_stories must be >= 0", ErrInvalidInterest)
+	}
 	path := name
 	if parentID != nil {
 		var parentPath string
@@ -2083,9 +2139,9 @@ func (s *Store) AddInterest(ctx context.Context, parentID *int64, name string, k
 		path = parentPath + " > " + name
 	}
 	res, err := s.db.ExecContext(ctx, `
-INSERT INTO interests (parent_id, name, slug, path, keywords_json, exclude_json, weight, enabled)
-VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
-		parentID, name, config.Slugify(name), path, marshalStringSlice(keywords), marshalStringSlice(exclude), weight,
+INSERT INTO interests (parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+		parentID, name, config.Slugify(name), path, marshalStringSlice(keywords), marshalStringSlice(exclude), weight, maxStories,
 	)
 	if err != nil {
 		return 0, err
@@ -2093,9 +2149,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
 	return res.LastInsertId()
 }
 
-// UpdateInterest updates an existing interest node's name, keywords, exclusions, and weight.
+// UpdateInterest updates an existing interest node's name, keywords, exclusions, weight, and per-interest story cap.
 // If the node is renamed, all descendant paths are updated atomically in the same SQLite transaction.
-func (s *Store) UpdateInterest(ctx context.Context, id int64, name string, keywords, exclude []string, weight float64) error {
+func (s *Store) UpdateInterest(ctx context.Context, id int64, name string, keywords, exclude []string, weight float64, maxStories int) error {
 	name, err := validateInterestName(name)
 	if err != nil {
 		return err
@@ -2105,6 +2161,9 @@ func (s *Store) UpdateInterest(ctx context.Context, id int64, name string, keywo
 	}
 	if weight <= 0 {
 		weight = 1.0
+	}
+	if maxStories < 0 {
+		return fmt.Errorf("%w: interest max_stories must be >= 0", ErrInvalidInterest)
 	}
 
 	conn, err := s.db.Conn(ctx)
@@ -2151,9 +2210,9 @@ func (s *Store) UpdateInterest(ctx context.Context, id int64, name string, keywo
 	if newPath == oldPath {
 		if _, err := conn.ExecContext(ctx, `
 UPDATE interests
-SET name = ?, slug = ?, keywords_json = ?, exclude_json = ?, weight = ?
+SET name = ?, slug = ?, keywords_json = ?, exclude_json = ?, weight = ?, max_stories = ?
 WHERE id = ?`,
-			name, slug, kwJSON, exJSON, weight, id,
+			name, slug, kwJSON, exJSON, weight, maxStories, id,
 		); err != nil {
 			return err
 		}
@@ -2234,9 +2293,9 @@ SELECT id, parent_id, name FROM subtree ORDER BY depth ASC, id ASC`, id)
 
 	if _, err := conn.ExecContext(ctx, `
 UPDATE interests
-SET name = ?, slug = ?, path = ?, keywords_json = ?, exclude_json = ?, weight = ?
+SET name = ?, slug = ?, path = ?, keywords_json = ?, exclude_json = ?, weight = ?, max_stories = ?
 WHERE id = ?`,
-		name, slug, newPath, kwJSON, exJSON, weight, id,
+		name, slug, newPath, kwJSON, exJSON, weight, maxStories, id,
 	); err != nil {
 		return err
 	}

@@ -89,6 +89,10 @@ embeddings:
 
 edition:
   max_stories_per_day: 25
+  # Global per-interest story cap per daily edition (0 = unlimited; per-interest max_stories overrides
+  # still apply, and stories are selected in a balanced way across topics up to max_stories_per_day).
+  # Can also be overridden via OPENLEDE_MAX_STORIES_PER_INTEREST.
+  max_stories_per_interest: 0
   min_relevance_score: 1.0
   dedup_similarity: 0.38
   include_general_match: false
@@ -99,6 +103,7 @@ edition:
 
 # Hierarchical interests: general -> specific.
 # Deeper matches automatically earn a specificity boost.
+# Optional max_stories overrides edition.max_stories_per_interest for that topic and its descendants (0 = inherit/default).
 interests:
   - name: "Sports"
     keywords: ["world cup", "championship", "test match", "tournament"]
@@ -112,6 +117,7 @@ interests:
           - name: "NZ All Blacks"
             keywords: ["all blacks", "new zealand rugby", "scott robertson", "eden park", "bledisloe"]
             weight: 2.0
+            # max_stories: 8
 
   - name: "Technology"
     keywords: ["open source", "software", "cybersecurity", "programming"]
