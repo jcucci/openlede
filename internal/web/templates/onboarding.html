@@ -1,0 +1,349 @@
+{{template "header" .}}
+
+<section class="card onboarding-hero">
+  <div class="onboarding-hero-top">
+    <div>
+      {{if .IsOnboarding}}
+      <div class="wizard-steps" aria-label="Onboarding progress">
+        <span class="pill active">Step 1: Choose Interests</span>
+        <span class="pill wizard-step-upcoming">Next: Review Sources &amp; Build Edition</span>
+      </div>
+      <h1 class="onboarding-title">Personalize Your Daily Briefing</h1>
+      <p class="onboarding-subtitle">
+        Pick broad domains or drill down into specific topics below. Selecting a specific topic automatically includes its parent hierarchy so OpenLede scores your briefing from general to specific.
+      </p>
+      {{else}}
+      <p class="onboarding-back"><a href="{{.BackURL}}">&larr; Back to Interests</a></p>
+      <h1 class="onboarding-title">Browse Interest Library</h1>
+      <p class="onboarding-subtitle">
+        Add curated topics with pre-tuned keywords and exclusions. Topics already in your hierarchy are marked <strong>Added</strong> and will not be duplicated.
+      </p>
+      {{end}}
+    </div>
+    {{if .IsOnboarding}}
+    <div class="onboarding-skip-box">
+      <form class="inline-form" method="post" action="/onboarding/skip">
+        <input type="hidden" name="return_to" value="/">
+        <button class="btn" type="submit">Skip for now</button>
+      </form>
+    </div>
+    {{end}}
+  </div>
+</section>
+
+{{if .ErrorMessage}}
+<div class="card catalog-error" role="alert">
+  <strong>Unable to save interests:</strong> {{.ErrorMessage}}
+</div>
+{{end}}
+
+{{if .ReviewMode}}
+<form method="post" action="{{.FormAction}}" class="catalog-form">
+  <input type="hidden" name="from_review" value="1">
+  {{range .SelectedPaths}}
+    <input type="hidden" name="interest" value="{{.}}">
+  {{end}}
+
+  <section class="card">
+    <h2 class="topic-heading">Review &amp; Customize Selected Interests ({{len .ReviewItems}})</h2>
+    <p class="form-intro">
+      Adjust keywords or exclude terms for any new topic below, then save everything in one click.
+    </p>
+    {{if .ReviewItems}}
+    <div class="review-list">
+      {{range .ReviewItems}}
+      <div class="review-item{{if .AlreadyAdded}} is-existing{{end}}">
+        <div class="review-item-header">
+          <strong>{{.Path}}</strong>
+          <div class="review-item-badges">
+            {{if .AlreadyAdded}}
+              <span class="pill open-copy">Already added</span>
+            {{else if .AutoIncluded}}
+              <span class="pill">Auto-included parent</span>
+            {{else}}
+              <span class="pill active">Selected</span>
+            {{end}}
+            <span class="pill">Weight {{printf "%.1f" .Weight}}</span>
+          </div>
+        </div>
+        {{if .AlreadyAdded}}
+          <p class="form-hint">Already configured in your interests — existing settings will be kept unchanged.</p>
+        {{else}}
+          <div class="form-grid review-fields">
+            <div>
+              <label for="review-kw-{{.SlugPath}}">Keywords (comma-separated)</label>
+              <input id="review-kw-{{.SlugPath}}" type="text" name="keywords:{{.SlugPath}}" value="{{.KeywordsCSV}}" required>
+            </div>
+            <div>
+              <label for="review-ex-{{.SlugPath}}">Exclude Keywords (optional)</label>
+              <input id="review-ex-{{.SlugPath}}" type="text" name="exclude:{{.SlugPath}}" value="{{.ExcludeCSV}}" placeholder="Optional terms to filter out">
+            </div>
+          </div>
+        {{end}}
+      </div>
+      {{end}}
+    </div>
+    {{else}}
+      <p class="muted">No library topics selected — saving your custom interest below.</p>
+    {{end}}
+  </section>
+
+  <section class="card">
+    <h2 class="topic-heading">Optional Custom Interest</h2>
+    <div class="form-grid">
+      <div>
+        <label for="custom_parent_path">Parent Topic (optional)</label>
+        <select id="custom_parent_path" name="custom_parent_path">
+          <option value="">— Top-level topic —</option>
+          {{range .ParentOptions}}
+            <option value="{{.}}"{{if eq $.Custom.ParentPath .}} selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div>
+        <label for="custom_name">Topic Name</label>
+        <input id="custom_name" name="custom_name" type="text" value="{{.Custom.Name}}" placeholder="e.g. Home Assistant">
+      </div>
+      <div>
+        <label for="custom_keywords">Keywords (comma-separated)</label>
+        <input id="custom_keywords" name="custom_keywords" type="text" value="{{.Custom.Keywords}}" placeholder="home assistant, zigbee, esphome">
+      </div>
+      <div>
+        <label for="custom_exclude">Exclude Keywords (optional)</label>
+        <input id="custom_exclude" name="custom_exclude" type="text" value="{{.Custom.Exclude}}" placeholder="Optional terms to exclude">
+      </div>
+      <div>
+        <label for="custom_weight">Priority Weight</label>
+        <input id="custom_weight" name="custom_weight" type="number" step="0.1" min="0.1" max="20" value="{{.Custom.Weight}}">
+      </div>
+    </div>
+  </section>
+
+  <div class="catalog-action-bar card">
+    <div class="catalog-action-buttons">
+      <button class="btn btn-primary" type="submit" name="action" value="save">Save Interests</button>
+      <a class="btn" href="{{.FormAction}}">Back to Topic Picker</a>
+    </div>
+  </div>
+</form>
+
+{{else}}
+<form method="post" action="{{.FormAction}}" class="catalog-form" data-catalog-form>
+  <div class="card catalog-toolbar" data-catalog-toolbar hidden>
+    <div class="catalog-toolbar-row">
+      <div class="catalog-filter-field">
+        <label for="catalog-filter">Filter topics or keywords</label>
+        <input id="catalog-filter" type="search" placeholder="Search e.g. c#, rust, nfl, yankees, ferrari, rugby..." data-catalog-filter>
+      </div>
+      <div class="catalog-toolbar-actions">
+        <button class="btn btn-sm" type="button" data-expand-all>Expand all</button>
+        <button class="btn btn-sm" type="button" data-collapse-all>Collapse all</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="catalog-categories" data-catalog-categories>
+    {{range .Categories}}
+    <details class="card catalog-category"{{if .OpenByDefault}} open{{end}} data-category-card>
+      <summary class="catalog-category-summary">
+        <div class="catalog-category-heading">
+          <span class="catalog-category-name">{{.Name}}</span>
+          {{if .Description}}<span class="catalog-category-desc">{{.Description}}</span>{{end}}
+        </div>
+        <div class="catalog-category-badges">
+          {{if .AlreadyAdded}}<span class="pill open-copy">Added</span>{{end}}
+          {{if gt .AddedChildCount 0}}<span class="pill open-copy">{{.AddedChildCount}} subtopics added</span>{{end}}
+          <span class="pill">{{.TotalChildCount}} subtopics</span>
+        </div>
+      </summary>
+
+      <div class="catalog-category-body">
+        <div class="catalog-root-option" data-search-text="{{.Path}} {{.Description}} {{.KeywordsCSV}}">
+          <label class="catalog-chip catalog-chip-root{{if .AlreadyAdded}} is-added{{end}}">
+            {{if .AlreadyAdded}}
+              <input type="checkbox" checked disabled
+                data-catalog-node
+                data-path="{{.Path}}"
+                data-parent-path=""
+                data-slug-path="{{.SlugPath}}"
+                data-name="{{.Name}}"
+                data-weight="{{formatWeight .Weight}}"
+                data-keywords="{{.KeywordsCSV}}"
+                data-exclude="{{.ExcludeCSV}}"
+                data-already-added="1">
+            {{else}}
+              <input type="checkbox" name="interest" value="{{.Path}}"{{if .Selected}} checked{{end}}
+                data-catalog-node
+                data-path="{{.Path}}"
+                data-parent-path=""
+                data-slug-path="{{.SlugPath}}"
+                data-name="{{.Name}}"
+                data-weight="{{formatWeight .Weight}}"
+                data-keywords="{{.KeywordsCSV}}"
+                data-exclude="{{.ExcludeCSV}}"
+                data-already-added="0">
+            {{end}}
+            <span class="catalog-chip-content">
+              <span class="catalog-chip-title">
+                <strong>Broad {{.Name}}</strong>
+                {{if .AlreadyAdded}}
+                  <span class="pill open-copy">Already added</span>
+                {{else}}
+                  <span class="pill">Weight {{printf "%.1f" .Weight}}</span>
+                {{end}}
+              </span>
+              <span class="catalog-chip-keywords">Keywords: {{.KeywordsCSV}}</span>
+            </span>
+          </label>
+        </div>
+
+        <div class="catalog-subtopics-grid">
+          {{range .Children}}
+          <div class="catalog-branch" data-parent-search-text="{{.Path}} {{.Description}} {{.KeywordsCSV}}" data-search-text="{{.Path}} {{.Description}} {{.KeywordsCSV}}{{range .Children}} {{.Path}} {{.Description}} {{.KeywordsCSV}}{{end}}">
+            <label class="catalog-chip{{if .AlreadyAdded}} is-added{{end}}">
+              {{if .AlreadyAdded}}
+                <input type="checkbox" checked disabled
+                  data-catalog-node
+                  data-path="{{.Path}}"
+                  data-parent-path="{{.ParentPath}}"
+                  data-slug-path="{{.SlugPath}}"
+                  data-name="{{.Name}}"
+                  data-weight="{{formatWeight .Weight}}"
+                  data-keywords="{{.KeywordsCSV}}"
+                  data-exclude="{{.ExcludeCSV}}"
+                  data-already-added="1">
+              {{else}}
+                <input type="checkbox" name="interest" value="{{.Path}}"{{if .Selected}} checked{{end}}
+                  data-catalog-node
+                  data-path="{{.Path}}"
+                  data-parent-path="{{.ParentPath}}"
+                  data-slug-path="{{.SlugPath}}"
+                  data-name="{{.Name}}"
+                  data-weight="{{formatWeight .Weight}}"
+                  data-keywords="{{.KeywordsCSV}}"
+                  data-exclude="{{.ExcludeCSV}}"
+                  data-already-added="0">
+              {{end}}
+              <span class="catalog-chip-content">
+                <span class="catalog-chip-title">
+                  <strong>{{.Name}}</strong>
+                  {{if .AlreadyAdded}}
+                    <span class="pill open-copy">Added</span>
+                  {{else}}
+                    <span class="pill">Weight {{printf "%.1f" .Weight}}</span>
+                  {{end}}
+                </span>
+                {{if .Description}}<span class="catalog-chip-desc">{{.Description}}</span>{{end}}
+                <span class="catalog-chip-keywords">{{.KeywordsCSV}}</span>
+                {{if .ExcludeCSV}}<span class="catalog-chip-exclude">Excludes: {{.ExcludeCSV}}</span>{{end}}
+              </span>
+            </label>
+
+            {{if .Children}}
+            <details class="catalog-subtopic"{{if .OpenByDefault}} open{{end}}>
+              <summary class="catalog-subtopic-summary">Specific topics under {{.Name}} ({{len .Children}})</summary>
+              <div class="catalog-children-list">
+                {{range .Children}}
+                <label class="catalog-chip catalog-chip-leaf{{if .AlreadyAdded}} is-added{{end}}" data-search-text="{{.Path}} {{.Description}} {{.KeywordsCSV}}">
+                  {{if .AlreadyAdded}}
+                    <input type="checkbox" checked disabled
+                      data-catalog-node
+                      data-path="{{.Path}}"
+                      data-parent-path="{{.ParentPath}}"
+                      data-slug-path="{{.SlugPath}}"
+                      data-name="{{.Name}}"
+                      data-weight="{{formatWeight .Weight}}"
+                      data-keywords="{{.KeywordsCSV}}"
+                      data-exclude="{{.ExcludeCSV}}"
+                      data-already-added="1">
+                  {{else}}
+                    <input type="checkbox" name="interest" value="{{.Path}}"{{if .Selected}} checked{{end}}
+                      data-catalog-node
+                      data-path="{{.Path}}"
+                      data-parent-path="{{.ParentPath}}"
+                      data-slug-path="{{.SlugPath}}"
+                      data-name="{{.Name}}"
+                      data-weight="{{formatWeight .Weight}}"
+                      data-keywords="{{.KeywordsCSV}}"
+                      data-exclude="{{.ExcludeCSV}}"
+                      data-already-added="0">
+                  {{end}}
+                  <span class="catalog-chip-content">
+                    <span class="catalog-chip-title">
+                      <strong>{{.Name}}</strong>
+                      {{if .AlreadyAdded}}
+                        <span class="pill open-copy">Added</span>
+                      {{else}}
+                        <span class="pill">Weight {{printf "%.1f" .Weight}}</span>
+                      {{end}}
+                    </span>
+                    {{if .Description}}<span class="catalog-chip-desc">{{.Description}}</span>{{end}}
+                    <span class="catalog-chip-keywords">{{.KeywordsCSV}}</span>
+                    {{if .ExcludeCSV}}<span class="catalog-chip-exclude">Excludes: {{.ExcludeCSV}}</span>{{end}}
+                  </span>
+                </label>
+                {{end}}
+              </div>
+            </details>
+            {{end}}
+          </div>
+          {{end}}
+        </div>
+      </div>
+    </details>
+    {{end}}
+  </div>
+
+  <section class="card catalog-live-review" data-live-review hidden>
+    <h2 class="topic-heading">Review &amp; Tweak Selected Interests</h2>
+    <p class="form-intro">
+      Parent categories are automatically included when you choose a specific topic. Tweak keywords or exclusions below before saving.
+    </p>
+    <div class="review-list" data-live-review-list></div>
+  </section>
+
+  <details class="card catalog-custom"{{if or .Custom.Name .Custom.Keywords}} open{{end}}>
+    <summary class="catalog-custom-summary">Add a custom interest (optional)</summary>
+    <p class="form-intro">Need a niche topic not in the library? Add it here and save everything together in one click.</p>
+    <div class="form-grid">
+      <div>
+        <label for="custom_parent_path">Parent Topic (optional)</label>
+        <select id="custom_parent_path" name="custom_parent_path">
+          <option value="">— Top-level topic —</option>
+          {{range .ParentOptions}}
+            <option value="{{.}}"{{if eq $.Custom.ParentPath .}} selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div>
+        <label for="custom_name">Topic Name</label>
+        <input id="custom_name" name="custom_name" type="text" value="{{.Custom.Name}}" placeholder="e.g. Home Assistant">
+      </div>
+      <div>
+        <label for="custom_keywords">Keywords (comma-separated)</label>
+        <input id="custom_keywords" name="custom_keywords" type="text" value="{{.Custom.Keywords}}" placeholder="home assistant, zigbee, esphome">
+      </div>
+      <div>
+        <label for="custom_exclude">Exclude Keywords (optional)</label>
+        <input id="custom_exclude" name="custom_exclude" type="text" value="{{.Custom.Exclude}}" placeholder="Optional terms to exclude">
+      </div>
+      <div>
+        <label for="custom_weight">Priority Weight</label>
+        <input id="custom_weight" name="custom_weight" type="number" step="0.1" min="0.1" max="20" value="{{.Custom.Weight}}">
+      </div>
+    </div>
+  </details>
+
+  <div class="card catalog-action-bar">
+    <div class="catalog-selection-status" data-selection-summary aria-live="polite">
+      Select one or more topics above (or add a custom interest), then save in one click.
+    </div>
+    <div class="catalog-action-buttons">
+      <button class="btn" type="submit" name="action" value="review">Review &amp; Customize</button>
+      <button class="btn btn-primary" type="submit" name="action" value="save" data-save-btn>Save Selected Interests</button>
+    </div>
+  </div>
+</form>
+{{end}}
+
+{{template "footer" .}}

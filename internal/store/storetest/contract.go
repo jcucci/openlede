@@ -67,9 +67,16 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 	t.Run("interests_tree_and_updates", func(t *testing.T) {
 		repo := newRepo(t)
 
+		if has, err := repo.HasInterests(ctx); err != nil || has {
+			t.Fatalf("expected HasInterests=false on empty repo, got (%v, %v)", has, err)
+		}
+
 		parentID, err := repo.AddInterest(ctx, nil, "Technology", []string{"software"}, nil, 1.0, 4)
 		if err != nil {
 			t.Fatalf("AddInterest parent: %v", err)
+		}
+		if has, err := repo.HasInterests(ctx); err != nil || !has {
+			t.Fatalf("expected HasInterests=true after insert, got (%v, %v)", has, err)
 		}
 		childID, err := repo.AddInterest(ctx, &parentID, "Go", []string{"golang"}, []string{"go kart"}, 1.8, 0)
 		if err != nil {

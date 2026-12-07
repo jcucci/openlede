@@ -1908,6 +1908,9 @@ func (m *memoryWebRepo) ListBlockedDomains(context.Context) ([]store.BlockedDoma
 func (m *memoryWebRepo) ListSources(context.Context, bool) ([]store.Source, error) {
 	return m.sources, nil
 }
+func (m *memoryWebRepo) HasInterests(context.Context) (bool, error) {
+	return len(m.interests) > 0, nil
+}
 func (m *memoryWebRepo) ListInterestsFlat(context.Context, bool) ([]store.Interest, error) {
 	return m.interests, nil
 }

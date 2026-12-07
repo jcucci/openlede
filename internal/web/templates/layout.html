@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.PageTitle}} — {{.SiteTitle}}</title>
   <link rel="stylesheet" href="/static/style.css">
+  {{if .PageScript}}<script src="{{.PageScript}}" defer></script>{{end}}
 </head>
 <body>
 <div class="wrap">

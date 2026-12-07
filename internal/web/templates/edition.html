@@ -4,6 +4,26 @@
 <div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
 {{end}}
 
+{{if .ShowOnboardingBanner}}
+<section class="card onboarding-banner" aria-label="Interest setup">
+  <div class="onboarding-banner-body">
+    <div>
+      <h2 class="onboarding-banner-title">Personalize Your Daily Briefing</h2>
+      <p class="onboarding-banner-text">
+        You haven't configured any interests yet. Choose topics from our curated interest library in seconds so OpenLede highlights the stories you care about.
+      </p>
+    </div>
+    <div class="onboarding-banner-actions">
+      <a class="btn btn-primary" href="/onboarding">Set Up Interests</a>
+      <form class="inline-form" method="post" action="/onboarding/skip">
+        <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+        <button class="btn" type="submit">Skip for now</button>
+      </form>
+    </div>
+  </div>
+</section>
+{{end}}
+
 {{if .Edition}}
 <div class="edition-bar">
   <div>
