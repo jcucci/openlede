@@ -16,7 +16,7 @@
   </h1>
   <div class="story-detail-bar">
     <p class="story-detail-meta">
-      Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} · Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} · Summarized via <code>{{.Story.Provider}}</code> · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}{{if .Story.ReadAt}} · Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}
+      Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} · Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} · Summarized via <code>{{.Story.Provider}}</code>{{if .Cost.Label}} · <span class="story-cost"{{if .Cost.Tooltip}} title="{{.Cost.Tooltip}}"{{end}}>{{.Cost.Label}}</span>{{end}} · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}{{if .Story.ReadAt}} · Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}
     </p>
     <div class="story-actions">
       <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read">

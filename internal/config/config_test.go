@@ -395,3 +395,47 @@ func TestSummarizerDetailLevelDefaultsYAMLAndEnvOverride(t *testing.T) {
 		t.Errorf("ParseDetailLevel(\"unknown-mode\") = (%q, %v), want (%q, false)", lvl, ok, DetailLevelStandard)
 	}
 }
+
+func TestSummarizerPricingConfigLoadAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pricing.yaml")
+	raw := `
+summarizer:
+  provider: "openai"
+  model: "my-custom-model"
+  pricing:
+    " OpenAI:My-Custom-Model ":
+      input_per_1m: 0.50
+      output_per_1m: 1.50
+    "free-proxy":
+      input_per_1m: 0
+      output_per_1m: 0
+    "bad-negative":
+      input_per_1m: -0.10
+      output_per_1m: 0.20
+    "   ":
+      input_per_1m: 1.0
+      output_per_1m: 2.0
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(cfg.Summarizer.Pricing) != 2 {
+		t.Fatalf("expected 2 valid pricing entries, got %+v", cfg.Summarizer.Pricing)
+	}
+	custom, ok := cfg.Summarizer.Pricing["openai:my-custom-model"]
+	if !ok || custom.InputPer1M != 0.50 || custom.OutputPer1M != 1.50 {
+		t.Errorf("expected normalized openai:my-custom-model pricing, got (%+v, %v)", custom, ok)
+	}
+	freeProxy, ok := cfg.Summarizer.Pricing["free-proxy"]
+	if !ok || freeProxy.InputPer1M != 0 || freeProxy.OutputPer1M != 0 {
+		t.Errorf("expected zero-cost free-proxy pricing preserved, got (%+v, %v)", freeProxy, ok)
+	}
+	if _, exists := cfg.Summarizer.Pricing["bad-negative"]; exists {
+		t.Errorf("expected negative pricing entry to be ignored")
+	}
+}

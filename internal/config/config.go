@@ -152,6 +152,12 @@ func NormalizeDetailLevel(raw string) string {
 	return lvl
 }
 
+// ModelPricing specifies token pricing in USD per 1,000,000 tokens.
+type ModelPricing struct {
+	InputPer1M  float64 `yaml:"input_per_1m"`
+	OutputPer1M float64 `yaml:"output_per_1m"`
+}
+
 type SummarizerConfig struct {
 	// Provider: "extractive", "ollama", "openai", or "gemini".
 	Provider        string `yaml:"provider"`
@@ -163,6 +169,8 @@ type SummarizerConfig struct {
 	Model          string `yaml:"model"`
 	APIKeyEnv      string `yaml:"api_key_env"`
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	// Pricing overrides built-in USD-per-1M-token rates by "provider:model" or "model" key.
+	Pricing map[string]ModelPricing `yaml:"pricing,omitempty"`
 }
 
 type EmbeddingsConfig struct {
@@ -417,6 +425,27 @@ func normalizeConfig(cfg *Config) {
 	}
 	if cfg.Summarizer.TimeoutSeconds <= 0 {
 		cfg.Summarizer.TimeoutSeconds = 45
+	}
+	if len(cfg.Summarizer.Pricing) > 0 {
+		normalized := make(map[string]ModelPricing, len(cfg.Summarizer.Pricing))
+		for rawKey, price := range cfg.Summarizer.Pricing {
+			key := strings.ToLower(strings.TrimSpace(rawKey))
+			if key == "" {
+				log.Printf("warning: ignoring empty summarizer.pricing key")
+				continue
+			}
+			if math.IsNaN(price.InputPer1M) || math.IsInf(price.InputPer1M, 0) || price.InputPer1M < 0 ||
+				math.IsNaN(price.OutputPer1M) || math.IsInf(price.OutputPer1M, 0) || price.OutputPer1M < 0 {
+				log.Printf("warning: ignoring invalid summarizer.pricing entry for %q (rates must be finite and >= 0)", rawKey)
+				continue
+			}
+			normalized[key] = price
+		}
+		if len(normalized) == 0 {
+			cfg.Summarizer.Pricing = nil
+		} else {
+			cfg.Summarizer.Pricing = normalized
+		}
 	}
 	if cfg.Embeddings.APIKeyEnv == "" {
 		cfg.Embeddings.APIKeyEnv = "OPENLEDE_EMBED_API_KEY"

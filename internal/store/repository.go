@@ -76,6 +76,7 @@ type EditionRepository interface {
 	SaveEdition(ctx context.Context, ed Edition) error
 	ListEditions(ctx context.Context, limit int) ([]Edition, error)
 	GetEdition(ctx context.Context, date string) (*Edition, error)
+	GetEditionStoryIDs(ctx context.Context, date string) (map[string]int64, error)
 	GetLatestEdition(ctx context.Context) (*Edition, error)
 	GetStory(ctx context.Context, id int64) (*Story, error)
 	SetStoryRead(ctx context.Context, id int64, read bool) (bool, error)
@@ -83,6 +84,12 @@ type EditionRepository interface {
 	SearchStories(ctx context.Context, opts SearchOptions) ([]SearchResult, error)
 	ListPriorPublishedArticleRefs(ctx context.Context, sinceEditionDate string, publishedSince time.Time, beforeEditionDate string) (map[int64]struct{}, map[string]struct{}, error)
 	ListPriorStories(ctx context.Context, sinceEditionDate, beforeEditionDate string) ([]PriorStoryRef, error)
+}
+
+// AIUsageRepository manages the append-only ledger of actual LLM API calls.
+type AIUsageRepository interface {
+	RecordAIUsage(ctx context.Context, usage AIUsage) (int64, error)
+	ListAIUsage(ctx context.Context, opts AIUsageListOptions) ([]AIUsage, error)
 }
 
 // RuntimeRepository manages config seeding/syncing, scheduler telemetry, and cross-process refresh coordination.
@@ -113,6 +120,7 @@ type Repository interface {
 	BlockedDomainRepository
 	EmbeddingRepository
 	EditionRepository
+	AIUsageRepository
 	RuntimeRepository
 }
 

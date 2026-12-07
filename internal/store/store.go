@@ -183,6 +183,10 @@ type Story struct {
 	DetailedSummary     string
 	Score               float64
 	Provider            string
+	PromptTokens        int
+	CompletionTokens    int
+	CostUSD             float64
+	CostKnown           bool
 	IsUpdate            bool
 	PreviousEditionDate string
 	ClusterSignature    string
@@ -192,6 +196,35 @@ type Story struct {
 	Saved               bool
 	Articles            []Article
 	CreatedAt           time.Time
+}
+
+const (
+	// AIUsageOpSummarize identifies LLM calls made to synthesize a news story summary.
+	AIUsageOpSummarize = "summarize"
+)
+
+// AIUsage records a single actual LLM API call in the append-only ai_usage ledger.
+type AIUsage struct {
+	ID               int64
+	CreatedAt        time.Time
+	Operation        string
+	Provider         string
+	Model            string
+	StoryID          *int64
+	PromptTokens     int
+	CompletionTokens int
+	CostUSD          float64
+	CostKnown        bool
+}
+
+// AIUsageListOptions filters queries against the append-only ai_usage ledger.
+type AIUsageListOptions struct {
+	Since     time.Time // inclusive lower bound on created_at when non-zero
+	Until     time.Time // exclusive upper bound on created_at when non-zero
+	Operation string
+	Provider  string
+	StoryID   *int64
+	Limit     int
 }
 
 // Sentinel markers used in SQLite FTS5 snippet() output so HTML templates can render
@@ -431,6 +464,10 @@ CREATE TABLE IF NOT EXISTS stories (
 	detailed_summary TEXT NOT NULL,
 	score REAL NOT NULL DEFAULT 0,
 	provider TEXT NOT NULL DEFAULT 'extractive',
+	prompt_tokens INTEGER NOT NULL DEFAULT 0,
+	completion_tokens INTEGER NOT NULL DEFAULT 0,
+	cost_usd REAL NOT NULL DEFAULT 0,
+	cost_known INTEGER NOT NULL DEFAULT 0,
 	is_update INTEGER NOT NULL DEFAULT 0,
 	previous_edition_date TEXT NOT NULL DEFAULT '',
 	cluster_signature TEXT NOT NULL DEFAULT '',
@@ -499,6 +536,22 @@ CREATE TABLE IF NOT EXISTS blocked_domains (
 	domain TEXT PRIMARY KEY,
 	created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ai_usage (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	created_at TEXT NOT NULL,
+	operation TEXT NOT NULL,
+	provider TEXT NOT NULL,
+	model TEXT NOT NULL DEFAULT '',
+	story_id INTEGER REFERENCES stories(id) ON DELETE SET NULL,
+	prompt_tokens INTEGER NOT NULL DEFAULT 0,
+	completion_tokens INTEGER NOT NULL DEFAULT 0,
+	cost_usd REAL NOT NULL DEFAULT 0,
+	cost_known INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_story ON ai_usage(story_id);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_op_created ON ai_usage(operation, created_at DESC);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
@@ -565,6 +618,10 @@ func (s *Store) ensureStoryColumns(ctx context.Context) error {
 		{"summary_input_hash", `ALTER TABLE stories ADD COLUMN summary_input_hash TEXT NOT NULL DEFAULT ''`},
 		{"read_at", `ALTER TABLE stories ADD COLUMN read_at TEXT`},
 		{"saved", `ALTER TABLE stories ADD COLUMN saved INTEGER NOT NULL DEFAULT 0`},
+		{"prompt_tokens", `ALTER TABLE stories ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0`},
+		{"completion_tokens", `ALTER TABLE stories ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0`},
+		{"cost_usd", `ALTER TABLE stories ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0`},
+		{"cost_known", `ALTER TABLE stories ADD COLUMN cost_known INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, m := range migrations {
 		if _, ok := existing[m.column]; ok {
@@ -2653,6 +2710,9 @@ ON CONFLICT(edition_date) DO UPDATE SET
 	for i, st := range ed.Stories {
 		clusterKey := resolvedKeys[i]
 		storyID := matchedIDs[i]
+		promptTokens := maxInt0(st.PromptTokens)
+		completionTokens := maxInt0(st.CompletionTokens)
+		costUSD := sanitizeCostUSD(st.CostUSD)
 		if storyID > 0 {
 			if _, err := tx.ExecContext(ctx, `
 UPDATE stories
@@ -2664,12 +2724,17 @@ SET cluster_key = ?,
     detailed_summary = ?,
     score = ?,
     provider = ?,
+    prompt_tokens = ?,
+    completion_tokens = ?,
+    cost_usd = ?,
+    cost_known = ?,
     is_update = ?,
     previous_edition_date = ?,
     cluster_signature = ?
 WHERE id = ?`,
 				clusterKey, st.SummaryInputHash, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
-				st.Score, st.Provider, boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, storyID,
+				st.Score, st.Provider, promptTokens, completionTokens, costUSD, boolToInt(st.CostKnown),
+				boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, storyID,
 			); err != nil {
 				return err
 			}
@@ -2680,10 +2745,12 @@ WHERE id = ?`,
 			res, err := tx.ExecContext(ctx, `
 INSERT INTO stories (
 	edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
-	score, provider, is_update, previous_edition_date, cluster_signature, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	score, provider, prompt_tokens, completion_tokens, cost_usd, cost_known,
+	is_update, previous_edition_date, cluster_signature, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				ed.Date, clusterKey, st.SummaryInputHash, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
-				st.Score, st.Provider, boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, now,
+				st.Score, st.Provider, promptTokens, completionTokens, costUSD, boolToInt(st.CostKnown),
+				boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, now,
 			)
 			if err != nil {
 				return err
@@ -3135,7 +3202,8 @@ FROM editions WHERE edition_date = ?`, date).Scan(&ed.Date, &gen, &ed.StoryCount
 
 	rows, err := tx.QueryContext(ctx, `
 SELECT id, edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
-       score, provider, is_update, previous_edition_date, cluster_signature, read_at, saved, created_at
+       score, provider, prompt_tokens, completion_tokens, cost_usd, cost_known,
+       is_update, previous_edition_date, cluster_signature, read_at, saved, created_at
 FROM stories
 WHERE edition_date = ?
 ORDER BY score DESC, id ASC`, date)
@@ -3167,6 +3235,30 @@ ORDER BY score DESC, id ASC`, date)
 	return &ed, nil
 }
 
+// GetEditionStoryIDs returns a map of cluster_key -> story ID for an edition without loading
+// story bodies or linked articles, backed by the (edition_date, cluster_key) unique index.
+func (s *Store) GetEditionStoryIDs(ctx context.Context, date string) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT cluster_key, id
+FROM stories
+WHERE edition_date = ? AND cluster_key != ''`, date)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]int64)
+	for rows.Next() {
+		var clusterKey string
+		var id int64
+		if err := rows.Scan(&clusterKey, &id); err != nil {
+			return nil, err
+		}
+		out[clusterKey] = id
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetLatestEdition(ctx context.Context) (*Edition, error) {
 	var date string
 	err := s.db.QueryRowContext(ctx, `SELECT edition_date FROM editions ORDER BY edition_date DESC LIMIT 1`).Scan(&date)
@@ -3188,7 +3280,8 @@ func (s *Store) GetStory(ctx context.Context, id int64) (*Story, error) {
 
 	row := tx.QueryRowContext(ctx, `
 SELECT id, edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
-       score, provider, is_update, previous_edition_date, cluster_signature, read_at, saved, created_at
+       score, provider, prompt_tokens, completion_tokens, cost_usd, cost_known,
+       is_update, previous_edition_date, cluster_signature, read_at, saved, created_at
 FROM stories WHERE id = ?`, id)
 	st, err := scanStory(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -3270,6 +3363,7 @@ func (s *Store) SearchStories(ctx context.Context, opts SearchOptions) ([]Search
 		sb.WriteString(`
 SELECT s.id, s.edition_date, s.cluster_key, s.summary_input_hash, s.primary_topic,
        s.title, s.brief_summary, s.detailed_summary, s.score, s.provider,
+       s.prompt_tokens, s.completion_tokens, s.cost_usd, s.cost_known,
        s.is_update, s.previous_edition_date, s.cluster_signature, s.read_at, s.saved, s.created_at,
        bm25(stories_fts, 10.0, 5.0, 2.0, 3.0, 2.0) AS rank,
        snippet(stories_fts, -1, ?, ?, '…', 28) AS match_snippet
@@ -3287,19 +3381,20 @@ WHERE stories_fts MATCH ?`)
 		}
 		for rows.Next() {
 			var res SearchResult
-			var isUpdate, saved int
+			var costKnown, isUpdate, saved int
 			var readAt sql.NullString
 			var created string
 			if err := rows.Scan(
 				&res.Story.ID, &res.Story.EditionDate, &res.Story.ClusterKey, &res.Story.SummaryInputHash, &res.Story.PrimaryTopic,
 				&res.Story.Title, &res.Story.BriefSummary, &res.Story.DetailedSummary, &res.Story.Score, &res.Story.Provider,
+				&res.Story.PromptTokens, &res.Story.CompletionTokens, &res.Story.CostUSD, &costKnown,
 				&isUpdate, &res.Story.PreviousEditionDate, &res.Story.ClusterSignature, &readAt, &saved, &created,
 				&res.Rank, &res.Snippet,
 			); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			hydrateStoryMeta(&res.Story, isUpdate, readAt, saved, created)
+			hydrateStoryMeta(&res.Story, costKnown, isUpdate, readAt, saved, created)
 			results = append(results, res)
 		}
 		if err := rows.Err(); err != nil {
@@ -3315,6 +3410,7 @@ WHERE stories_fts MATCH ?`)
 		sb.WriteString(`
 SELECT s.id, s.edition_date, s.cluster_key, s.summary_input_hash, s.primary_topic,
        s.title, s.brief_summary, s.detailed_summary, s.score, s.provider,
+       s.prompt_tokens, s.completion_tokens, s.cost_usd, s.cost_known,
        s.is_update, s.previous_edition_date, s.cluster_signature, s.read_at, s.saved, s.created_at
 FROM stories s
 WHERE 1 = 1`)
@@ -3447,20 +3543,22 @@ func splitAlnumWords(s string) []string {
 
 func scanStory(r scanner) (Story, error) {
 	var st Story
-	var isUpdate, saved int
+	var costKnown, isUpdate, saved int
 	var readAt sql.NullString
 	var created string
 	if err := r.Scan(
 		&st.ID, &st.EditionDate, &st.ClusterKey, &st.SummaryInputHash, &st.PrimaryTopic, &st.Title, &st.BriefSummary, &st.DetailedSummary,
-		&st.Score, &st.Provider, &isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &readAt, &saved, &created,
+		&st.Score, &st.Provider, &st.PromptTokens, &st.CompletionTokens, &st.CostUSD, &costKnown,
+		&isUpdate, &st.PreviousEditionDate, &st.ClusterSignature, &readAt, &saved, &created,
 	); err != nil {
 		return st, err
 	}
-	hydrateStoryMeta(&st, isUpdate, readAt, saved, created)
+	hydrateStoryMeta(&st, costKnown, isUpdate, readAt, saved, created)
 	return st, nil
 }
 
-func hydrateStoryMeta(st *Story, isUpdate int, readAt sql.NullString, saved int, created string) {
+func hydrateStoryMeta(st *Story, costKnown, isUpdate int, readAt sql.NullString, saved int, created string) {
+	st.CostKnown = costKnown != 0
 	st.IsUpdate = isUpdate != 0
 	st.Saved = saved != 0
 	if readAt.Valid && readAt.String != "" {
@@ -3687,6 +3785,125 @@ func marshalStringSlice(in []string) string {
 	}
 	b, _ := json.Marshal(in)
 	return string(b)
+}
+
+// RecordAIUsage appends a single actual LLM API call to the ai_usage ledger.
+func (s *Store) RecordAIUsage(ctx context.Context, usage AIUsage) (int64, error) {
+	op := strings.TrimSpace(usage.Operation)
+	if op == "" {
+		return 0, errors.New("ai usage operation is required")
+	}
+	prov := strings.ToLower(strings.TrimSpace(usage.Provider))
+	if prov == "" {
+		return 0, errors.New("ai usage provider is required")
+	}
+	model := strings.TrimSpace(usage.Model)
+	createdAt := usage.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = s.now().UTC()
+	} else {
+		createdAt = createdAt.UTC()
+	}
+	var storyID any
+	if usage.StoryID != nil && *usage.StoryID > 0 {
+		storyID = *usage.StoryID
+	}
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO ai_usage (
+	created_at, operation, provider, model, story_id,
+	prompt_tokens, completion_tokens, cost_usd, cost_known
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		createdAt.Format(time.RFC3339), op, prov, model, storyID,
+		maxInt0(usage.PromptTokens), maxInt0(usage.CompletionTokens),
+		sanitizeCostUSD(usage.CostUSD), boolToInt(usage.CostKnown),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// ListAIUsage returns append-only ai_usage rows matching opts ordered newest first.
+func (s *Store) ListAIUsage(ctx context.Context, opts AIUsageListOptions) ([]AIUsage, error) {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 10000 {
+		limit = 10000
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`
+SELECT id, created_at, operation, provider, model, story_id,
+       prompt_tokens, completion_tokens, cost_usd, cost_known
+FROM ai_usage
+WHERE 1 = 1`)
+	var args []any
+	if !opts.Since.IsZero() {
+		sb.WriteString(` AND created_at >= ?`)
+		args = append(args, opts.Since.UTC().Format(time.RFC3339))
+	}
+	if !opts.Until.IsZero() {
+		sb.WriteString(` AND created_at < ?`)
+		args = append(args, opts.Until.UTC().Format(time.RFC3339))
+	}
+	if op := strings.TrimSpace(opts.Operation); op != "" {
+		sb.WriteString(` AND operation = ?`)
+		args = append(args, op)
+	}
+	if prov := strings.ToLower(strings.TrimSpace(opts.Provider)); prov != "" {
+		sb.WriteString(` AND provider = ?`)
+		args = append(args, prov)
+	}
+	if opts.StoryID != nil {
+		sb.WriteString(` AND story_id = ?`)
+		args = append(args, *opts.StoryID)
+	}
+	sb.WriteString(` ORDER BY created_at DESC, id DESC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AIUsage
+	for rows.Next() {
+		var u AIUsage
+		var created string
+		var storyID sql.NullInt64
+		var costKnown int
+		if err := rows.Scan(
+			&u.ID, &created, &u.Operation, &u.Provider, &u.Model, &storyID,
+			&u.PromptTokens, &u.CompletionTokens, &u.CostUSD, &costKnown,
+		); err != nil {
+			return nil, err
+		}
+		u.CreatedAt, _ = time.Parse(time.RFC3339, created)
+		if storyID.Valid {
+			id := storyID.Int64
+			u.StoryID = &id
+		}
+		u.CostKnown = costKnown != 0
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func maxInt0(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func sanitizeCostUSD(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
 }
 
 func boolToInt(b bool) int {

@@ -755,6 +755,12 @@ a.pill.active:hover {
   line-height: 1.55;
 }
 
+.story-cost[title] {
+  cursor: help;
+  text-decoration: underline dotted;
+  text-underline-offset: 0.18em;
+}
+
 .search-controls {
   display: grid;
   grid-template-columns: 2fr 1fr;

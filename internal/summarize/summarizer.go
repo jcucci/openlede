@@ -23,12 +23,26 @@ import (
 	"github.com/jcucci/openlede/internal/store"
 )
 
+// UsageRecord captures token counts and estimated cost from a single LLM API call.
+type UsageRecord struct {
+	Provider         string
+	PromptTokens     int
+	CompletionTokens int
+	CostUSD          float64
+	CostKnown        bool
+}
+
 // Summary is the synthesized editorial summary of a clustered news story.
 type Summary struct {
-	Title    string `json:"title"`
-	Brief    string `json:"brief"`
-	Detailed string `json:"detailed"`
-	Provider string `json:"-"`
+	Title            string       `json:"title"`
+	Brief            string       `json:"brief"`
+	Detailed         string       `json:"detailed"`
+	Provider         string       `json:"-"`
+	PromptTokens     int          `json:"-"`
+	CompletionTokens int          `json:"-"`
+	CostUSD          float64      `json:"-"`
+	CostKnown        bool         `json:"-"`
+	FailedUsage      *UsageRecord `json:"-"` // optional billed usage from a primary LLM call that failed before fallback
 }
 
 // Summarizer turns one or more clustered articles into a brief + detailed summary.
@@ -49,6 +63,7 @@ func New(cfg config.SummarizerConfig) Summarizer {
 
 	endpoint := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
 	model := strings.TrimSpace(cfg.Model)
+	pricing := NewPricingRegistry(cfg.Pricing)
 
 	var primary Summarizer
 	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
@@ -64,6 +79,7 @@ func New(cfg config.SummarizerConfig) Summarizer {
 			Model:       model,
 			DetailLevel: detailLevel,
 			Client:      client,
+			Pricing:     pricing,
 		}
 	case "openai":
 		if endpoint == "" {
@@ -78,6 +94,7 @@ func New(cfg config.SummarizerConfig) Summarizer {
 			APIKey:      os.Getenv(cfg.APIKeyEnv),
 			DetailLevel: detailLevel,
 			Client:      client,
+			Pricing:     pricing,
 		}
 	case "gemini":
 		if endpoint == "" {
@@ -92,6 +109,7 @@ func New(cfg config.SummarizerConfig) Summarizer {
 			APIKey:      os.Getenv(cfg.APIKeyEnv),
 			DetailLevel: detailLevel,
 			Client:      client,
+			Pricing:     pricing,
 		}
 	default:
 		return fallback
@@ -223,13 +241,34 @@ func (f *FallbackSummarizer) Summarize(ctx context.Context, topic string, articl
 	if err == nil && strings.TrimSpace(res.Brief) != "" {
 		return res, nil
 	}
+	var failedUsage *UsageRecord
+	if res.PromptTokens > 0 || res.CompletionTokens > 0 {
+		provider := res.Provider
+		if provider == "" && f.Primary != nil {
+			provider = f.Primary.Name()
+		}
+		failedUsage = &UsageRecord{
+			Provider:         provider,
+			PromptTokens:     res.PromptTokens,
+			CompletionTokens: res.CompletionTokens,
+			CostUSD:          res.CostUSD,
+			CostKnown:        res.CostKnown,
+		}
+	}
 	if ctx.Err() != nil {
+		if failedUsage != nil {
+			return Summary{FailedUsage: failedUsage}, ctx.Err()
+		}
 		return Summary{}, ctx.Err()
 	}
 	if err != nil {
 		log.Printf("summarizer %s failed (%v); falling back to %s", f.Primary.Name(), err, f.Fallback.Name())
 	}
-	return f.Fallback.Summarize(ctx, topic, articles)
+	fbRes, fbErr := f.Fallback.Summarize(ctx, topic, articles)
+	if failedUsage != nil {
+		fbRes.FailedUsage = failedUsage
+	}
+	return fbRes, fbErr
 }
 
 // --- Extractive (Zero-Dependency Local Fallback) ---
@@ -238,8 +277,10 @@ type ExtractiveSummarizer struct {
 	DetailLevel string
 }
 
-func (e *ExtractiveSummarizer) Name() string               { return "extractive" }
-func (e *ExtractiveSummarizer) SummaryDetailLevel() string { return config.NormalizeDetailLevel(e.DetailLevel) }
+func (e *ExtractiveSummarizer) Name() string { return "extractive" }
+func (e *ExtractiveSummarizer) SummaryDetailLevel() string {
+	return config.NormalizeDetailLevel(e.DetailLevel)
+}
 
 func extractiveTargets(detailLevel string) (pickCount, briefCount, briefMaxChars int) {
 	switch config.NormalizeDetailLevel(detailLevel) {
@@ -267,7 +308,7 @@ var extractiveStopWords = map[string]struct{}{
 
 func (e *ExtractiveSummarizer) Summarize(_ context.Context, _ string, articles []store.Article) (Summary, error) {
 	if len(articles) == 0 {
-		return Summary{Provider: e.Name()}, nil
+		return Summary{Provider: e.Name(), CostKnown: true}, nil
 	}
 	lead := articles[0]
 
@@ -314,10 +355,11 @@ func (e *ExtractiveSummarizer) Summarize(_ context.Context, _ string, articles [
 			detailed = brief
 		}
 		return Summary{
-			Title:    lead.Title,
-			Brief:    brief,
-			Detailed: detailed,
-			Provider: e.Name(),
+			Title:     lead.Title,
+			Brief:     brief,
+			Detailed:  detailed,
+			Provider:  e.Name(),
+			CostKnown: true,
 		}, nil
 	}
 
@@ -347,10 +389,11 @@ func (e *ExtractiveSummarizer) Summarize(_ context.Context, _ string, articles [
 	}
 
 	return Summary{
-		Title:    lead.Title,
-		Brief:    ingest.Truncate(strings.Join(briefParts, " "), briefMaxChars),
-		Detailed: joinSentenceParagraphs(detailParts, 2),
-		Provider: e.Name(),
+		Title:     lead.Title,
+		Brief:     ingest.Truncate(strings.Join(briefParts, " "), briefMaxChars),
+		Detailed:  joinSentenceParagraphs(detailParts, 2),
+		Provider:  e.Name(),
+		CostKnown: true,
 	}, nil
 }
 
@@ -561,10 +604,13 @@ type OllamaSummarizer struct {
 	Model       string
 	DetailLevel string
 	Client      *http.Client
+	Pricing     *PricingRegistry
 }
 
-func (o *OllamaSummarizer) Name() string               { return "ollama:" + o.Model }
-func (o *OllamaSummarizer) SummaryDetailLevel() string { return config.NormalizeDetailLevel(o.DetailLevel) }
+func (o *OllamaSummarizer) Name() string { return "ollama:" + o.Model }
+func (o *OllamaSummarizer) SummaryDetailLevel() string {
+	return config.NormalizeDetailLevel(o.DetailLevel)
+}
 
 func (o *OllamaSummarizer) Summarize(ctx context.Context, topic string, articles []store.Article) (Summary, error) {
 	if len(articles) == 0 {
@@ -591,11 +637,37 @@ func (o *OllamaSummarizer) Summarize(ctx context.Context, topic string, articles
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		PromptEvalCount *int `json:"prompt_eval_count"`
+		EvalCount       *int `json:"eval_count"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return Summary{}, err
 	}
-	return parseSummaryJSON(resp.Message.Content, articles[0].Title, o.Name())
+	var promptTokens, completionTokens int
+	if resp.PromptEvalCount != nil && *resp.PromptEvalCount > 0 {
+		promptTokens = *resp.PromptEvalCount
+	}
+	if resp.EvalCount != nil && *resp.EvalCount > 0 {
+		completionTokens = *resp.EvalCount
+	}
+	hasUsage := (resp.PromptEvalCount != nil || resp.EvalCount != nil) && (promptTokens > 0 || completionTokens > 0)
+	costUSD, costKnown := o.Pricing.EstimateCost("ollama", o.Model, promptTokens, completionTokens, hasUsage)
+
+	sum, err := parseSummaryJSON(resp.Message.Content, articles[0].Title, o.Name())
+	if err != nil {
+		return Summary{
+			Provider:         o.Name(),
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			CostUSD:          costUSD,
+			CostKnown:        costKnown,
+		}, err
+	}
+	sum.PromptTokens = promptTokens
+	sum.CompletionTokens = completionTokens
+	sum.CostUSD = costUSD
+	sum.CostKnown = costKnown
+	return sum, nil
 }
 
 // --- OpenAI-Compatible API ---
@@ -606,10 +678,13 @@ type OpenAISummarizer struct {
 	APIKey      string
 	DetailLevel string
 	Client      *http.Client
+	Pricing     *PricingRegistry
 }
 
-func (o *OpenAISummarizer) Name() string               { return "openai:" + o.Model }
-func (o *OpenAISummarizer) SummaryDetailLevel() string { return config.NormalizeDetailLevel(o.DetailLevel) }
+func (o *OpenAISummarizer) Name() string { return "openai:" + o.Model }
+func (o *OpenAISummarizer) SummaryDetailLevel() string {
+	return config.NormalizeDetailLevel(o.DetailLevel)
+}
 
 func (o *OpenAISummarizer) Summarize(ctx context.Context, topic string, articles []store.Article) (Summary, error) {
 	if len(articles) == 0 {
@@ -639,6 +714,10 @@ func (o *OpenAISummarizer) Summarize(ctx context.Context, topic string, articles
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage *struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return Summary{}, err
@@ -646,7 +725,33 @@ func (o *OpenAISummarizer) Summarize(ctx context.Context, topic string, articles
 	if len(resp.Choices) == 0 {
 		return Summary{}, fmt.Errorf("no choices in openai response")
 	}
-	return parseSummaryJSON(resp.Choices[0].Message.Content, articles[0].Title, o.Name())
+	var promptTokens, completionTokens int
+	if resp.Usage != nil {
+		if resp.Usage.PromptTokens > 0 {
+			promptTokens = resp.Usage.PromptTokens
+		}
+		if resp.Usage.CompletionTokens > 0 {
+			completionTokens = resp.Usage.CompletionTokens
+		}
+	}
+	hasUsage := resp.Usage != nil && (promptTokens > 0 || completionTokens > 0)
+	costUSD, costKnown := o.Pricing.EstimateCost("openai", o.Model, promptTokens, completionTokens, hasUsage)
+
+	sum, err := parseSummaryJSON(resp.Choices[0].Message.Content, articles[0].Title, o.Name())
+	if err != nil {
+		return Summary{
+			Provider:         o.Name(),
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			CostUSD:          costUSD,
+			CostKnown:        costKnown,
+		}, err
+	}
+	sum.PromptTokens = promptTokens
+	sum.CompletionTokens = completionTokens
+	sum.CostUSD = costUSD
+	sum.CostKnown = costKnown
+	return sum, nil
 }
 
 // --- Google Gemini REST API ---
@@ -657,10 +762,13 @@ type GeminiSummarizer struct {
 	APIKey      string
 	DetailLevel string
 	Client      *http.Client
+	Pricing     *PricingRegistry
 }
 
-func (g *GeminiSummarizer) Name() string               { return "gemini:" + g.Model }
-func (g *GeminiSummarizer) SummaryDetailLevel() string { return config.NormalizeDetailLevel(g.DetailLevel) }
+func (g *GeminiSummarizer) Name() string { return "gemini:" + g.Model }
+func (g *GeminiSummarizer) SummaryDetailLevel() string {
+	return config.NormalizeDetailLevel(g.DetailLevel)
+}
 
 func (g *GeminiSummarizer) Summarize(ctx context.Context, topic string, articles []store.Article) (Summary, error) {
 	if len(articles) == 0 {
@@ -699,6 +807,11 @@ func (g *GeminiSummarizer) Summarize(ctx context.Context, topic string, articles
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
+		UsageMetadata *struct {
+			PromptTokenCount     int `json:"promptTokenCount"`
+			CandidatesTokenCount int `json:"candidatesTokenCount"`
+			ThoughtsTokenCount   int `json:"thoughtsTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return Summary{}, err
@@ -706,7 +819,36 @@ func (g *GeminiSummarizer) Summarize(ctx context.Context, topic string, articles
 	if len(resp.Candidates) == 0 || len(resp.Candidates[0].Content.Parts) == 0 {
 		return Summary{}, fmt.Errorf("empty gemini response")
 	}
-	return parseSummaryJSON(resp.Candidates[0].Content.Parts[0].Text, articles[0].Title, g.Name())
+	var promptTokens, completionTokens int
+	if resp.UsageMetadata != nil {
+		if resp.UsageMetadata.PromptTokenCount > 0 {
+			promptTokens = resp.UsageMetadata.PromptTokenCount
+		}
+		if resp.UsageMetadata.CandidatesTokenCount > 0 {
+			completionTokens += resp.UsageMetadata.CandidatesTokenCount
+		}
+		if resp.UsageMetadata.ThoughtsTokenCount > 0 {
+			completionTokens += resp.UsageMetadata.ThoughtsTokenCount
+		}
+	}
+	hasUsage := resp.UsageMetadata != nil && (promptTokens > 0 || completionTokens > 0)
+	costUSD, costKnown := g.Pricing.EstimateCost("gemini", model, promptTokens, completionTokens, hasUsage)
+
+	sum, err := parseSummaryJSON(resp.Candidates[0].Content.Parts[0].Text, articles[0].Title, g.Name())
+	if err != nil {
+		return Summary{
+			Provider:         g.Name(),
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			CostUSD:          costUSD,
+			CostKnown:        costKnown,
+		}, err
+	}
+	sum.PromptTokens = promptTokens
+	sum.CompletionTokens = completionTokens
+	sum.CostUSD = costUSD
+	sum.CostKnown = costKnown
+	return sum, nil
 }
 
 func postJSON(ctx context.Context, client *http.Client, endpoint string, headers map[string]string, payload any) ([]byte, error) {

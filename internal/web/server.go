@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,6 +27,7 @@ import (
 	"github.com/jcucci/openlede/internal/paywall"
 	"github.com/jcucci/openlede/internal/pipeline"
 	"github.com/jcucci/openlede/internal/store"
+	"github.com/jcucci/openlede/internal/summarize"
 )
 
 //go:embed templates/*.html static/*
@@ -542,6 +544,104 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 	s.render(w, "edition.html", data)
 }
 
+type storyCostDisplay struct {
+	Label   string
+	Tooltip string
+}
+
+func formatStoryCost(st *store.Story) storyCostDisplay {
+	if st == nil {
+		return storyCostDisplay{}
+	}
+	prov, _ := summarize.SplitProviderModel(st.Provider)
+	if prov == "" || prov == "extractive" {
+		return storyCostDisplay{}
+	}
+	hasTokens := st.PromptTokens > 0 || st.CompletionTokens > 0
+	costFinite := !math.IsNaN(st.CostUSD) && !math.IsInf(st.CostUSD, 0) && st.CostUSD >= 0
+	costKnown := st.CostKnown && costFinite
+	if prov == "ollama" && (!costKnown || st.CostUSD <= 0) {
+		tooltip := "Local Ollama inference (no API cost)"
+		if hasTokens {
+			tooltip = formatTokenTooltip(st.PromptTokens, st.CompletionTokens)
+		}
+		return storyCostDisplay{
+			Label:   "Local (free)",
+			Tooltip: tooltip,
+		}
+	}
+	if !costKnown {
+		tooltip := "Token usage or model pricing unavailable"
+		if hasTokens {
+			tooltip = formatTokenTooltip(st.PromptTokens, st.CompletionTokens) + " · configure summarizer.pricing to estimate cost"
+		}
+		return storyCostDisplay{
+			Label:   "Cost n/a",
+			Tooltip: tooltip,
+		}
+	}
+	var tooltip string
+	if hasTokens {
+		tooltip = formatTokenTooltip(st.PromptTokens, st.CompletionTokens)
+		if st.CostUSD > 0 && st.CostUSD < 0.0001 {
+			tooltip += fmt.Sprintf(" · ~$%.6f", st.CostUSD)
+		}
+	} else if st.CostUSD > 0 && st.CostUSD < 0.0001 {
+		tooltip = fmt.Sprintf("~$%.6f", st.CostUSD)
+	}
+	return storyCostDisplay{
+		Label:   formatCostUSD(st.CostUSD),
+		Tooltip: tooltip,
+	}
+}
+
+func formatCostUSD(cost float64) string {
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost <= 0 {
+		return "$0.00"
+	}
+	if cost < 0.0001 {
+		return "<$0.0001"
+	}
+	if cost < 1.0 {
+		return fmt.Sprintf("$%.4f", cost)
+	}
+	return fmt.Sprintf("$%.2f", cost)
+}
+
+func formatTokenTooltip(promptTokens, completionTokens int) string {
+	total := promptTokens + completionTokens
+	return fmt.Sprintf("%s input + %s output tokens (%s total)",
+		formatIntCommas(promptTokens),
+		formatIntCommas(completionTokens),
+		formatIntCommas(total),
+	)
+}
+
+func formatIntCommas(n int) string {
+	s := strconv.Itoa(n)
+	neg := ""
+	if strings.HasPrefix(s, "-") {
+		neg = "-"
+		s = s[1:]
+	}
+	if len(s) <= 3 {
+		return neg + s
+	}
+	var b strings.Builder
+	b.WriteString(neg)
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+	}
+	for i := rem; i < len(s); i += 3 {
+		if b.Len() > len(neg) {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
 type storyArticleView struct {
 	store.Article
 	OutboundURL   string
@@ -619,6 +719,7 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	data := struct {
 		baseView
 		Story      *store.Story
+		Cost       storyCostDisplay
 		Articles   []storyArticleView
 		Paragraphs []string
 		CurrentURL string
@@ -626,6 +727,7 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	}{
 		baseView:   s.buildBaseView(r, st.Title, "edition", storyURL, flash),
 		Story:      st,
+		Cost:       formatStoryCost(st),
 		Articles:   articles,
 		Paragraphs: paras,
 		CurrentURL: storyURL,
