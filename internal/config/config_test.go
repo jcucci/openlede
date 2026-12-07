@@ -531,3 +531,106 @@ interests:
 		}
 	}
 }
+
+func TestAIRankingConfigDefaultsNormalizationAndEnvOverrides(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load(\"\") failed: %v", err)
+	}
+	if cfg.Edition.AIRanking.Enabled {
+		t.Error("expected edition.ai_ranking disabled by default")
+	}
+	if cfg.Edition.AIRanking.MaxCandidatesPerInterest != 20 {
+		t.Errorf("expected default max_candidates_per_interest=20, got %d", cfg.Edition.AIRanking.MaxCandidatesPerInterest)
+	}
+	if cfg.Edition.AIRanking.Provider != "" || cfg.Edition.AIRanking.Endpoint != "" || cfg.Edition.AIRanking.Model != "" || cfg.Edition.AIRanking.APIKeyEnv != "" || cfg.Edition.AIRanking.TimeoutSeconds != 0 {
+		t.Errorf("expected empty/zero default ai_ranking overrides so summarizer settings are inherited, got %+v", cfg.Edition.AIRanking)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rank.yaml")
+	raw := `
+edition:
+  ai_ranking:
+    enabled: true
+    provider: "anthropic"
+    endpoint: "https://proxy.example.test"
+    model: "claude-haiku-4-5"
+    api_key_env: "CUSTOM_RANK_KEY"
+    timeout_seconds: -5
+    max_candidates_per_interest: 0
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load(rank.yaml) failed: %v", err)
+	}
+	if !loaded.Edition.AIRanking.Enabled || loaded.Edition.AIRanking.Provider != "anthropic" ||
+		loaded.Edition.AIRanking.Endpoint != "https://proxy.example.test" ||
+		loaded.Edition.AIRanking.Model != "claude-haiku-4-5" ||
+		loaded.Edition.AIRanking.APIKeyEnv != "CUSTOM_RANK_KEY" {
+		t.Errorf("unexpected loaded ai_ranking config: %+v", loaded.Edition.AIRanking)
+	}
+	if loaded.Edition.AIRanking.TimeoutSeconds != 0 {
+		t.Errorf("expected negative timeout_seconds clamped to 0, got %d", loaded.Edition.AIRanking.TimeoutSeconds)
+	}
+	if loaded.Edition.AIRanking.MaxCandidatesPerInterest != 20 {
+		t.Errorf("expected non-positive max_candidates_per_interest normalized to 20, got %d", loaded.Edition.AIRanking.MaxCandidatesPerInterest)
+	}
+
+	// OPENLEDE_AI_RANKING_PROVIDER enables ranking when OPENLEDE_AI_RANKING_ENABLED is unset.
+	t.Setenv("OPENLEDE_AI_RANKING_PROVIDER", "gemini")
+	t.Setenv("OPENLEDE_AI_RANKING_ENDPOINT", "https://gemini.example.test/v1beta")
+	t.Setenv("OPENLEDE_AI_RANKING_MODEL", "gemini-2.5-flash")
+	t.Setenv("OPENLEDE_AI_RANKING_API_KEY_ENV", "GEMINI_RANK_KEY")
+	t.Setenv("OPENLEDE_AI_RANKING_TIMEOUT_SECONDS", "25")
+	t.Setenv("OPENLEDE_AI_RANKING_MAX_CANDIDATES", "15")
+	envCfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_AI_RANKING_* failed: %v", err)
+	}
+	if !envCfg.Edition.AIRanking.Enabled || envCfg.Edition.AIRanking.Provider != "gemini" ||
+		envCfg.Edition.AIRanking.Endpoint != "https://gemini.example.test/v1beta" ||
+		envCfg.Edition.AIRanking.Model != "gemini-2.5-flash" ||
+		envCfg.Edition.AIRanking.APIKeyEnv != "GEMINI_RANK_KEY" ||
+		envCfg.Edition.AIRanking.TimeoutSeconds != 25 ||
+		envCfg.Edition.AIRanking.MaxCandidatesPerInterest != 15 {
+		t.Errorf("unexpected env override ai_ranking config: %+v", envCfg.Edition.AIRanking)
+	}
+
+	// Explicit OPENLEDE_AI_RANKING_ENABLED=false takes precedence over provider env var.
+	t.Setenv("OPENLEDE_AI_RANKING_ENABLED", "false")
+	disabledCfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_AI_RANKING_ENABLED=false failed: %v", err)
+	}
+	if disabledCfg.Edition.AIRanking.Enabled {
+		t.Error("expected OPENLEDE_AI_RANKING_ENABLED=false to keep ranking disabled")
+	}
+
+	// OPENLEDE_AI_RANKING_PROVIDER=off disables ranking even when YAML had enabled=true.
+	t.Setenv("OPENLEDE_AI_RANKING_ENABLED", "")
+	t.Setenv("OPENLEDE_AI_RANKING_PROVIDER", "off")
+	offCfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with OPENLEDE_AI_RANKING_PROVIDER=off failed: %v", err)
+	}
+	if offCfg.Edition.AIRanking.Enabled {
+		t.Error("expected OPENLEDE_AI_RANKING_PROVIDER=off to disable ranking")
+	}
+
+	// Invalid numeric/bool env values are ignored safely.
+	t.Setenv("OPENLEDE_AI_RANKING_PROVIDER", "")
+	t.Setenv("OPENLEDE_AI_RANKING_ENABLED", "not-a-bool")
+	t.Setenv("OPENLEDE_AI_RANKING_TIMEOUT_SECONDS", "0")
+	t.Setenv("OPENLEDE_AI_RANKING_MAX_CANDIDATES", "-3")
+	badCfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with invalid ai_ranking envs failed: %v", err)
+	}
+	if badCfg.Edition.AIRanking.Enabled || badCfg.Edition.AIRanking.TimeoutSeconds != 0 || badCfg.Edition.AIRanking.MaxCandidatesPerInterest != 20 {
+		t.Errorf("expected invalid env vars ignored, got %+v", badCfg.Edition.AIRanking)
+	}
+}

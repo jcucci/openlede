@@ -1194,3 +1194,44 @@ func TestAnthropicErrorsAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestJSONCompleterDefaultsEmptyModelForOllamaAndOpenAI(t *testing.T) {
+	var seenModels []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if m, ok := body["model"].(string); ok {
+			seenModels = append(seenModels, m)
+		}
+		if r.URL.Path == "/api/chat" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"message": map[string]string{"content": `{"ok":true}`},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": `{"ok":true}`}}},
+		})
+	}))
+	defer srv.Close()
+
+	olRes, err := callOllamaJSON(context.Background(), srv.Client(), srv.URL, "", DefaultPricingRegistry(), JSONCompletionRequest{UserPrompt: "hi"})
+	if err != nil {
+		t.Fatalf("callOllamaJSON failed: %v", err)
+	}
+	if olRes.Provider != "ollama:"+defaultOllamaModel {
+		t.Errorf("expected defaulted ollama provider %q, got %q", "ollama:"+defaultOllamaModel, olRes.Provider)
+	}
+
+	oaRes, err := callOpenAIJSON(context.Background(), srv.Client(), srv.URL, "", "sk-test", DefaultPricingRegistry(), JSONCompletionRequest{UserPrompt: "hi"})
+	if err != nil {
+		t.Fatalf("callOpenAIJSON failed: %v", err)
+	}
+	if oaRes.Provider != "openai:"+defaultOpenAIModel {
+		t.Errorf("expected defaulted openai provider %q, got %q", "openai:"+defaultOpenAIModel, oaRes.Provider)
+	}
+
+	if len(seenModels) != 2 || seenModels[0] != defaultOllamaModel || seenModels[1] != defaultOpenAIModel {
+		t.Errorf("expected defaulted models [%q %q] sent over wire, got %v", defaultOllamaModel, defaultOpenAIModel, seenModels)
+	}
+}

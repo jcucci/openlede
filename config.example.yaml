@@ -100,6 +100,21 @@ edition:
   cross_day_lookback_days: 7
   # Minimum new corroborating articles needed for a previously covered story to resurface as an Update.
   min_update_articles: 2
+  # Optional AI editorial grading per interest before trimming to caps and summarizing.
+  # Disabled by default so offline/zero-LLM mode remains unchanged.
+  ai_ranking:
+    enabled: false
+    # Optional overrides (when omitted, inherits provider/endpoint/model/api_key_env/timeout_seconds from summarizer).
+    # Supports "ollama", "openai", "gemini", and "anthropic".
+    # Can also be overridden via OPENLEDE_AI_RANKING_ENABLED, OPENLEDE_AI_RANKING_PROVIDER,
+    # OPENLEDE_AI_RANKING_ENDPOINT, OPENLEDE_AI_RANKING_MODEL, OPENLEDE_AI_RANKING_API_KEY_ENV,
+    # OPENLEDE_AI_RANKING_TIMEOUT_SECONDS, and OPENLEDE_AI_RANKING_MAX_CANDIDATES.
+    # provider: ""
+    # endpoint: ""
+    # model: ""
+    # api_key_env: ""
+    # timeout_seconds: 0
+    max_candidates_per_interest: 20
 
 # Hierarchical interests: general -> specific.
 # Deeper matches automatically earn a specificity boost.

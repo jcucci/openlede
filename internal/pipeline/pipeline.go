@@ -16,6 +16,7 @@ import (
 	"github.com/jcucci/openlede/internal/embed"
 	"github.com/jcucci/openlede/internal/ingest"
 	"github.com/jcucci/openlede/internal/paywall"
+	"github.com/jcucci/openlede/internal/rank"
 	"github.com/jcucci/openlede/internal/store"
 	"github.com/jcucci/openlede/internal/summarize"
 	"github.com/jcucci/openlede/internal/topics"
@@ -39,6 +40,7 @@ type RunStats struct {
 	UpdateStoriesBuilt   int
 	StoriesBuilt         int
 	SummariesReused      int
+	TopicsRanked         int
 	Duration             time.Duration
 }
 
@@ -50,6 +52,7 @@ type Pipeline struct {
 	Detector   *paywall.Detector
 	Summarizer summarize.Summarizer
 	Embedder   embed.Embedder   // optional; nil when embeddings are disabled
+	Ranker     rank.Ranker      // optional; nil when AI story ranking is disabled
 	Now        func() time.Time // optional clock override; defaults to time.Now
 
 	mu      sync.Mutex
@@ -71,6 +74,7 @@ func New(cfg *config.Config, st store.Repository) *Pipeline {
 		Detector:   paywall.NewDetector(cfg.Paywall.EffectiveBlockedDomains(), cfg.Paywall.AllowedCopyLicenses),
 		Summarizer: summarize.New(cfg.Summarizer),
 		Embedder:   embed.New(cfg.Embeddings),
+		Ranker:     rank.New(cfg.Edition.AIRanking, cfg.Summarizer),
 	}
 }
 
@@ -547,60 +551,12 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	stats.PriorArticlesSkipped = dedupRes.SkippedPriorArticles
 	stats.PriorStoriesSkipped = dedupRes.SkippedPriorStories
 
-	maxStoriesPerDay := p.Cfg.Edition.MaxStoriesPerDay
-	if maxStoriesPerDay <= 0 {
-		maxStoriesPerDay = 25
-	}
-	clusters := SelectBalancedClusters(
-		dedupRes.Clusters,
-		interestTree,
-		p.Cfg.Edition.MaxStoriesPerInterest,
-		maxStoriesPerDay,
-	)
-
-	existingEd, err := p.Store.GetEdition(ctx, editionDate)
-	if err != nil {
-		return stats, fmt.Errorf("load existing edition %s: %w", editionDate, err)
-	}
-	cachedByKey := make(map[string]store.Story)
-	if existingEd != nil {
-		for _, st := range existingEd.Stories {
-			if st.ClusterKey != "" {
-				cachedByKey[st.ClusterKey] = st
-			}
-		}
-	}
-	targetProvider := summarize.TargetProvider(p.Summarizer)
-	targetDetailLevel := summarize.TargetDetailLevel(p.Summarizer)
-	if targetDetailLevel == "" {
-		targetDetailLevel = config.NormalizeDetailLevel(p.Cfg.Summarizer.DetailLevel)
-	}
-
-	clusterKeys := make([]string, len(clusters))
-	inputHashes := make([]string, len(clusters))
-	cacheMiss := make([]bool, len(clusters))
-	for i, cl := range clusters {
-		key := cl.Key
-		if key == "" {
-			key = store.ClusterKeyFromArticles(cl.Articles)
-		}
-		clusterKeys[i] = key
-		inputHashes[i] = summarize.SummaryInputHashWithDetail(cl.PrimaryTopic, cl.Articles, targetDetailLevel)
-		if cached, ok := cachedByKey[key]; !ok || !canReuseCachedSummary(cached, inputHashes[i], targetProvider) {
-			cacheMiss[i] = true
-		}
-	}
-
-	if err := p.hydrateMissingTransientTexts(ctx, detector, clusters, cacheMiss, transientTextByID, transientTextByURL, transientFetched); err != nil {
-		return stats, err
-	}
-
 	type pendingAIUsage struct {
 		clusterKey string
 		usage      store.AIUsage
 	}
 	var pendingUsages []pendingAIUsage
-	appendUsage := func(clusterKey, providerSpec string, promptTokens, completionTokens int, costUSD float64, costKnown bool) {
+	appendUsage := func(operation, clusterKey, providerSpec string, promptTokens, completionTokens int, costUSD float64, costKnown bool) {
 		prov, model := summarize.SplitProviderModel(providerSpec)
 		if prov == "" || prov == "extractive" {
 			return
@@ -609,7 +565,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			clusterKey: clusterKey,
 			usage: store.AIUsage{
 				CreatedAt:        p.now().UTC(),
-				Operation:        store.AIUsageOpSummarize,
+				Operation:        operation,
 				Provider:         prov,
 				Model:            model,
 				PromptTokens:     promptTokens,
@@ -652,6 +608,70 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		pendingUsages = nil
 	}
 
+	maxStoriesPerDay := p.Cfg.Edition.MaxStoriesPerDay
+	if maxStoriesPerDay <= 0 {
+		maxStoriesPerDay = 25
+	}
+	clusters, topicsRanked, rankErr := SelectBalancedClustersWithRanker(
+		ctx,
+		dedupRes.Clusters,
+		interestTree,
+		p.Cfg.Edition.MaxStoriesPerInterest,
+		maxStoriesPerDay,
+		RankSelectionOptions{
+			Ranker:                   p.Ranker,
+			MaxCandidatesPerInterest: p.Cfg.Edition.AIRanking.MaxCandidatesPerInterest,
+			Concurrency:              concurrency,
+			OnUsage: func(res rank.Result) {
+				appendUsage(store.AIUsageOpRank, "", res.Provider, res.PromptTokens, res.CompletionTokens, res.CostUSD, res.CostKnown)
+			},
+		},
+	)
+	stats.TopicsRanked = topicsRanked
+	if rankErr != nil {
+		flushPendingUsages(nil)
+		return stats, rankErr
+	}
+
+	existingEd, err := p.Store.GetEdition(ctx, editionDate)
+	if err != nil {
+		flushPendingUsages(nil)
+		return stats, fmt.Errorf("load existing edition %s: %w", editionDate, err)
+	}
+	cachedByKey := make(map[string]store.Story)
+	if existingEd != nil {
+		for _, st := range existingEd.Stories {
+			if st.ClusterKey != "" {
+				cachedByKey[st.ClusterKey] = st
+			}
+		}
+	}
+	targetProvider := summarize.TargetProvider(p.Summarizer)
+	targetDetailLevel := summarize.TargetDetailLevel(p.Summarizer)
+	if targetDetailLevel == "" {
+		targetDetailLevel = config.NormalizeDetailLevel(p.Cfg.Summarizer.DetailLevel)
+	}
+
+	clusterKeys := make([]string, len(clusters))
+	inputHashes := make([]string, len(clusters))
+	cacheMiss := make([]bool, len(clusters))
+	for i, cl := range clusters {
+		key := cl.Key
+		if key == "" {
+			key = store.ClusterKeyFromArticles(cl.Articles)
+		}
+		clusterKeys[i] = key
+		inputHashes[i] = summarize.SummaryInputHashWithDetail(cl.PrimaryTopic, cl.Articles, targetDetailLevel)
+		if cached, ok := cachedByKey[key]; !ok || !canReuseCachedSummary(cached, inputHashes[i], targetProvider) {
+			cacheMiss[i] = true
+		}
+	}
+
+	if err := p.hydrateMissingTransientTexts(ctx, detector, clusters, cacheMiss, transientTextByID, transientTextByURL, transientFetched); err != nil {
+		flushPendingUsages(nil)
+		return stats, err
+	}
+
 	stories := make([]store.Story, 0, len(clusters))
 	articleTotal := 0
 	updatesBuilt := 0
@@ -687,11 +707,11 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				if err != nil {
 					failedKey = ""
 				}
-				appendUsage(failedKey, fu.Provider, fu.PromptTokens, fu.CompletionTokens, fu.CostUSD, fu.CostKnown)
+				appendUsage(store.AIUsageOpSummarize, failedKey, fu.Provider, fu.PromptTokens, fu.CompletionTokens, fu.CostUSD, fu.CostKnown)
 			}
 			if err != nil {
 				if sum.PromptTokens > 0 || sum.CompletionTokens > 0 {
-					appendUsage("", sum.Provider, sum.PromptTokens, sum.CompletionTokens, sum.CostUSD, sum.CostKnown)
+					appendUsage(store.AIUsageOpSummarize, "", sum.Provider, sum.PromptTokens, sum.CompletionTokens, sum.CostUSD, sum.CostKnown)
 				}
 				if ctx.Err() != nil {
 					flushPendingUsages(nil)
@@ -700,7 +720,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				log.Printf("summarize story %q: %v", cl.Articles[0].Title, err)
 				continue
 			}
-			appendUsage(clusterKey, sum.Provider, sum.PromptTokens, sum.CompletionTokens, sum.CostUSD, sum.CostKnown)
+			appendUsage(store.AIUsageOpSummarize, clusterKey, sum.Provider, sum.PromptTokens, sum.CompletionTokens, sum.CostUSD, sum.CostKnown)
 		}
 		var storyEmbBlob []byte
 		var storyEmbModel string
