@@ -111,7 +111,7 @@ func TestWebPlainHTTPLANFormCSRF(t *testing.T) {
 	}
 	defer st.Close()
 
-	interestID, err := st.AddInterest(ctx, nil, "Homelab", []string{"homelab", "self-hosted"}, nil, 1.5)
+	interestID, err := st.AddInterest(ctx, nil, "Homelab", []string{"homelab", "self-hosted"}, nil, 1.5, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -809,19 +809,19 @@ func TestWebInterestsEditToggleAndCSRF(t *testing.T) {
 	}
 	defer st.Close()
 
-	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0)
+	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, []string{"nrl"}, 1.4)
+	rugbyID, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, []string{"nrl"}, 1.4, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	abID, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks", "eden park"}, nil, 2.0)
+	abID, err := st.AddInterest(ctx, &rugbyID, "NZ All Blacks", []string{"all blacks", "eden park"}, nil, 2.0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AddInterest(ctx, nil, "Technology", []string{"golang"}, nil, 1.2); err != nil {
+	if _, err := st.AddInterest(ctx, nil, "Technology", []string{"golang"}, nil, 1.2, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2965,5 +2965,148 @@ func TestWebMonthlyAISpendDisplayAndUsagePage(t *testing.T) {
 	ollamaSrv.Handler().ServeHTTP(localRec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if !strings.Contains(localRec.Body.String(), `>Dec AI spend: Free (local)</a>`) {
 		t.Errorf("expected 'Dec AI spend: Free (local)' for Ollama-only instance")
+	}
+}
+
+func TestWebInterestsMaxStoriesAddEditAndPill(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	postForm := func(path string, form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Add interest with explicit max_stories=3.
+	rec := postForm("/interests", url.Values{
+		"name":        {"Finance"},
+		"keywords":    {"markets, inflation"},
+		"weight":      {"1.2"},
+		"max_stories": {"3"},
+	})
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/interests" {
+		t.Fatalf("POST /interests (Finance): got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Add interest with blank max_stories -> inherits default (0).
+	rec = postForm("/interests", url.Values{
+		"name":        {"Technology"},
+		"keywords":    {"golang, linux"},
+		"weight":      {"1.5"},
+		"max_stories": {""},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /interests (Technology): got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Invalid max_stories on Add returns 400.
+	for _, bad := range []string{"-1", "abc", "2.5", "999999999999999999999"} {
+		if r := postForm("/interests", url.Values{
+			"name":        {"Bad" + bad},
+			"keywords":    {"test"},
+			"weight":      {"1.0"},
+			"max_stories": {bad},
+		}); r.Code != http.StatusBadRequest {
+			t.Errorf("POST /interests max_stories=%q: expected 400, got %d", bad, r.Code)
+		}
+	}
+
+	flat, err := st.ListInterestsFlat(ctx, false)
+	if err != nil || len(flat) != 2 {
+		t.Fatalf("ListInterestsFlat: (%+v, %v)", flat, err)
+	}
+	byName := make(map[string]store.Interest, len(flat))
+	for _, it := range flat {
+		byName[it.Name] = it
+	}
+	if byName["Finance"].MaxStories != 3 || byName["Technology"].MaxStories != 0 {
+		t.Fatalf("unexpected persisted MaxStories: Finance=%d Technology=%d", byName["Finance"].MaxStories, byName["Technology"].MaxStories)
+	}
+
+	// 4. GET /interests shows subtle pill for Finance and pre-populates its edit input, but omits pill for Technology.
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /interests returned %d", getRec.Code)
+	}
+	body := getRec.Body.String()
+	if !strings.Contains(body, `name="max_stories"`) {
+		t.Errorf("expected max_stories input in /interests form")
+	}
+	if !strings.Contains(body, ">Max 3/day<") {
+		t.Errorf("expected subtle 'Max 3/day' pill for Finance, got:\n%s", body)
+	}
+	if !strings.Contains(body, fmt.Sprintf(`id="edit-max-stories-%d" name="max_stories" type="number" step="1" min="0" placeholder="Default / inherit" value="3"`, byName["Finance"].ID)) {
+		t.Errorf("expected Finance edit form max_stories pre-populated with value=\"3\"")
+	}
+	if strings.Contains(body, ">Max 0/day<") {
+		t.Errorf("did not expect a pill for MaxStories=0")
+	}
+
+	// 5. Invalid max_stories on Edit returns 400.
+	editFinance := fmt.Sprintf("/interests/%d", byName["Finance"].ID)
+	for _, bad := range []string{"-2", "nope", "3.1", "999999999999999999999"} {
+		if r := postForm(editFinance, url.Values{
+			"name":        {"Finance"},
+			"keywords":    {"markets"},
+			"weight":      {"1.2"},
+			"max_stories": {bad},
+		}); r.Code != http.StatusBadRequest {
+			t.Errorf("POST %s max_stories=%q: expected 400, got %d", editFinance, bad, r.Code)
+		}
+	}
+
+	// 6. Edit Finance to max_stories=8, then clear to blank (0).
+	rec = postForm(editFinance, url.Values{
+		"name":        {"Finance"},
+		"keywords":    {"markets, inflation"},
+		"weight":      {"1.2"},
+		"max_stories": {"8"},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST %s max_stories=8: got %d (%s)", editFinance, rec.Code, rec.Body.String())
+	}
+	getRec = httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	if !strings.Contains(getRec.Body.String(), ">Max 8/day<") {
+		t.Errorf("expected updated 'Max 8/day' pill after edit")
+	}
+
+	rec = postForm(editFinance, url.Values{
+		"name":        {"Finance"},
+		"keywords":    {"markets, inflation"},
+		"weight":      {"1.2"},
+		"max_stories": {""},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST %s max_stories=blank: got %d", editFinance, rec.Code)
+	}
+	flat, err = st.ListInterestsFlat(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range flat {
+		if it.ID == byName["Finance"].ID && it.MaxStories != 0 {
+			t.Errorf("expected Finance MaxStories cleared to 0, got %d", it.MaxStories)
+		}
+	}
+	getRec = httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	if strings.Contains(getRec.Body.String(), "/day<") {
+		t.Errorf("expected no Max N/day pill after clearing Finance cap")
 	}
 }

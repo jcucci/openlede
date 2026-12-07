@@ -1278,7 +1278,7 @@ func TestPipelinePausedParentSuppressesChildMatchingAndRenameApplies(t *testing.
 	if found, err := st.SetInterestEnabled(ctx, sportsID, true); err != nil || !found {
 		t.Fatalf("SetInterestEnabled(true): found=%v err=%v", found, err)
 	}
-	if err := st.UpdateInterest(ctx, sportsID, "Athletics", []string{"test match"}, nil, 1.0); err != nil {
+	if err := st.UpdateInterest(ctx, sportsID, "Athletics", []string{"test match"}, nil, 1.0, 0); err != nil {
 		t.Fatalf("UpdateInterest rename: %v", err)
 	}
 	stats, err = pipe.RunOnce(ctx)
@@ -3138,5 +3138,196 @@ func TestPipelineTokenCostCachePreservationAndAIUsageLedger(t *testing.T) {
 	}
 	if sumFinal.CallCount != 3 || sumFinal.PromptTokens != 4400 || sumFinal.CompletionTokens != 1010 || !sumFinal.CostKnown() || len(sumFinal.Breakdown) != 2 {
 		t.Errorf("unexpected multi-provider monthly AIUsageSummary after Run 5: %+v", sumFinal)
+	}
+}
+
+func TestPipelineBalancedEditionLimitsAndPreSummarizationTrimming(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+
+	type feedItem struct {
+		title string
+		path  string
+		desc  string
+		pub   time.Time
+	}
+
+	// Create 12 distinct articles across 4 topics with clearly separated unique words so they do not cluster together:
+	// - Technology (5 high-scoring stories; inherits global cap 3)
+	// - Finance (4 stories; explicit per-interest cap 1)
+	// - Sports > Rugby > NZ All Blacks (2 stories; inherits parent Rugby cap 2)
+	// - World & Science (1 lower-scoring story; inherits global cap 3)
+	items := []feedItem{
+		{title: "Linux kernel scheduler milestone alpha", path: "/t1", desc: "Linux kernel alpha benchmark report.", pub: now.Add(-10 * time.Minute)},
+		{title: "Linux kernel networking milestone beta", path: "/t2", desc: "Linux kernel beta throughput study.", pub: now.Add(-20 * time.Minute)},
+		{title: "Linux kernel filesystem milestone gamma", path: "/t3", desc: "Linux kernel gamma storage analysis.", pub: now.Add(-30 * time.Minute)},
+		{title: "Linux kernel memory milestone delta", path: "/t4", desc: "Linux kernel delta allocator details.", pub: now.Add(-40 * time.Minute)},
+		{title: "Linux kernel security milestone epsilon", path: "/t5", desc: "Linux kernel epsilon hardening patch.", pub: now.Add(-50 * time.Minute)},
+
+		{title: "Treasury bonds rally on inflation surprise zeta", path: "/f1", desc: "Treasury bonds inflation zeta update.", pub: now.Add(-15 * time.Minute)},
+		{title: "Treasury bonds dip on payroll data eta", path: "/f2", desc: "Treasury bonds inflation eta update.", pub: now.Add(-25 * time.Minute)},
+		{title: "Treasury bonds hold steady before auction theta", path: "/f3", desc: "Treasury bonds inflation theta update.", pub: now.Add(-35 * time.Minute)},
+		{title: "Treasury bonds climb after central bank iota", path: "/f4", desc: "Treasury bonds inflation iota update.", pub: now.Add(-45 * time.Minute)},
+
+		{title: "All Blacks name squad for Eden Park test kappa", path: "/ab1", desc: "New Zealand All Blacks kappa preview.", pub: now.Add(-12 * time.Minute)},
+		{title: "All Blacks captain discusses scrum tactics lambda", path: "/ab2", desc: "New Zealand All Blacks lambda briefing.", pub: now.Add(-22 * time.Minute)},
+
+		{title: "Astronomy observatory detects distant exoplanet mu", path: "/s1", desc: "Astronomy space telescope mu discovery.", pub: now.Add(-18 * time.Minute)},
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/feed.xml" {
+			w.Header().Set("Content-Type", "application/rss+xml")
+			var b strings.Builder
+			b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Multi-Topic Wire</title><link>`)
+			b.WriteString(srv.URL)
+			b.WriteString(`</link>`)
+			for _, it := range items {
+				fmt.Fprintf(&b, `<item><title>%s</title><link>%s%s</link><description>%s</description><pubDate>%s</pubDate></item>`,
+					it.title, srv.URL, it.path, it.desc, it.pub.Format(time.RFC1123Z))
+			}
+			b.WriteString(`</channel></rss>`)
+			fmt.Fprint(w, b.String())
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	buildCfg := func() *config.Config {
+		cfg := config.Default()
+		cfg.Storage.SQLitePath = ":memory:"
+		cfg.Ingest.FetchArticlePages = false
+		cfg.Edition.MaxStoriesPerDay = 6
+		cfg.Edition.MaxStoriesPerInterest = 3
+		cfg.Sources = []config.SourceConfig{{Name: "Multi-Topic Wire", URL: srv.URL + "/feed.xml"}}
+		cfg.Interests = []config.InterestConfig{
+			{
+				Name:     "Technology",
+				Keywords: []string{"linux", "kernel"},
+				Weight:   3.0, // highest score so naive global truncation would take all 5 Tech stories
+			},
+			{
+				Name:       "Finance",
+				Keywords:   []string{"treasury", "inflation"},
+				Weight:     2.5,
+				MaxStories: 1, // explicit per-interest cap tighter than global 3
+			},
+			{
+				Name:     "Sports",
+				Keywords: []string{"championship"},
+				Weight:   1.0,
+				Children: []config.InterestConfig{
+					{
+						Name:       "Rugby",
+						Keywords:   []string{"rugby"},
+						Weight:     1.2,
+						MaxStories: 2, // inherited by NZ All Blacks
+						Children: []config.InterestConfig{
+							{
+								Name:     "NZ All Blacks",
+								Keywords: []string{"all blacks"},
+								Weight:   1.5,
+							},
+						},
+					},
+				},
+			},
+			{
+				Name:     "World & Science",
+				Keywords: []string{"astronomy", "exoplanet"},
+				Weight:   1.0, // lowest score, must still appear in balanced edition
+			},
+		}
+		return cfg
+	}
+
+	// Part 1: Verify pre-summarization trimming with countingSummarizer.
+	// 12 candidate clusters -> after per-topic caps: Tech(3), Finance(1), NZ All Blacks(2), Science(1) = 7 surviving.
+	// Balanced selection up to MaxStoriesPerDay=6:
+	//   Round 0: Tech(1), Finance(1), NZ All Blacks(1), Science(1) -> 4 (Finance & Science exhausted)
+	//   Round 1: Tech(2), NZ All Blacks(2) -> 6!
+	// Summarizer must be called EXACTLY 6 times (never 12, never 7).
+	cfg := buildCfg()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("SeedFromConfig: %v", err)
+	}
+
+	counter := &countingSummarizer{provider: "openai:gpt-4o-mini"}
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+	pipe.Summarizer = counter
+
+	stats, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce (counting summarizer) failed: %v", err)
+	}
+	if stats.StoriesBuilt != 6 {
+		t.Fatalf("expected 6 stories built, got %d", stats.StoriesBuilt)
+	}
+	if counter.calls != 6 {
+		t.Fatalf("expected pre-summarization trimming to invoke Summarize exactly 6 times (not for trimmed clusters), got %d", counter.calls)
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-07")
+	if err != nil || ed == nil || len(ed.Stories) != 6 {
+		t.Fatalf("GetEdition: (%+v, %v)", ed, err)
+	}
+	counts := make(map[string]int)
+	for _, s := range ed.Stories {
+		counts[s.PrimaryTopic]++
+	}
+	if counts["Technology"] != 2 || counts["Finance"] != 1 || counts["Sports > Rugby > NZ All Blacks"] != 2 || counts["World & Science"] != 1 {
+		t.Errorf("unexpected balanced topic distribution: %+v", counts)
+	}
+
+	// Part 2: Verify offline zero-LLM (extractive) mode produces identical deterministic edition across separate runs.
+	runExtractive := func() []string {
+		t.Helper()
+		ecfg := buildCfg()
+		est, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer est.Close()
+		if err := est.SeedFromConfig(ctx, ecfg); err != nil {
+			t.Fatal(err)
+		}
+		epipe := pipeline.New(ecfg, est)
+		epipe.Fetcher.AllowPrivateNetworks = true
+		epipe.Now = func() time.Time { return now }
+		if _, err := epipe.RunOnce(ctx); err != nil {
+			t.Fatalf("extractive RunOnce: %v", err)
+		}
+		eed, err := est.GetEdition(ctx, "2026-12-07")
+		if err != nil || eed == nil {
+			t.Fatalf("extractive GetEdition: (%+v, %v)", eed, err)
+		}
+		out := make([]string, len(eed.Stories))
+		for i, s := range eed.Stories {
+			if s.Provider != "extractive" {
+				t.Errorf("expected extractive provider, got %q", s.Provider)
+			}
+			out[i] = s.PrimaryTopic + "|" + s.Title
+		}
+		return out
+	}
+
+	run1 := runExtractive()
+	run2 := runExtractive()
+	if len(run1) != 6 {
+		t.Fatalf("expected 6 extractive stories, got %d (%v)", len(run1), run1)
+	}
+	for i := range run1 {
+		if run1[i] != run2[i] {
+			t.Errorf("extractive ordering mismatch at %d: run1=%q run2=%q", i, run1[i], run2[i])
+		}
 	}
 }
