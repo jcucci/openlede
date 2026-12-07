@@ -15,6 +15,7 @@ import (
 
 	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/pipeline"
+	"github.com/jcucci/openlede/internal/rank"
 	"github.com/jcucci/openlede/internal/store"
 	"github.com/jcucci/openlede/internal/summarize"
 	"github.com/jcucci/openlede/internal/web"
@@ -3329,5 +3330,265 @@ func TestPipelineBalancedEditionLimitsAndPreSummarizationTrimming(t *testing.T) 
 		if run1[i] != run2[i] {
 			t.Errorf("extractive ordering mismatch at %d: run1=%q run2=%q", i, run1[i], run2[i])
 		}
+	}
+}
+
+type recordingRanker struct {
+	provider string
+	calls    int
+	fn       func(ctx context.Context, topic string, candidates []rank.Candidate) (rank.Result, error)
+}
+
+func (r *recordingRanker) Name() string { return r.provider }
+func (r *recordingRanker) Rank(ctx context.Context, topic string, candidates []rank.Candidate) (rank.Result, error) {
+	r.calls++
+	return r.fn(ctx, topic, candidates)
+}
+
+type billingCountingSummarizer struct {
+	provider   string
+	calls      int
+	seenTitles []string
+}
+
+func (s *billingCountingSummarizer) Name() string { return s.provider }
+func (s *billingCountingSummarizer) Summarize(_ context.Context, _ string, articles []store.Article) (summarize.Summary, error) {
+	s.calls++
+	title := ""
+	if len(articles) > 0 {
+		title = articles[0].Title
+	}
+	s.seenTitles = append(s.seenTitles, title)
+	return summarize.Summary{
+		Title:            title,
+		Brief:            "Brief for " + title,
+		Detailed:         "Detailed for " + title,
+		Provider:         s.provider,
+		PromptTokens:     1000,
+		CompletionTokens: 250,
+		CostUSD:          0.0003,
+		CostKnown:        true,
+	}, nil
+}
+
+func TestPipelineAIRankingPreSummarizationTrimmingAndUsageLedger(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
+
+	// Feed has 4 distinct Technology stories (cap=2) and 1 Sports story (cap=2, should NOT trigger ranking).
+	// The two "fluff" Tech stories repeat multiple Tech keywords so deterministic keyword scoring ranks
+	// them #1 and #2, while the two genuinely important Tech stories match only once (#3 and #4).
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/feed.xml" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		pub := func(mins int) string { return now.Add(-time.Duration(mins) * time.Minute).Format(time.RFC1123Z) }
+		fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Mixed Feed</title>
+<item><title>Top 10 linux kernel docker software listicle</title><link>%s/fluff-1</link><description>Linux kernel docker software shopping tips for beginners.</description><pubDate>%s</pubDate></item>
+<item><title>Best linux docker cybersecurity software deals</title><link>%s/fluff-2</link><description>Discounted linux docker cybersecurity software bundles this week.</description><pubDate>%s</pubDate></item>
+<item><title>Critical kernel memory bug discovered in production clusters</title><link>%s/important-1</link><description>Upstream maintainers issued an urgent advisory after widespread crashes.</description><pubDate>%s</pubDate></item>
+<item><title>Independent audit uncovers widespread cybersecurity supply chain flaw</title><link>%s/important-2</link><description>Researchers documented a coordinated compromise affecting major build pipelines.</description><pubDate>%s</pubDate></item>
+<item><title>All Blacks name squad for autumn rugby tour</title><link>%s/sport-1</link><description>New Zealand rugby selectors announced thirty-two players.</description><pubDate>%s</pubDate></item>
+</channel></rss>`,
+			srv.URL, pub(5),
+			srv.URL, pub(10),
+			srv.URL, pub(15),
+			srv.URL, pub(20),
+			srv.URL, pub(25),
+		)
+	}))
+	defer srv.Close()
+
+	buildCfg := func(enableRank bool) *config.Config {
+		cfg := config.Default()
+		cfg.Storage.SQLitePath = ":memory:"
+		cfg.Ingest.FetchArticlePages = false
+		cfg.Edition.MaxStoriesPerDay = 10
+		cfg.Edition.MaxStoriesPerInterest = 2
+		cfg.Edition.AIRanking.Enabled = enableRank
+		cfg.Sources = []config.SourceConfig{{Name: "Mixed Feed", URL: srv.URL + "/feed.xml"}}
+		cfg.Interests = []config.InterestConfig{
+			{Name: "Technology", Keywords: []string{"linux", "kernel", "docker", "software", "cybersecurity"}, Weight: 1.5, MaxStories: 2},
+			{Name: "Sports", Keywords: []string{"rugby", "all blacks"}, Weight: 1.5, MaxStories: 2},
+		}
+		return cfg
+	}
+
+	// --- Case 1: Disabled by default -> Pipeline.Ranker is nil and zero impact on deterministic mode ---
+	disabledCfg := buildCfg(false)
+	stDisabled, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDisabled.Close()
+	if err := stDisabled.SeedFromConfig(ctx, disabledCfg); err != nil {
+		t.Fatal(err)
+	}
+	pipeDisabled := pipeline.New(disabledCfg, stDisabled)
+	if pipeDisabled.Ranker != nil {
+		t.Fatalf("expected nil Ranker when edition.ai_ranking.enabled=false, got %T", pipeDisabled.Ranker)
+	}
+
+	// --- Case 2: AI Ranking enabled -> promotes important stories, trims BEFORE summarization, records op="rank" ---
+	cfg := buildCfg(true)
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	sum := &billingCountingSummarizer{provider: "openai:gpt-4o-mini"}
+	rk := &recordingRanker{
+		provider: "openai:gpt-4o-mini",
+		fn: func(_ context.Context, topic string, cands []rank.Candidate) (rank.Result, error) {
+			if topic != "Technology" {
+				t.Errorf("unexpected rank call for non-competing topic %q", topic)
+			}
+			grades := make(map[string]rank.Grade, len(cands))
+			for _, c := range cands {
+				score := 2.0
+				if strings.Contains(c.Title, "Critical kernel memory bug") {
+					score = 9.5
+				} else if strings.Contains(c.Title, "Independent audit uncovers") {
+					score = 8.8
+				}
+				grades[c.ClusterID] = rank.Grade{
+					ClusterID:  c.ClusterID,
+					Importance: score,
+					Novelty:    score,
+					TopicFit:   9.0,
+					Score:      score,
+					Rationale:  "Editorial test grade",
+				}
+			}
+			return rank.Result{
+				Grades:           grades,
+				Provider:         "openai:gpt-4o-mini",
+				PromptTokens:     600,
+				CompletionTokens: 180,
+				CostUSD:          0.000198,
+				CostKnown:        true,
+			}, nil
+		},
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+	pipe.Summarizer = sum
+	pipe.Ranker = rk
+
+	stats, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce with AI ranking failed: %v", err)
+	}
+	if stats.StoriesBuilt != 3 || stats.TopicsRanked != 1 {
+		t.Fatalf("expected 3 stories built and 1 topic ranked, got %+v", stats)
+	}
+	if rk.calls != 1 {
+		t.Errorf("expected exactly 1 batch rank call (Technology only), got %d", rk.calls)
+	}
+	// Crucial: Summarizer must only be called for the 3 surviving stories (2 important Tech + 1 Sports), NOT the 2 trimmed fluff stories!
+	if sum.calls != 3 {
+		t.Fatalf("expected pre-summarization trimming to call Summarize 3 times, got %d (titles=%v)", sum.calls, sum.seenTitles)
+	}
+	for _, title := range sum.seenTitles {
+		if strings.Contains(title, "listicle") || strings.Contains(title, "deals") {
+			t.Errorf("fluff story %q should have been trimmed before summarization", title)
+		}
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-07")
+	if err != nil || ed == nil || len(ed.Stories) != 3 {
+		t.Fatalf("GetEdition: (%+v, %v)", ed, err)
+	}
+	if !strings.Contains(ed.Stories[0].Title, "Critical kernel memory bug") {
+		t.Errorf("expected top AI-graded story first in edition, got %q", ed.Stories[0].Title)
+	}
+
+	// Verify ai_usage ledger records both operation="rank" and operation="summarize" combined in monthly summary.
+	rankRows, err := st.ListAIUsage(ctx, store.AIUsageListOptions{Operation: store.AIUsageOpRank})
+	if err != nil {
+		t.Fatalf("ListAIUsage(rank): %v", err)
+	}
+	if len(rankRows) != 1 {
+		t.Fatalf("expected 1 ai_usage row with operation=rank, got %d (%+v)", len(rankRows), rankRows)
+	}
+	if rankRows[0].Provider != "openai" || rankRows[0].Model != "gpt-4o-mini" ||
+		rankRows[0].PromptTokens != 600 || rankRows[0].CompletionTokens != 180 ||
+		rankRows[0].StoryID != nil || !rankRows[0].CostKnown {
+		t.Errorf("unexpected rank ai_usage row: %+v", rankRows[0])
+	}
+
+	summary, err := st.GetAIUsageSummary(ctx, now.Add(-time.Hour), now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("GetAIUsageSummary: %v", err)
+	}
+	// 1 rank call (600/180) + 3 summarize calls (3000/750) = 4 calls, 3600 prompt, 930 completion.
+	if summary.CallCount != 4 || summary.PromptTokens != 3600 || summary.CompletionTokens != 930 {
+		t.Errorf("unexpected combined AIUsageSummary: %+v", summary)
+	}
+	ops := make(map[string]int)
+	for _, b := range summary.Breakdown {
+		ops[b.Operation] = b.CallCount
+	}
+	if ops[store.AIUsageOpRank] != 1 || ops[store.AIUsageOpSummarize] != 3 {
+		t.Errorf("expected breakdown with rank=1 and summarize=3, got %+v", ops)
+	}
+
+	// --- Case 3: Ranker fails with partial JSON after billing tokens -> graceful deterministic fallback + usage still recorded ---
+	stFallback, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stFallback.Close()
+	if err := stFallback.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	sumFallback := &billingCountingSummarizer{provider: "openai:gpt-4o-mini"}
+	failRanker := &recordingRanker{
+		provider: "openai:gpt-4o-mini",
+		fn: func(_ context.Context, _ string, _ []rank.Candidate) (rank.Result, error) {
+			return rank.Result{
+				Provider:         "openai:gpt-4o-mini",
+				PromptTokens:     550,
+				CompletionTokens: 95,
+				CostUSD:          0.0001395,
+				CostKnown:        true,
+			}, errors.New("partial ranking response: graded 1 of 4 candidates")
+		},
+	}
+	pipeFallback := pipeline.New(cfg, stFallback)
+	pipeFallback.Fetcher.AllowPrivateNetworks = true
+	pipeFallback.Now = func() time.Time { return now }
+	pipeFallback.Summarizer = sumFallback
+	pipeFallback.Ranker = failRanker
+
+	fbStats, err := pipeFallback.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("expected RunOnce to succeed via deterministic fallback on ranker error, got %v", err)
+	}
+	if fbStats.StoriesBuilt != 3 || fbStats.TopicsRanked != 0 {
+		t.Errorf("unexpected fallback stats: %+v", fbStats)
+	}
+	// Deterministic fallback picks the 2 high-keyword fluff Tech stories + 1 Sports story.
+	fbEd, err := stFallback.GetEdition(ctx, "2026-12-07")
+	if err != nil || fbEd == nil || len(fbEd.Stories) != 3 {
+		t.Fatalf("fallback GetEdition: (%+v, %v)", fbEd, err)
+	}
+	if !strings.Contains(fbEd.Stories[0].Title, "listicle") && !strings.Contains(fbEd.Stories[0].Title, "deals") {
+		t.Errorf("expected deterministic fallback top story to be high-keyword article, got %q", fbEd.Stories[0].Title)
+	}
+	// Even on fallback, the billed rank attempt must be recorded under operation="rank".
+	fbRankRows, err := stFallback.ListAIUsage(ctx, store.AIUsageListOptions{Operation: store.AIUsageOpRank})
+	if err != nil || len(fbRankRows) != 1 || fbRankRows[0].PromptTokens != 550 {
+		t.Fatalf("expected billed failed rank call recorded in ai_usage, got rows=%+v err=%v", fbRankRows, err)
 	}
 }

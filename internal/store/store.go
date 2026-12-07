@@ -202,6 +202,8 @@ type Story struct {
 const (
 	// AIUsageOpSummarize identifies LLM calls made to synthesize a news story summary.
 	AIUsageOpSummarize = "summarize"
+	// AIUsageOpRank identifies LLM calls made to grade and rank candidate stories per interest.
+	AIUsageOpRank = "rank"
 )
 
 // AIUsage records a single actual LLM API call in the append-only ai_usage ledger.

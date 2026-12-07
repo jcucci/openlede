@@ -631,58 +631,14 @@ func (o *OllamaSummarizer) Summarize(ctx context.Context, topic string, articles
 	if len(articles) == 0 {
 		return Summary{}, nil
 	}
-	endpoint := o.Endpoint
-	if endpoint == "" {
-		endpoint = "http://127.0.0.1:11434"
-	}
-	payload := map[string]any{
-		"model":  o.Model,
-		"stream": false,
-		"format": "json",
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPromptFor(o.DetailLevel)},
-			{"role": "user", "content": buildUserPrompt(topic, articles, o.DetailLevel)},
-		},
-	}
-	body, err := postJSON(ctx, o.Client, endpoint+"/api/chat", nil, payload)
+	res, err := callOllamaJSON(ctx, o.Client, o.Endpoint, o.Model, o.Pricing, JSONCompletionRequest{
+		SystemPrompt: systemPromptFor(o.DetailLevel),
+		UserPrompt:   buildUserPrompt(topic, articles, o.DetailLevel),
+	})
 	if err != nil {
-		return Summary{}, err
+		return summaryFromCompletionError(o.Name(), res), err
 	}
-	var resp struct {
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-		PromptEvalCount *int `json:"prompt_eval_count"`
-		EvalCount       *int `json:"eval_count"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return Summary{}, err
-	}
-	var promptTokens, completionTokens int
-	if resp.PromptEvalCount != nil && *resp.PromptEvalCount > 0 {
-		promptTokens = *resp.PromptEvalCount
-	}
-	if resp.EvalCount != nil && *resp.EvalCount > 0 {
-		completionTokens = *resp.EvalCount
-	}
-	hasUsage := (resp.PromptEvalCount != nil || resp.EvalCount != nil) && (promptTokens > 0 || completionTokens > 0)
-	costUSD, costKnown := o.Pricing.EstimateCost("ollama", o.Model, promptTokens, completionTokens, hasUsage)
-
-	sum, err := parseSummaryJSON(resp.Message.Content, articles[0].Title, o.Name())
-	if err != nil {
-		return Summary{
-			Provider:         o.Name(),
-			PromptTokens:     promptTokens,
-			CompletionTokens: completionTokens,
-			CostUSD:          costUSD,
-			CostKnown:        costKnown,
-		}, err
-	}
-	sum.PromptTokens = promptTokens
-	sum.CompletionTokens = completionTokens
-	sum.CostUSD = costUSD
-	sum.CostKnown = costKnown
-	return sum, nil
+	return summaryFromCompletion(res, articles[0].Title, o.Name())
 }
 
 // --- OpenAI-Compatible API ---
@@ -705,68 +661,14 @@ func (o *OpenAISummarizer) Summarize(ctx context.Context, topic string, articles
 	if len(articles) == 0 {
 		return Summary{}, nil
 	}
-	if o.APIKey == "" {
-		return Summary{}, fmt.Errorf("missing API key env var for openai provider")
-	}
-	payload := map[string]any{
-		"model": o.Model,
-		"response_format": map[string]string{
-			"type": "json_object",
-		},
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPromptFor(o.DetailLevel)},
-			{"role": "user", "content": buildUserPrompt(topic, articles, o.DetailLevel)},
-		},
-	}
-	headers := map[string]string{"Authorization": "Bearer " + o.APIKey}
-	body, err := postJSON(ctx, o.Client, o.Endpoint+"/chat/completions", headers, payload)
+	res, err := callOpenAIJSON(ctx, o.Client, o.Endpoint, o.Model, o.APIKey, o.Pricing, JSONCompletionRequest{
+		SystemPrompt: systemPromptFor(o.DetailLevel),
+		UserPrompt:   buildUserPrompt(topic, articles, o.DetailLevel),
+	})
 	if err != nil {
-		return Summary{}, err
+		return summaryFromCompletionError(o.Name(), res), err
 	}
-	var resp struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage *struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return Summary{}, err
-	}
-	if len(resp.Choices) == 0 {
-		return Summary{}, fmt.Errorf("no choices in openai response")
-	}
-	var promptTokens, completionTokens int
-	if resp.Usage != nil {
-		if resp.Usage.PromptTokens > 0 {
-			promptTokens = resp.Usage.PromptTokens
-		}
-		if resp.Usage.CompletionTokens > 0 {
-			completionTokens = resp.Usage.CompletionTokens
-		}
-	}
-	hasUsage := resp.Usage != nil && (promptTokens > 0 || completionTokens > 0)
-	costUSD, costKnown := o.Pricing.EstimateCost("openai", o.Model, promptTokens, completionTokens, hasUsage)
-
-	sum, err := parseSummaryJSON(resp.Choices[0].Message.Content, articles[0].Title, o.Name())
-	if err != nil {
-		return Summary{
-			Provider:         o.Name(),
-			PromptTokens:     promptTokens,
-			CompletionTokens: completionTokens,
-			CostUSD:          costUSD,
-			CostKnown:        costKnown,
-		}, err
-	}
-	sum.PromptTokens = promptTokens
-	sum.CompletionTokens = completionTokens
-	sum.CostUSD = costUSD
-	sum.CostKnown = costKnown
-	return sum, nil
+	return summaryFromCompletion(res, articles[0].Title, o.Name())
 }
 
 // --- Google Gemini REST API ---
@@ -789,92 +691,17 @@ func (g *GeminiSummarizer) Summarize(ctx context.Context, topic string, articles
 	if len(articles) == 0 {
 		return Summary{}, nil
 	}
-	if g.APIKey == "" {
-		return Summary{}, fmt.Errorf("missing API key env var for gemini provider")
-	}
-	model := g.Model
-	if model == "" {
-		model = "gemini-2.5-flash"
-	}
-	// Pass API key via header (never in URL query string) so transport errors never leak secrets.
-	reqURL := fmt.Sprintf("%s/models/%s:generateContent", g.Endpoint, url.PathEscape(model))
-	payload := map[string]any{
-		"systemInstruction": map[string]any{
-			"parts": []map[string]string{{"text": systemPromptFor(g.DetailLevel)}},
-		},
-		"contents": []map[string]any{
-			{"role": "user", "parts": []map[string]string{{"text": buildUserPrompt(topic, articles, g.DetailLevel)}}},
-		},
-		"generationConfig": map[string]any{
-			"responseMimeType": "application/json",
-		},
-	}
-	headers := map[string]string{"x-goog-api-key": g.APIKey}
-	body, err := postJSON(ctx, g.Client, reqURL, headers, payload)
+	res, err := callGeminiJSON(ctx, g.Client, g.Endpoint, g.Model, g.APIKey, g.Pricing, JSONCompletionRequest{
+		SystemPrompt: systemPromptFor(g.DetailLevel),
+		UserPrompt:   buildUserPrompt(topic, articles, g.DetailLevel),
+	})
 	if err != nil {
-		return Summary{}, err
+		return summaryFromCompletionError(g.Name(), res), err
 	}
-	var resp struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text string `json:"text"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-		UsageMetadata *struct {
-			PromptTokenCount     int `json:"promptTokenCount"`
-			CandidatesTokenCount int `json:"candidatesTokenCount"`
-			ThoughtsTokenCount   int `json:"thoughtsTokenCount"`
-		} `json:"usageMetadata"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return Summary{}, err
-	}
-	if len(resp.Candidates) == 0 || len(resp.Candidates[0].Content.Parts) == 0 {
-		return Summary{}, fmt.Errorf("empty gemini response")
-	}
-	var promptTokens, completionTokens int
-	if resp.UsageMetadata != nil {
-		if resp.UsageMetadata.PromptTokenCount > 0 {
-			promptTokens = resp.UsageMetadata.PromptTokenCount
-		}
-		if resp.UsageMetadata.CandidatesTokenCount > 0 {
-			completionTokens += resp.UsageMetadata.CandidatesTokenCount
-		}
-		if resp.UsageMetadata.ThoughtsTokenCount > 0 {
-			completionTokens += resp.UsageMetadata.ThoughtsTokenCount
-		}
-	}
-	hasUsage := resp.UsageMetadata != nil && (promptTokens > 0 || completionTokens > 0)
-	costUSD, costKnown := g.Pricing.EstimateCost("gemini", model, promptTokens, completionTokens, hasUsage)
-
-	sum, err := parseSummaryJSON(resp.Candidates[0].Content.Parts[0].Text, articles[0].Title, g.Name())
-	if err != nil {
-		return Summary{
-			Provider:         g.Name(),
-			PromptTokens:     promptTokens,
-			CompletionTokens: completionTokens,
-			CostUSD:          costUSD,
-			CostKnown:        costKnown,
-		}, err
-	}
-	sum.PromptTokens = promptTokens
-	sum.CompletionTokens = completionTokens
-	sum.CostUSD = costUSD
-	sum.CostKnown = costKnown
-	return sum, nil
+	return summaryFromCompletion(res, articles[0].Title, g.Name())
 }
 
 // --- Anthropic Claude Messages API ---
-
-const (
-	defaultAnthropicEndpoint = "https://api.anthropic.com"
-	defaultAnthropicModel    = "claude-haiku-4-5"
-	anthropicAPIVersion      = "2023-06-01"
-)
-
-var defaultLLMHTTPClient = &http.Client{Timeout: 45 * time.Second}
 
 type AnthropicSummarizer struct {
 	Endpoint    string
@@ -941,87 +768,45 @@ func (a *AnthropicSummarizer) Summarize(ctx context.Context, topic string, artic
 	if len(articles) == 0 {
 		return Summary{}, nil
 	}
-	if a.APIKey == "" {
-		return Summary{}, fmt.Errorf("missing API key env var for anthropic provider")
-	}
-	model := a.resolvedModel()
-	reqURL := anthropicMessagesURL(a.Endpoint)
-	payload := map[string]any{
-		"model":      model,
-		"max_tokens": anthropicMaxTokensFor(a.DetailLevel),
-		"system":     systemPromptFor(a.DetailLevel),
-		"messages": []map[string]string{
-			{"role": "user", "content": buildUserPrompt(topic, articles, a.DetailLevel)},
-		},
-	}
-	headers := map[string]string{
-		"x-api-key":         a.APIKey,
-		"anthropic-version": anthropicAPIVersion,
-	}
-	client := a.Client
-	if client == nil {
-		client = defaultLLMHTTPClient
-	}
-	body, err := postJSON(ctx, client, reqURL, headers, payload)
+	res, err := callAnthropicJSON(ctx, a.Client, a.Endpoint, a.resolvedModel(), a.APIKey, a.Pricing, JSONCompletionRequest{
+		SystemPrompt:       systemPromptFor(a.DetailLevel),
+		UserPrompt:         buildUserPrompt(topic, articles, a.DetailLevel),
+		AnthropicMaxTokens: anthropicMaxTokensFor(a.DetailLevel),
+	})
 	if err != nil {
-		return Summary{}, err
+		return summaryFromCompletionError(a.Name(), res), err
 	}
-	var resp struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		Usage *struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return Summary{}, err
-	}
-	var promptTokens, completionTokens int
-	if resp.Usage != nil {
-		if resp.Usage.InputTokens > 0 {
-			promptTokens = resp.Usage.InputTokens
-		}
-		if resp.Usage.OutputTokens > 0 {
-			completionTokens = resp.Usage.OutputTokens
-		}
-	}
-	hasUsage := resp.Usage != nil && (promptTokens > 0 || completionTokens > 0)
-	costUSD, costKnown := a.Pricing.EstimateCost("anthropic", model, promptTokens, completionTokens, hasUsage)
+	return summaryFromCompletion(res, articles[0].Title, a.Name())
+}
 
-	var textBuf strings.Builder
-	for _, block := range resp.Content {
-		if (block.Type == "text" || block.Type == "") && block.Text != "" {
-			textBuf.WriteString(block.Text)
-		}
+func summaryFromCompletionError(provider string, res JSONCompletionResponse) Summary {
+	if res.PromptTokens <= 0 && res.CompletionTokens <= 0 {
+		return Summary{}
 	}
-	rawText := strings.TrimSpace(textBuf.String())
-	if rawText == "" {
-		return Summary{
-			Provider:         a.Name(),
-			PromptTokens:     promptTokens,
-			CompletionTokens: completionTokens,
-			CostUSD:          costUSD,
-			CostKnown:        costKnown,
-		}, fmt.Errorf("empty anthropic response")
+	return Summary{
+		Provider:         provider,
+		PromptTokens:     res.PromptTokens,
+		CompletionTokens: res.CompletionTokens,
+		CostUSD:          res.CostUSD,
+		CostKnown:        res.CostKnown,
 	}
+}
 
-	sum, err := parseSummaryJSON(rawText, articles[0].Title, a.Name())
+func summaryFromCompletion(res JSONCompletionResponse, fallbackTitle, provider string) (Summary, error) {
+	sum, err := parseSummaryJSON(res.Text, fallbackTitle, provider)
 	if err != nil {
 		return Summary{
-			Provider:         a.Name(),
-			PromptTokens:     promptTokens,
-			CompletionTokens: completionTokens,
-			CostUSD:          costUSD,
-			CostKnown:        costKnown,
+			Provider:         provider,
+			PromptTokens:     res.PromptTokens,
+			CompletionTokens: res.CompletionTokens,
+			CostUSD:          res.CostUSD,
+			CostKnown:        res.CostKnown,
 		}, err
 	}
-	sum.PromptTokens = promptTokens
-	sum.CompletionTokens = completionTokens
-	sum.CostUSD = costUSD
-	sum.CostKnown = costKnown
+	sum.PromptTokens = res.PromptTokens
+	sum.CompletionTokens = res.CompletionTokens
+	sum.CostUSD = res.CostUSD
+	sum.CostKnown = res.CostKnown
 	return sum, nil
 }
 

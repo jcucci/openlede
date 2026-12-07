@@ -190,14 +190,32 @@ type EmbeddingsConfig struct {
 	TopicThreshold float64 `yaml:"topic_threshold"`
 }
 
+type AIRankingConfig struct {
+	// Enabled turns on optional LLM editorial grading of candidate story clusters per interest
+	// before trimming to per-interest caps and running detailed summarization.
+	// Disabled by default so offline/zero-LLM mode remains unchanged.
+	Enabled bool `yaml:"enabled"`
+	// Optional provider/endpoint/model/api_key_env/timeout_seconds overrides.
+	// When empty (or <= 0 for timeout_seconds), they default to summarizer.* settings.
+	Provider       string `yaml:"provider"`
+	Endpoint       string `yaml:"endpoint"`
+	Model          string `yaml:"model"`
+	APIKeyEnv      string `yaml:"api_key_env"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	// MaxCandidatesPerInterest bounds how many top candidate clusters per interest are sent
+	// to the AI ranker in a single batch call (default 20).
+	MaxCandidatesPerInterest int `yaml:"max_candidates_per_interest"`
+}
+
 type EditionConfig struct {
-	MaxStoriesPerDay      int     `yaml:"max_stories_per_day"`
-	MaxStoriesPerInterest int     `yaml:"max_stories_per_interest"`
-	MinRelevanceScore     float64 `yaml:"min_relevance_score"`
-	DedupSimilarity       float64 `yaml:"dedup_similarity"`
-	IncludeGeneralMatch   bool    `yaml:"include_general_match"`
-	CrossDayLookbackDays  int     `yaml:"cross_day_lookback_days"`
-	MinUpdateArticles     int     `yaml:"min_update_articles"`
+	MaxStoriesPerDay      int             `yaml:"max_stories_per_day"`
+	MaxStoriesPerInterest int             `yaml:"max_stories_per_interest"`
+	MinRelevanceScore     float64         `yaml:"min_relevance_score"`
+	DedupSimilarity       float64         `yaml:"dedup_similarity"`
+	IncludeGeneralMatch   bool            `yaml:"include_general_match"`
+	CrossDayLookbackDays  int             `yaml:"cross_day_lookback_days"`
+	MinUpdateArticles     int             `yaml:"min_update_articles"`
+	AIRanking             AIRankingConfig `yaml:"ai_ranking"`
 }
 
 type SourceConfig struct {
@@ -296,6 +314,10 @@ func Default() *Config {
 			IncludeGeneralMatch:   false,
 			CrossDayLookbackDays:  7,
 			MinUpdateArticles:     2,
+			AIRanking: AIRankingConfig{
+				Enabled:                  false,
+				MaxCandidatesPerInterest: 20,
+			},
 		},
 	}
 }
@@ -393,6 +415,52 @@ func applyEnvOverrides(cfg *Config) {
 			log.Printf("warning: invalid OPENLEDE_MAX_STORIES_PER_INTEREST %q (must be integer >= 0); ignoring", v)
 		}
 	}
+	aiRankEnabledSet := false
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AI_RANKING_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Edition.AIRanking.Enabled = b
+			aiRankEnabledSet = true
+		} else {
+			log.Printf("warning: invalid OPENLEDE_AI_RANKING_ENABLED %q (%v); ignoring", v, err)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AI_RANKING_PROVIDER")); v != "" {
+		switch strings.ToLower(v) {
+		case "none", "off", "disabled":
+			cfg.Edition.AIRanking.Provider = "none"
+			cfg.Edition.AIRanking.Enabled = false
+		default:
+			cfg.Edition.AIRanking.Provider = v
+			if !aiRankEnabledSet {
+				cfg.Edition.AIRanking.Enabled = true
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AI_RANKING_ENDPOINT")); v != "" {
+		cfg.Edition.AIRanking.Endpoint = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AI_RANKING_MODEL")); v != "" {
+		cfg.Edition.AIRanking.Model = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AI_RANKING_API_KEY_ENV")); v != "" {
+		cfg.Edition.AIRanking.APIKeyEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AI_RANKING_TIMEOUT_SECONDS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil && n > 0 {
+			cfg.Edition.AIRanking.TimeoutSeconds = n
+		} else {
+			log.Printf("warning: invalid OPENLEDE_AI_RANKING_TIMEOUT_SECONDS %q (must be integer > 0); ignoring", v)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AI_RANKING_MAX_CANDIDATES")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil && n > 0 {
+			cfg.Edition.AIRanking.MaxCandidatesPerInterest = n
+		} else {
+			log.Printf("warning: invalid OPENLEDE_AI_RANKING_MAX_CANDIDATES %q (must be integer > 0); ignoring", v)
+		}
+	}
 }
 
 func normalizeConfig(cfg *Config) {
@@ -484,6 +552,12 @@ func normalizeConfig(cfg *Config) {
 	}
 	if cfg.Edition.MinUpdateArticles <= 0 {
 		cfg.Edition.MinUpdateArticles = 2
+	}
+	if cfg.Edition.AIRanking.TimeoutSeconds < 0 {
+		cfg.Edition.AIRanking.TimeoutSeconds = 0
+	}
+	if cfg.Edition.AIRanking.MaxCandidatesPerInterest <= 0 {
+		cfg.Edition.AIRanking.MaxCandidatesPerInterest = 20
 	}
 	for i := range cfg.Interests {
 		normalizeInterest(&cfg.Interests[i], 1.0)
