@@ -227,6 +227,47 @@ type AIUsageListOptions struct {
 	Limit     int
 }
 
+// AIUsageBreakdown aggregates AI usage metrics for a single (operation, provider, model) group.
+type AIUsageBreakdown struct {
+	Operation        string
+	Provider         string
+	Model            string
+	CallCount        int
+	PromptTokens     int
+	CompletionTokens int
+	CostUSD          float64
+	UnknownCostCalls int
+}
+
+// ProviderModel returns "provider:model" when Model is non-empty, or Provider otherwise.
+func (b AIUsageBreakdown) ProviderModel() string {
+	if b.Model != "" {
+		return b.Provider + ":" + b.Model
+	}
+	return b.Provider
+}
+
+// CostKnown reports whether every call in this group had a known cost (including $0 local calls).
+func (b AIUsageBreakdown) CostKnown() bool {
+	return b.UnknownCostCalls == 0
+}
+
+// AIUsageSummary holds aggregated AI usage totals and per-(operation, provider, model)
+// breakdowns over a half-open [start, end) time range.
+type AIUsageSummary struct {
+	CallCount        int
+	PromptTokens     int
+	CompletionTokens int
+	CostUSD          float64
+	UnknownCostCalls int
+	Breakdown        []AIUsageBreakdown
+}
+
+// CostKnown reports whether every call in the summary had a known cost (including $0 local calls).
+func (s AIUsageSummary) CostKnown() bool {
+	return s.UnknownCostCalls == 0
+}
+
 // Sentinel markers used in SQLite FTS5 snippet() output so HTML templates can render
 // <mark> highlights with full contextual auto-escaping.
 const (
@@ -3890,6 +3931,85 @@ WHERE 1 = 1`)
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// GetAIUsageSummary aggregates actual LLM API usage over the half-open UTC range [start, end).
+// Either bound may be zero to leave that side unbounded. Results include overall totals plus a
+// deterministic breakdown grouped by (operation, provider, model).
+func (s *Store) GetAIUsageSummary(ctx context.Context, start, end time.Time) (AIUsageSummary, error) {
+	if !start.IsZero() && !end.IsZero() && !start.Before(end) {
+		return AIUsageSummary{}, nil
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`
+SELECT operation,
+       provider,
+       model,
+       COUNT(*) AS call_count,
+       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+       COALESCE(SUM(CASE WHEN cost_known != 0 THEN cost_usd ELSE 0 END), 0) AS cost_usd,
+       COALESCE(SUM(CASE WHEN cost_known = 0 THEN 1 ELSE 0 END), 0) AS unknown_cost_calls
+FROM ai_usage
+WHERE 1 = 1`)
+	var args []any
+	if !start.IsZero() {
+		sb.WriteString(` AND created_at >= ?`)
+		args = append(args, ceilSecondUTC(start).Format(time.RFC3339))
+	}
+	if !end.IsZero() {
+		sb.WriteString(` AND created_at < ?`)
+		args = append(args, ceilSecondUTC(end).Format(time.RFC3339))
+	}
+	sb.WriteString(`
+GROUP BY operation, provider, model
+ORDER BY cost_usd DESC, call_count DESC, operation ASC, provider ASC, model ASC`)
+
+	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return AIUsageSummary{}, err
+	}
+	defer rows.Close()
+
+	var summary AIUsageSummary
+	for rows.Next() {
+		var b AIUsageBreakdown
+		if err := rows.Scan(
+			&b.Operation,
+			&b.Provider,
+			&b.Model,
+			&b.CallCount,
+			&b.PromptTokens,
+			&b.CompletionTokens,
+			&b.CostUSD,
+			&b.UnknownCostCalls,
+		); err != nil {
+			return AIUsageSummary{}, err
+		}
+		b.CostUSD = sanitizeCostUSD(b.CostUSD)
+		summary.CallCount += b.CallCount
+		summary.PromptTokens += b.PromptTokens
+		summary.CompletionTokens += b.CompletionTokens
+		summary.CostUSD += b.CostUSD
+		summary.UnknownCostCalls += b.UnknownCostCalls
+		summary.Breakdown = append(summary.Breakdown, b)
+	}
+	if err := rows.Err(); err != nil {
+		return AIUsageSummary{}, err
+	}
+	return summary, nil
+}
+
+// ceilSecondUTC rounds t up to the next whole second in UTC when t has sub-second nanoseconds.
+// Because ai_usage.created_at is stored at whole-second RFC3339 precision, ceiling both bounds
+// keeps half-open [start, end) filtering exact for sub-second timestamps.
+func ceilSecondUTC(t time.Time) time.Time {
+	u := t.UTC()
+	if u.Nanosecond() > 0 {
+		return u.Truncate(time.Second).Add(time.Second)
+	}
+	return u
 }
 
 func maxInt0(v int) int {

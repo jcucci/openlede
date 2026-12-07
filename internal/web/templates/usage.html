@@ -1,0 +1,91 @@
+{{template "header" .}}
+
+<div class="edition-bar">
+  <div>
+    <strong>{{.MonthHeading}} AI Usage</strong>
+    <span class="muted"> · Calendar month in {{.TimezoneLabel}}</span>
+  </div>
+  <div class="edition-dates">
+    {{if .PrevMonthURL}}
+      <a class="pill" href="{{.PrevMonthURL}}">&larr; {{.PrevMonthLabel}}</a>
+    {{end}}
+    {{if not .IsCurrentMonth}}
+      <a class="pill active" href="/usage">Current Month</a>
+    {{end}}
+    {{if .NextMonthURL}}
+      <a class="pill" href="{{.NextMonthURL}}">{{.NextMonthLabel}} &rarr;</a>
+    {{end}}
+  </div>
+</div>
+
+{{if .HasUsage}}
+<section class="card">
+  <h2 class="topic-heading">Monthly Summary</h2>
+  <div class="usage-stats">
+    <div class="usage-stat">
+      <div class="usage-stat-label">Estimated Spend</div>
+      <div class="usage-stat-value">{{.TotalSpendLabel}}</div>
+    </div>
+    <div class="usage-stat">
+      <div class="usage-stat-label">AI Calls</div>
+      <div class="usage-stat-value">{{.TotalCalls}}</div>
+    </div>
+    <div class="usage-stat">
+      <div class="usage-stat-label">Input Tokens</div>
+      <div class="usage-stat-value">{{.PromptTokens}}</div>
+    </div>
+    <div class="usage-stat">
+      <div class="usage-stat-label">Output Tokens</div>
+      <div class="usage-stat-value">{{.CompletionTokens}}</div>
+    </div>
+    <div class="usage-stat">
+      <div class="usage-stat-label">Total Tokens</div>
+      <div class="usage-stat-value">{{.TotalTokens}}</div>
+    </div>
+  </div>
+  {{if gt .UnknownCostCalls 0}}
+  <p class="usage-note">
+    {{.UnknownCallsText}} lacked pricing or token usage data and could not be priced. Configure <code>summarizer.pricing</code> in <code>config.yaml</code> to estimate costs for custom models.
+  </p>
+  {{end}}
+</section>
+
+<section class="card">
+  <h2 class="topic-heading">Breakdown by Operation &amp; Model</h2>
+  <div class="table-wrap">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th>Operation</th>
+          <th>Provider / Model</th>
+          <th class="usage-num">Calls</th>
+          <th class="usage-num">Input Tokens</th>
+          <th class="usage-num">Output Tokens</th>
+          <th class="usage-num">Total Tokens</th>
+          <th class="usage-num">Est. Spend</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Breakdown}}
+        <tr>
+          <td>{{.Operation}}</td>
+          <td><code>{{.ProviderModel}}</code></td>
+          <td class="usage-num">{{.Calls}}</td>
+          <td class="usage-num">{{.PromptTokens}}</td>
+          <td class="usage-num">{{.CompletionTokens}}</td>
+          <td class="usage-num">{{.TotalTokens}}</td>
+          <td class="usage-num">{{.CostLabel}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</section>
+{{else}}
+<div class="empty">
+  <h2>No AI Usage Recorded for {{.MonthHeading}}</h2>
+  <p>No cloud or local LLM calls were logged in this calendar month. Cached summary reuse and extractive summarization do not incur AI calls.</p>
+</div>
+{{end}}
+
+{{template "footer" .}}
