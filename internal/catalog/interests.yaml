@@ -1,0 +1,1114 @@
+# Curated hierarchical interest taxonomy for OpenLede onboarding and interest browsing.
+# Structure mirrors OpenLede's General -> Specific scoring tree (up to 3 levels deep).
+# Deeper nodes carry higher default weights so specific topics naturally outrank broad categories.
+interests:
+  - name: "World News"
+    description: "International affairs, diplomacy, and major regional headlines"
+    keywords: ["international", "diplomacy", "foreign policy", "united nations", "summit", "treaty"]
+    weight: 1.0
+    children:
+      - name: "Geopolitics & Diplomacy"
+        description: "Alliances, trade disputes, sanctions, and security policy"
+        keywords: ["geopolitics", "nato", "sanctions", "trade war", "foreign minister", "diplomatic", "security council"]
+        weight: 1.4
+      - name: "Elections & Politics"
+        description: "National elections, parliaments, polling, and government policy"
+        keywords: ["election", "ballot", "coalition government", "parliament", "referendum", "polling", "campaign"]
+        weight: 1.4
+      - name: "Defense & Conflict"
+        description: "Military affairs, peace talks, security treaties, and crisis reporting"
+        keywords: ["defense policy", "ceasefire", "peacekeeping", "military", "arms control", "security alliance"]
+        weight: 1.4
+      - name: "Europe"
+        description: "European Union policy, UK, and continental affairs"
+        keywords: ["european union", "brussels", "european parliament", "uk government", "westminster", "eurozone"]
+        weight: 1.4
+        children:
+          - name: "United Kingdom"
+            description: "UK politics, Westminster, economy, and national news"
+            keywords: ["united kingdom", "westminster", "downing street", "bank of england", "nhs", "scotland", "wales"]
+            weight: 1.8
+          - name: "European Union"
+            description: "EU institutions, European Commission, directives, and eurozone"
+            keywords: ["european commission", "european union", "brussels", "eurozone", "schengen", "european council"]
+            weight: 1.8
+      - name: "Asia-Pacific"
+        description: "Indo-Pacific affairs, East Asia, and Oceania"
+        keywords: ["indo-pacific", "asean", "east asia", "pacific islands", "japan", "south korea", "taiwan"]
+        weight: 1.4
+        children:
+          - name: "New Zealand"
+            description: "Aotearoa New Zealand national news, politics, and economy"
+            keywords: ["new zealand", "aotearoa", "wellington", "auckland", "beehive", "rnz"]
+            weight: 1.8
+          - name: "Australia"
+            description: "Australian federal politics, economy, and regional news"
+            keywords: ["australia", "canberra", "sydney", "melbourne", "asx", "abc australia"]
+            weight: 1.8
+      - name: "Americas"
+        description: "North and South American politics and regional developments"
+        keywords: ["united states", "canada", "ottawa", "latin america", "congress", "white house"]
+        weight: 1.4
+        children:
+          - name: "United States"
+            description: "U.S. federal politics, Congress, Supreme Court, and national news"
+            keywords: ["united states", "white house", "u.s. congress", "u.s. senate", "capitol hill", "federal government"]
+            weight: 1.8
+          - name: "Canada"
+            description: "Canadian federal politics, provinces, economy, and national news"
+            keywords: ["canada", "ottawa", "parliament hill", "bank of canada", "toronto", "vancouver", "montreal"]
+            weight: 1.8
+      - name: "Middle East & Africa"
+        description: "Regional politics, energy corridors, and development"
+        keywords: ["middle east", "african union", "red sea", "gulf states", "ceasefire", "mediterranean"]
+        weight: 1.4
+
+  - name: "Technology"
+    description: "Software, computing, open source, and digital infrastructure"
+    keywords: ["technology", "open source", "software", "computing", "internet", "startup"]
+    weight: 1.0
+    children:
+      - name: "AI & ML"
+        description: "Artificial intelligence research, models, and real-world applications"
+        keywords: ["artificial intelligence", "machine learning", "llm", "large language model", "neural network", "generative ai", "foundation model"]
+        weight: 1.5
+        children:
+          - name: "Local & Open-Weight LLMs"
+            description: "Self-hosted inference, Ollama, llama.cpp, and open-weight models"
+            keywords: ["ollama", "llama.cpp", "open weights", "gguf", "vllm", "local llm", "quantization", "hugging face"]
+            weight: 1.9
+      - name: "Linux & Self-Hosting"
+        description: "Linux desktop, kernel releases, homelab tools, and self-hosted apps"
+        keywords: ["linux", "kernel", "wayland", "hyprland", "docker", "arch linux", "debian", "fedora", "self-hosted"]
+        weight: 1.6
+        children:
+          - name: "Homelab & Containers"
+            description: "Home servers, Docker Compose, Kubernetes, NAS, and networking"
+            keywords: ["homelab", "proxmox", "docker compose", "podman", "kubernetes", "wireguard", "tailscale", "reverse proxy"]
+            weight: 1.9
+      - name: "Cybersecurity"
+        description: "Vulnerabilities, zero-days, encryption, and digital privacy"
+        keywords: ["cybersecurity", "vulnerability", "cve", "zero-day", "ransomware", "encryption", "infosec", "data breach"]
+        weight: 1.5
+      - name: "Programming"
+        description: "Languages, compilers, developer tooling, and engineering practices"
+        keywords: ["programming", "software engineering", "compiler", "git", "database", "api", "developer tools"]
+        weight: 1.5
+        children:
+          - name: "C# & .NET"
+            slug: "csharp-dotnet"
+            description: "C#, .NET runtime, ASP.NET Core, Blazor, and ecosystem libraries"
+            keywords: ["c#", "csharp", ".net", "dotnet", "asp.net", "blazor", "entity framework", "nuget", "roslyn"]
+            weight: 1.9
+          - name: "Rust"
+            description: "Rust language, Cargo ecosystem, async runtime, and memory-safe systems"
+            keywords: ["rust", "rustlang", "cargo", "crates.io", "tokio", "rustc", "borrow checker"]
+            exclude: ["rust belt", "rust game", "iron rust", "corrosion", "rusting"]
+            weight: 1.9
+          - name: "Go & Systems"
+            description: "Go, C++, Zig, databases, and low-level systems programming"
+            keywords: ["golang", "c++", "zig", "systems programming", "postgres", "sqlite", "webassembly"]
+            weight: 1.9
+          - name: "Python"
+            description: "Python language, CPython, packaging, FastAPI, and scientific tooling"
+            keywords: ["python", "cpython", "pytest", "fastapi", "django", "pypi", "uv python"]
+            exclude: ["burmese python", "monty python", "snake"]
+            weight: 1.9
+          - name: "TypeScript & JavaScript"
+            description: "TypeScript, modern JavaScript, Node.js, Deno, Bun, and TC39"
+            keywords: ["typescript", "javascript", "ecmascript", "node.js", "deno", "bun", "tc39"]
+            weight: 1.9
+          - name: "Web & Frontend"
+            description: "HTML, CSS, web standards, browser engines, accessibility, and performance"
+            keywords: ["web development", "html", "css", "web standards", "browser engine", "accessibility", "frontend", "web performance", "tailwind"]
+            weight: 1.8
+          - name: "Frontend Frameworks"
+            description: "React, Next.js, Vue, Svelte, Angular, Astro, and build tooling"
+            keywords: ["react", "next.js", "vue.js", "svelte", "angular", "astro", "vite", "solidjs"]
+            weight: 1.8
+          - name: "Web APIs & Backend"
+            description: "REST, GraphQL, gRPC, HTMX, WebSockets, auth, and server architecture"
+            keywords: ["rest api", "graphql", "grpc", "htmx", "websockets", "openapi", "oauth", "backend development"]
+            weight: 1.8
+          - name: "Mobile Development"
+            description: "iOS, Swift, Android, Kotlin, React Native, and Flutter development"
+            keywords: ["swiftui", "kotlin", "android development", "ios development", "react native", "flutter", "xcode"]
+            weight: 1.8
+      - name: "Cloud & DevOps"
+        description: "Cloud infrastructure, CI/CD, Terraform, observability, and SRE"
+        keywords: ["devops", "aws", "azure", "google cloud", "terraform", "ci/cd", "opentelemetry", "site reliability"]
+        weight: 1.5
+      - name: "Data & Databases"
+        description: "Relational databases, analytics engines, SQL, and data engineering"
+        keywords: ["postgresql", "sqlite", "duckdb", "clickhouse", "data engineering", "sql", "apache iceberg", "vector database"]
+        weight: 1.5
+      - name: "Hardware & Chips"
+        description: "CPUs, GPUs, RISC-V, semiconductors, and silicon engineering"
+        keywords: ["semiconductor", "chipmaker", "gpu", "risc-v", "arm processor", "tsmc", "silicon"]
+        weight: 1.5
+      - name: "Consumer Tech & Gadgets"
+        description: "Smartphones, laptops, wearables, audio gear, and consumer electronics"
+        keywords: ["smartphone", "laptop", "wearables", "headphones", "smartwatch", "consumer electronics", "e-ink"]
+        weight: 1.4
+
+  - name: "Finance & Economy"
+    description: "Global economy, markets, monetary policy, and personal wealth"
+    keywords: ["economy", "financial", "inflation", "gdp", "central bank", "fiscal policy"]
+    weight: 1.0
+    children:
+      - name: "Markets"
+        description: "Equities, bonds, commodities, and corporate earnings"
+        keywords: ["stock market", "equities", "bond yield", "s&p 500", "earnings", "index fund", "commodities"]
+        weight: 1.5
+      - name: "Macroeconomics"
+        description: "Interest rates, inflation, employment, and central bank decisions"
+        keywords: ["interest rate", "federal reserve", "ecb", "inflation", "recession", "unemployment", "monetary policy"]
+        weight: 1.5
+      - name: "Business & Startups"
+        description: "Company strategy, venture capital, acquisitions, and supply chains"
+        keywords: ["venture capital", "startup funding", "acquisition", "merger", "supply chain", "ipo", "quarterly earnings"]
+        weight: 1.4
+      - name: "Personal Finance"
+        description: "Savings, retirement planning, taxes, and consumer budgeting"
+        keywords: ["personal finance", "retirement", "index investing", "tax bracket", "savings rate", "consumer debt"]
+        weight: 1.5
+      - name: "Housing"
+        description: "Real estate markets, mortgage rates, rent, and housing supply"
+        keywords: ["housing market", "mortgage rate", "home prices", "real estate", "zoning", "rental market", "affordable housing"]
+        weight: 1.5
+      - name: "Careers & Workplace"
+        description: "Job markets, remote work, leadership, unions, and workplace trends"
+        keywords: ["remote work", "job market", "labor union", "workplace", "hiring trends", "career", "layoffs"]
+        weight: 1.4
+
+  - name: "Science"
+    description: "Research breakthroughs across space, earth, life, and physical sciences"
+    keywords: ["science", "scientific study", "researchers", "peer-reviewed", "laboratory", "discovery"]
+    weight: 1.0
+    children:
+      - name: "Space"
+        description: "Spaceflight, astronomy, telescopes, and planetary exploration"
+        keywords: ["astronomy", "nasa", "esa", "rocket launch", "exoplanet", "james webb", "orbit", "spacecraft"]
+        exclude: ["office space", "parking space", "living space"]
+        weight: 1.5
+      - name: "Climate & Energy"
+        description: "Climate science, emissions, nuclear, and energy transition"
+        keywords: ["climate change", "emissions", "carbon capture", "solar power", "wind energy", "nuclear fusion", "energy transition"]
+        weight: 1.5
+        children:
+          - name: "Clean Energy & Grid"
+            description: "Grid-scale batteries, geothermal, heat pumps, and transmission"
+            keywords: ["grid storage", "battery storage", "geothermal", "heat pump", "microgrid", "photovoltaic", "offshore wind"]
+            weight: 1.9
+      - name: "Environment & Weather"
+        description: "Conservation, oceans, wildlife ecosystems, and extreme weather"
+        keywords: ["conservation", "wildlife", "oceanography", "meteorology", "extreme weather", "biodiversity", "reforestation"]
+        weight: 1.5
+      - name: "Health & Medicine"
+        description: "Clinical trials, public health, biomedical research, and epidemiology"
+        keywords: ["public health", "clinical trial", "vaccine", "medical research", "epidemiology", "fda", "biotech"]
+        weight: 1.5
+        children:
+          - name: "Nutrition & Longevity"
+            description: "Evidence-based nutrition, sleep science, and healthy aging"
+            keywords: ["nutrition study", "longevity", "sleep science", "metabolic health", "microbiome", "preventive medicine"]
+            weight: 1.8
+          - name: "Mental Health & Neuroscience"
+            description: "Brain science, psychology research, and mental health policy"
+            keywords: ["neuroscience", "mental health", "psychology study", "cognitive science", "therapy", "alzheimer"]
+            weight: 1.8
+      - name: "Physics & Biology"
+        description: "Fundamental physics, quantum science, genetics, and ecology"
+        keywords: ["quantum physics", "particle physics", "cern", "crispr", "genomics", "molecular biology", "ecology"]
+        weight: 1.5
+      - name: "History & Archaeology"
+        description: "Archaeological digs, paleontology, and historical scholarship"
+        keywords: ["archaeology", "ancient history", "paleontology", "fossil discovery", "historians", "excavation"]
+        weight: 1.4
+
+  - name: "Sports"
+    description: "Major championships, international fixtures, and tournaments"
+    keywords: ["world cup", "championship", "test match", "tournament", "playoffs", "olympics"]
+    weight: 1.0
+    children:
+      - name: "Rugby"
+        description: "International and club rugby union competitions"
+        keywords: ["rugby", "rugby union", "six nations", "super rugby", "rugby championship", "world rugby"]
+        exclude: ["rugby league", "nrl", "super league"]
+        weight: 1.4
+        children:
+          - name: "NZ All Blacks"
+            description: "New Zealand All Blacks test matches, squad news, and rivalries"
+            keywords: ["all blacks", "new zealand rugby", "all blacks rugby", "eden park", "bledisloe", "super rugby pacific"]
+            exclude: ["rugby league", "nrl"]
+            weight: 2.0
+          - name: "Six Nations"
+            description: "Northern Hemisphere international rugby and Champions Cup"
+            keywords: ["six nations", "twickenham", "aviva stadium", "stade de france", "murrayfield", "british and irish lions"]
+            exclude: ["rugby league", "nrl"]
+            weight: 1.8
+      - name: "Football"
+        description: "Association football (soccer) leagues, cups, and international tournaments"
+        keywords: ["football", "soccer", "fifa", "uefa", "premier league", "champions league", "transfer window"]
+        exclude: ["nfl", "american football", "super bowl", "quarterback"]
+        weight: 1.4
+        children:
+          - name: "Premier League"
+            description: "English Premier League clubs, fixtures, and standings"
+            keywords: ["premier league", "epl", "fa cup", "anfield", "old trafford", "emirates stadium"]
+            exclude: ["nfl", "american football"]
+            weight: 1.8
+          - name: "Champions League"
+            description: "UEFA Champions League and European club football"
+            keywords: ["champions league", "ucl", "europa league", "uefa", "knockout stage"]
+            exclude: ["nfl", "american football"]
+            weight: 1.8
+      - name: "MLS"
+        description: "Major League Soccer matches, transfers, and MLS Cup Playoffs"
+        keywords: ["mls", "major league soccer", "mls cup", "supporters shield", "leagues cup", "concacaf"]
+        exclude: ["nfl", "american football", "real estate mls"]
+        weight: 1.4
+        children:
+          - name: "Atlanta United"
+            description: "Atlanta United FC MLS matches, transfers, and club news"
+            keywords: ["atlanta united", "atlutd", "five stripes", "atlanta united fc"]
+            weight: 1.9
+          - name: "Austin FC"
+            description: "Austin FC MLS matches, transfers, and Q2 Stadium news"
+            keywords: ["austin fc", "q2 stadium", "verde and black", "austin mls"]
+            weight: 1.9
+          - name: "CF Montréal"
+            description: "CF Montréal MLS matches, transfers, and Stade Saputo news"
+            keywords: ["cf montreal", "cf montréal", "stade saputo", "montreal mls"]
+            weight: 1.9
+          - name: "Charlotte FC"
+            description: "Charlotte FC MLS matches, transfers, and club news"
+            keywords: ["charlotte fc", "charlotte mls", "the crown mls"]
+            weight: 1.9
+          - name: "Chicago Fire FC"
+            description: "Chicago Fire FC MLS matches, transfers, and club news"
+            keywords: ["chicago fire fc", "chicago fire mls", "cf97"]
+            exclude: ["chicago fire tv", "nbc chicago fire"]
+            weight: 1.9
+          - name: "Colorado Rapids"
+            description: "Colorado Rapids MLS matches, transfers, and club news"
+            keywords: ["colorado rapids", "rapids mls", "dick's sporting goods park"]
+            weight: 1.9
+          - name: "Columbus Crew"
+            description: "Columbus Crew MLS matches, transfers, and Lower.com Field news"
+            keywords: ["columbus crew", "lower.com field", "crew mls"]
+            weight: 1.9
+          - name: "D.C. United"
+            description: "D.C. United MLS matches, transfers, and Audi Field news"
+            keywords: ["d.c. united", "dc united", "audi field", "black-and-red"]
+            weight: 1.9
+          - name: "FC Cincinnati"
+            description: "FC Cincinnati MLS matches, transfers, and TQL Stadium news"
+            keywords: ["fc cincinnati", "tql stadium", "fcc mls"]
+            weight: 1.9
+          - name: "FC Dallas"
+            description: "FC Dallas MLS matches, transfers, and Toyota Stadium news"
+            keywords: ["fc dallas", "toyota stadium frisco", "dallas mls"]
+            weight: 1.9
+          - name: "Houston Dynamo FC"
+            description: "Houston Dynamo FC MLS matches, transfers, and Shell Energy Stadium news"
+            keywords: ["houston dynamo", "shell energy stadium", "dynamo mls"]
+            weight: 1.9
+          - name: "Inter Miami CF"
+            description: "Inter Miami CF MLS matches, transfers, and club news"
+            keywords: ["inter miami", "inter miami cf", "chase stadium miami", "miami mls"]
+            weight: 1.9
+          - name: "LA Galaxy"
+            description: "LA Galaxy MLS matches, transfers, and Dignity Health Sports Park news"
+            keywords: ["la galaxy", "los angeles galaxy", "dignity health sports park"]
+            weight: 1.9
+          - name: "Los Angeles FC"
+            description: "LAFC MLS matches, transfers, and BMO Stadium news"
+            keywords: ["lafc", "los angeles fc", "bmo stadium", "black and gold lafc"]
+            weight: 1.9
+          - name: "Minnesota United FC"
+            description: "Minnesota United FC MLS matches, transfers, and Allianz Field news"
+            keywords: ["minnesota united", "allianz field", "mnufc", "the loons mls"]
+            weight: 1.9
+          - name: "Nashville SC"
+            description: "Nashville SC MLS matches, transfers, and Geodis Park news"
+            keywords: ["nashville sc", "geodis park", "nashville mls"]
+            weight: 1.9
+          - name: "New England Revolution"
+            description: "New England Revolution MLS matches, transfers, and club news"
+            keywords: ["new england revolution", "nerevs", "revolution mls"]
+            weight: 1.9
+          - name: "New York City FC"
+            description: "NYCFC MLS matches, transfers, and club news"
+            keywords: ["nycfc", "new york city fc", "pigeons mls"]
+            weight: 1.9
+          - name: "New York Red Bulls"
+            description: "New York Red Bulls MLS matches, transfers, and club news"
+            keywords: ["new york red bulls", "nyrb", "red bull arena", "red bull new york"]
+            weight: 1.9
+          - name: "Orlando City SC"
+            description: "Orlando City SC MLS matches, transfers, and Inter&Co Stadium news"
+            keywords: ["orlando city", "orlando city sc", "inter&co stadium", "ocsc"]
+            weight: 1.9
+          - name: "Philadelphia Union"
+            description: "Philadelphia Union MLS matches, transfers, and Subaru Park news"
+            keywords: ["philadelphia union", "subaru park", "doop", "union mls"]
+            weight: 1.9
+          - name: "Portland Timbers"
+            description: "Portland Timbers MLS matches, transfers, and Providence Park news"
+            keywords: ["portland timbers", "providence park", "timbers army", "rctid"]
+            weight: 1.9
+          - name: "Real Salt Lake"
+            description: "Real Salt Lake MLS matches, transfers, and America First Field news"
+            keywords: ["real salt lake", "rsl mls", "america first field"]
+            weight: 1.9
+          - name: "San Diego FC"
+            description: "San Diego FC MLS matches, transfers, and Snapdragon Stadium news"
+            keywords: ["san diego fc", "sdfc", "snapdragon stadium mls", "san diego mls"]
+            weight: 1.9
+          - name: "San Jose Earthquakes"
+            description: "San Jose Earthquakes MLS matches, transfers, and PayPal Park news"
+            keywords: ["san jose earthquakes", "sj earthquakes", "paypal park", "quakes mls"]
+            weight: 1.9
+          - name: "Seattle Sounders FC"
+            description: "Seattle Sounders FC MLS matches, transfers, and club news"
+            keywords: ["seattle sounders", "sounders fc", "sounders mls"]
+            weight: 1.9
+          - name: "Sporting Kansas City"
+            description: "Sporting Kansas City MLS matches, transfers, and Children's Mercy Park news"
+            keywords: ["sporting kansas city", "sporting kc", "children's mercy park", "skc mls"]
+            weight: 1.9
+          - name: "St. Louis CITY SC"
+            description: "St. Louis CITY SC MLS matches, transfers, and Energizer Park news"
+            keywords: ["st. louis city sc", "stl city sc", "energizer park", "citypark st louis"]
+            weight: 1.9
+          - name: "Toronto FC"
+            description: "Toronto FC MLS matches, transfers, and BMO Field news"
+            keywords: ["toronto fc", "bmo field", "tfc mls"]
+            weight: 1.9
+          - name: "Vancouver Whitecaps FC"
+            description: "Vancouver Whitecaps FC MLS matches, transfers, and BC Place news"
+            keywords: ["vancouver whitecaps", "whitecaps fc", "vwfc"]
+            weight: 1.9
+      - name: "Formula 1"
+        description: "Grand Prix weekends, constructors, drivers, and motorsport engineering"
+        keywords: ["formula 1", "formula one", "f1", "grand prix", "fia", "qualifying", "paddock", "constructors championship"]
+        weight: 1.5
+        children:
+          - name: "Alpine"
+            description: "BWT Alpine Formula One Team news, drivers, and Enstone updates"
+            keywords: ["alpine f1", "bwt alpine", "enstone", "alpine formula 1"]
+            weight: 1.9
+          - name: "Aston Martin"
+            description: "Aston Martin Aramco Formula One Team news and Silverstone updates"
+            keywords: ["aston martin f1", "aston martin aramco", "aston martin formula 1", "silverstone f1"]
+            weight: 1.9
+          - name: "Audi"
+            description: "Audi Formula 1 factory team, power unit, and Hinwil updates"
+            keywords: ["audi f1", "audi formula 1", "sauber f1", "hinwil"]
+            weight: 1.9
+          - name: "Cadillac"
+            description: "Cadillac Formula 1 team entry, drivers, and GM motorsport news"
+            keywords: ["cadillac f1", "cadillac formula 1", "andretti cadillac", "cadillac racing f1"]
+            weight: 1.9
+          - name: "Ferrari"
+            description: "Scuderia Ferrari F1 race weekends, strategy, and Maranello news"
+            keywords: ["scuderia ferrari", "ferrari f1", "maranello", "ferrari formula 1"]
+            weight: 1.9
+          - name: "Haas"
+            description: "Haas F1 Team race results, drivers, and team news"
+            keywords: ["haas f1", "moneygram haas", "haas formula 1", "haas racing"]
+            weight: 1.9
+          - name: "McLaren"
+            description: "McLaren Formula 1 Team news, drivers, and Woking engineering"
+            keywords: ["mclaren f1", "mclaren racing", "mclaren formula 1", "woking f1"]
+            weight: 1.9
+          - name: "Mercedes"
+            description: "Mercedes-AMG Petronas Formula One Team and Brackley news"
+            keywords: ["mercedes f1", "mercedes-amg petronas", "silver arrows f1", "brackley f1"]
+            weight: 1.9
+          - name: "Racing Bulls"
+            description: "Visa Cash App Racing Bulls F1 team and Faenza news"
+            keywords: ["racing bulls", "vcarb", "rb f1", "faenza f1"]
+            weight: 1.9
+          - name: "Red Bull Racing"
+            description: "Oracle Red Bull Racing F1 news, strategy, and Milton Keynes updates"
+            keywords: ["red bull racing", "oracle red bull", "red bull f1", "milton keynes f1"]
+            weight: 1.9
+          - name: "Williams"
+            description: "Williams Racing F1 team, drivers, and Grove factory updates"
+            keywords: ["williams racing", "williams f1", "williams formula 1", "grove f1"]
+            weight: 1.9
+      - name: "NFL"
+        description: "National Football League games, drafts, trades, and Super Bowl"
+        keywords: ["nfl", "american football", "super bowl", "quarterback", "touchdown", "nfl draft", "nfl playoffs"]
+        exclude: ["premier league", "champions league", "fifa", "soccer"]
+        weight: 1.4
+        children:
+          - name: "Arizona Cardinals"
+            description: "Arizona Cardinals NFL games, roster moves, and NFC West news"
+            keywords: ["arizona cardinals", "az cardinals", "state farm stadium", "cardinals nfl"]
+            weight: 1.9
+          - name: "Atlanta Falcons"
+            description: "Atlanta Falcons NFL games, roster moves, and NFC South news"
+            keywords: ["atlanta falcons", "falcons nfl", "mercedes-benz stadium falcons"]
+            weight: 1.9
+          - name: "Baltimore Ravens"
+            description: "Baltimore Ravens NFL games, roster moves, and AFC North news"
+            keywords: ["baltimore ravens", "ravens nfl", "m&t bank stadium"]
+            weight: 1.9
+          - name: "Buffalo Bills"
+            description: "Buffalo Bills NFL games, roster moves, and AFC East news"
+            keywords: ["buffalo bills", "bills mafia", "highmark stadium", "bills nfl"]
+            weight: 1.9
+          - name: "Carolina Panthers"
+            description: "Carolina Panthers NFL games, roster moves, and NFC South news"
+            keywords: ["carolina panthers", "panthers nfl", "bank of america stadium"]
+            exclude: ["florida panthers", "nhl"]
+            weight: 1.9
+          - name: "Chicago Bears"
+            description: "Chicago Bears NFL games, roster moves, and NFC North news"
+            keywords: ["chicago bears", "soldier field", "bears nfl", "da bears"]
+            weight: 1.9
+          - name: "Cincinnati Bengals"
+            description: "Cincinnati Bengals NFL games, roster moves, and AFC North news"
+            keywords: ["cincinnati bengals", "bengals nfl", "paycor stadium", "who dey"]
+            weight: 1.9
+          - name: "Cleveland Browns"
+            description: "Cleveland Browns NFL games, roster moves, and AFC North news"
+            keywords: ["cleveland browns", "browns nfl", "dawg pound"]
+            weight: 1.9
+          - name: "Dallas Cowboys"
+            description: "Dallas Cowboys NFL games, roster moves, and NFC East news"
+            keywords: ["dallas cowboys", "cowboys nfl", "at&t stadium cowboys"]
+            weight: 1.9
+          - name: "Denver Broncos"
+            description: "Denver Broncos NFL games, roster moves, and AFC West news"
+            keywords: ["denver broncos", "broncos nfl", "mile high broncos"]
+            weight: 1.9
+          - name: "Detroit Lions"
+            description: "Detroit Lions NFL games, roster moves, and NFC North news"
+            keywords: ["detroit lions", "ford field", "lions nfl"]
+            weight: 1.9
+          - name: "Green Bay Packers"
+            description: "Green Bay Packers NFL games, roster moves, and NFC North news"
+            keywords: ["green bay packers", "lambeau field", "packers nfl"]
+            weight: 1.9
+          - name: "Houston Texans"
+            description: "Houston Texans NFL games, roster moves, and AFC South news"
+            keywords: ["houston texans", "nrg stadium", "texans nfl"]
+            weight: 1.9
+          - name: "Indianapolis Colts"
+            description: "Indianapolis Colts NFL games, roster moves, and AFC South news"
+            keywords: ["indianapolis colts", "lucas oil stadium", "colts nfl"]
+            weight: 1.9
+          - name: "Jacksonville Jaguars"
+            description: "Jacksonville Jaguars NFL games, roster moves, and AFC South news"
+            keywords: ["jacksonville jaguars", "everbank stadium", "jaguars nfl"]
+            weight: 1.9
+          - name: "Kansas City Chiefs"
+            description: "Kansas City Chiefs NFL games, roster moves, and AFC West news"
+            keywords: ["kansas city chiefs", "arrowhead stadium", "chiefs nfl"]
+            weight: 1.9
+          - name: "Las Vegas Raiders"
+            description: "Las Vegas Raiders NFL games, roster moves, and AFC West news"
+            keywords: ["las vegas raiders", "allegiant stadium", "raiders nfl"]
+            weight: 1.9
+          - name: "Los Angeles Chargers"
+            description: "Los Angeles Chargers NFL games, roster moves, and AFC West news"
+            keywords: ["los angeles chargers", "la chargers", "chargers nfl"]
+            weight: 1.9
+          - name: "Los Angeles Rams"
+            description: "Los Angeles Rams NFL games, roster moves, and NFC West news"
+            keywords: ["los angeles rams", "la rams", "rams nfl"]
+            weight: 1.9
+          - name: "Miami Dolphins"
+            description: "Miami Dolphins NFL games, roster moves, and AFC East news"
+            keywords: ["miami dolphins", "hard rock stadium", "dolphins nfl"]
+            weight: 1.9
+          - name: "Minnesota Vikings"
+            description: "Minnesota Vikings NFL games, roster moves, and NFC North news"
+            keywords: ["minnesota vikings", "u.s. bank stadium", "vikings nfl", "skol vikings"]
+            weight: 1.9
+          - name: "New England Patriots"
+            description: "New England Patriots NFL games, roster moves, and AFC East news"
+            keywords: ["new england patriots", "gillette stadium", "patriots nfl"]
+            weight: 1.9
+          - name: "New Orleans Saints"
+            description: "New Orleans Saints NFL games, roster moves, and NFC South news"
+            keywords: ["new orleans saints", "caesars superdome", "saints nfl", "who dat"]
+            weight: 1.9
+          - name: "New York Giants"
+            description: "New York Giants NFL games, roster moves, and NFC East news"
+            keywords: ["new york giants", "ny giants", "giants nfl", "big blue giants"]
+            exclude: ["san francisco giants", "mlb"]
+            weight: 1.9
+          - name: "New York Jets"
+            description: "New York Jets NFL games, roster moves, and AFC East news"
+            keywords: ["new york jets", "ny jets", "jets nfl", "gang green"]
+            exclude: ["winnipeg jets", "nhl"]
+            weight: 1.9
+          - name: "Philadelphia Eagles"
+            description: "Philadelphia Eagles NFL games, roster moves, and NFC East news"
+            keywords: ["philadelphia eagles", "lincoln financial field", "eagles nfl", "fly eagles fly"]
+            weight: 1.9
+          - name: "Pittsburgh Steelers"
+            description: "Pittsburgh Steelers NFL games, roster moves, and AFC North news"
+            keywords: ["pittsburgh steelers", "acrisure stadium", "steelers nfl"]
+            weight: 1.9
+          - name: "San Francisco 49ers"
+            description: "San Francisco 49ers NFL games, roster moves, and NFC West news"
+            keywords: ["san francisco 49ers", "sf 49ers", "49ers", "levi's stadium"]
+            weight: 1.9
+          - name: "Seattle Seahawks"
+            description: "Seattle Seahawks NFL games, roster moves, and NFC West news"
+            keywords: ["seattle seahawks", "lumen field", "seahawks nfl"]
+            weight: 1.9
+          - name: "Tampa Bay Buccaneers"
+            description: "Tampa Bay Buccaneers NFL games, roster moves, and NFC South news"
+            keywords: ["tampa bay buccaneers", "raymond james stadium", "buccaneers nfl", "bucs nfl"]
+            weight: 1.9
+          - name: "Tennessee Titans"
+            description: "Tennessee Titans NFL games, roster moves, and AFC South news"
+            keywords: ["tennessee titans", "nissan stadium", "titans nfl"]
+            weight: 1.9
+          - name: "Washington Commanders"
+            description: "Washington Commanders NFL games, roster moves, and NFC East news"
+            keywords: ["washington commanders", "northwest stadium", "commanders nfl"]
+            weight: 1.9
+      - name: "Baseball"
+        description: "Major League Baseball games, pennant races, and World Series"
+        keywords: ["baseball", "mlb", "world series", "home run", "spring training", "mlb draft", "postseason baseball"]
+        weight: 1.4
+        children:
+          - name: "Arizona Diamondbacks"
+            description: "Arizona Diamondbacks MLB games, trades, and NL West news"
+            keywords: ["arizona diamondbacks", "d-backs", "chase field", "diamondbacks mlb"]
+            weight: 1.9
+          - name: "Athletics"
+            description: "Athletics MLB games, roster news, and AL West updates"
+            keywords: ["athletics baseball", "oakland athletics", "sacramento athletics", "las vegas athletics", "a's baseball"]
+            weight: 1.9
+          - name: "Atlanta Braves"
+            description: "Atlanta Braves MLB games, trades, and NL East news"
+            keywords: ["atlanta braves", "truist park", "braves mlb"]
+            weight: 1.9
+          - name: "Baltimore Orioles"
+            description: "Baltimore Orioles MLB games, prospects, and AL East news"
+            keywords: ["baltimore orioles", "camden yards", "orioles mlb"]
+            weight: 1.9
+          - name: "Boston Red Sox"
+            description: "Boston Red Sox MLB games, trades, and AL East news"
+            keywords: ["boston red sox", "fenway park", "red sox"]
+            weight: 1.9
+          - name: "Chicago Cubs"
+            description: "Chicago Cubs MLB games, trades, and NL Central news"
+            keywords: ["chicago cubs", "wrigley field", "cubs mlb"]
+            weight: 1.9
+          - name: "Chicago White Sox"
+            description: "Chicago White Sox MLB games, prospects, and AL Central news"
+            keywords: ["chicago white sox", "white sox", "rate field"]
+            weight: 1.9
+          - name: "Cincinnati Reds"
+            description: "Cincinnati Reds MLB games, trades, and NL Central news"
+            keywords: ["cincinnati reds", "great american ball park", "reds mlb"]
+            weight: 1.9
+          - name: "Cleveland Guardians"
+            description: "Cleveland Guardians MLB games, trades, and AL Central news"
+            keywords: ["cleveland guardians", "progressive field", "guardians mlb"]
+            weight: 1.9
+          - name: "Colorado Rockies"
+            description: "Colorado Rockies MLB games, trades, and NL West news"
+            keywords: ["colorado rockies", "coors field", "rockies mlb"]
+            weight: 1.9
+          - name: "Detroit Tigers"
+            description: "Detroit Tigers MLB games, prospects, and AL Central news"
+            keywords: ["detroit tigers", "comerica park", "tigers mlb"]
+            weight: 1.9
+          - name: "Houston Astros"
+            description: "Houston Astros MLB games, trades, and AL West news"
+            keywords: ["houston astros", "daikin park", "astros mlb"]
+            weight: 1.9
+          - name: "Kansas City Royals"
+            description: "Kansas City Royals MLB games, trades, and AL Central news"
+            keywords: ["kansas city royals", "kauffman stadium", "royals mlb"]
+            weight: 1.9
+          - name: "Los Angeles Angels"
+            description: "Los Angeles Angels MLB games, trades, and AL West news"
+            keywords: ["los angeles angels", "la angels", "angel stadium", "angels mlb"]
+            weight: 1.9
+          - name: "Los Angeles Dodgers"
+            description: "Los Angeles Dodgers MLB games, trades, and NL West news"
+            keywords: ["los angeles dodgers", "la dodgers", "dodger stadium", "dodgers mlb"]
+            weight: 1.9
+          - name: "Miami Marlins"
+            description: "Miami Marlins MLB games, prospects, and NL East news"
+            keywords: ["miami marlins", "loandepot park", "marlins mlb"]
+            weight: 1.9
+          - name: "Milwaukee Brewers"
+            description: "Milwaukee Brewers MLB games, trades, and NL Central news"
+            keywords: ["milwaukee brewers", "american family field", "brewers mlb"]
+            weight: 1.9
+          - name: "Minnesota Twins"
+            description: "Minnesota Twins MLB games, trades, and AL Central news"
+            keywords: ["minnesota twins", "target field", "twins mlb"]
+            weight: 1.9
+          - name: "New York Mets"
+            description: "New York Mets MLB games, trades, and NL East news"
+            keywords: ["new york mets", "ny mets", "citi field", "mets mlb"]
+            weight: 1.9
+          - name: "New York Yankees"
+            description: "New York Yankees MLB games, trades, and AL East news"
+            keywords: ["new york yankees", "ny yankees", "yankee stadium", "bronx bombers"]
+            weight: 1.9
+          - name: "Philadelphia Phillies"
+            description: "Philadelphia Phillies MLB games, trades, and NL East news"
+            keywords: ["philadelphia phillies", "citizens bank park", "phillies mlb"]
+            weight: 1.9
+          - name: "Pittsburgh Pirates"
+            description: "Pittsburgh Pirates MLB games, prospects, and NL Central news"
+            keywords: ["pittsburgh pirates", "pnc park", "pirates mlb"]
+            weight: 1.9
+          - name: "San Diego Padres"
+            description: "San Diego Padres MLB games, trades, and NL West news"
+            keywords: ["san diego padres", "petco park", "padres mlb"]
+            weight: 1.9
+          - name: "San Francisco Giants"
+            description: "San Francisco Giants MLB games, trades, and NL West news"
+            keywords: ["san francisco giants", "sf giants", "oracle park", "giants mlb"]
+            exclude: ["new york giants", "nfl"]
+            weight: 1.9
+          - name: "Seattle Mariners"
+            description: "Seattle Mariners MLB games, trades, and AL West news"
+            keywords: ["seattle mariners", "t-mobile park", "mariners mlb"]
+            weight: 1.9
+          - name: "St. Louis Cardinals"
+            description: "St. Louis Cardinals MLB games, trades, and NL Central news"
+            keywords: ["st. louis cardinals", "stl cardinals", "busch stadium", "cardinals mlb"]
+            exclude: ["arizona cardinals", "nfl"]
+            weight: 1.9
+          - name: "Tampa Bay Rays"
+            description: "Tampa Bay Rays MLB games, trades, and AL East news"
+            keywords: ["tampa bay rays", "rays mlb", "tampa bay baseball"]
+            weight: 1.9
+          - name: "Texas Rangers"
+            description: "Texas Rangers MLB games, trades, and AL West news"
+            keywords: ["texas rangers", "globe life field", "rangers baseball", "rangers mlb"]
+            exclude: ["new york rangers", "nhl"]
+            weight: 1.9
+          - name: "Toronto Blue Jays"
+            description: "Toronto Blue Jays MLB games, trades, and AL East news"
+            keywords: ["toronto blue jays", "rogers centre", "blue jays"]
+            weight: 1.9
+          - name: "Washington Nationals"
+            description: "Washington Nationals MLB games, prospects, and NL East news"
+            keywords: ["washington nationals", "nationals park", "nats mlb"]
+            weight: 1.9
+      - name: "NBA"
+        description: "NBA regular season, trade deadline, draft, and NBA Finals"
+        keywords: ["nba", "nba finals", "nba playoffs", "nba draft", "eastern conference", "western conference"]
+        weight: 1.4
+        children:
+          - name: "Atlanta Hawks"
+            description: "Atlanta Hawks NBA games, trades, and Eastern Conference news"
+            keywords: ["atlanta hawks", "state farm arena", "hawks nba"]
+            weight: 1.9
+          - name: "Boston Celtics"
+            description: "Boston Celtics NBA games, trades, and Eastern Conference news"
+            keywords: ["boston celtics", "td garden celtics", "celtics nba"]
+            weight: 1.9
+          - name: "Brooklyn Nets"
+            description: "Brooklyn Nets NBA games, trades, and Eastern Conference news"
+            keywords: ["brooklyn nets", "barclays center nets", "nets nba"]
+            weight: 1.9
+          - name: "Charlotte Hornets"
+            description: "Charlotte Hornets NBA games, trades, and Eastern Conference news"
+            keywords: ["charlotte hornets", "spectrum center", "hornets nba"]
+            weight: 1.9
+          - name: "Chicago Bulls"
+            description: "Chicago Bulls NBA games, trades, and Eastern Conference news"
+            keywords: ["chicago bulls", "united center bulls", "bulls nba"]
+            weight: 1.9
+          - name: "Cleveland Cavaliers"
+            description: "Cleveland Cavaliers NBA games, trades, and Eastern Conference news"
+            keywords: ["cleveland cavaliers", "cavs nba", "rocket mortgage fieldhouse"]
+            weight: 1.9
+          - name: "Dallas Mavericks"
+            description: "Dallas Mavericks NBA games, trades, and Western Conference news"
+            keywords: ["dallas mavericks", "mavs nba", "american airlines center mavs"]
+            weight: 1.9
+          - name: "Denver Nuggets"
+            description: "Denver Nuggets NBA games, trades, and Western Conference news"
+            keywords: ["denver nuggets", "ball arena nuggets", "nuggets nba"]
+            weight: 1.9
+          - name: "Detroit Pistons"
+            description: "Detroit Pistons NBA games, trades, and Eastern Conference news"
+            keywords: ["detroit pistons", "little caesars arena pistons", "pistons nba"]
+            weight: 1.9
+          - name: "Golden State Warriors"
+            description: "Golden State Warriors NBA games, trades, and Western Conference news"
+            keywords: ["golden state warriors", "chase center", "warriors nba", "dub nation"]
+            weight: 1.9
+          - name: "Houston Rockets"
+            description: "Houston Rockets NBA games, trades, and Western Conference news"
+            keywords: ["houston rockets", "toyota center rockets", "rockets nba"]
+            weight: 1.9
+          - name: "Indiana Pacers"
+            description: "Indiana Pacers NBA games, trades, and Eastern Conference news"
+            keywords: ["indiana pacers", "gainbridge fieldhouse", "pacers nba"]
+            weight: 1.9
+          - name: "LA Clippers"
+            description: "LA Clippers NBA games, trades, and Intuit Dome news"
+            keywords: ["la clippers", "los angeles clippers", "intuit dome", "clippers nba"]
+            weight: 1.9
+          - name: "Los Angeles Lakers"
+            description: "Los Angeles Lakers NBA games, trades, and Western Conference news"
+            keywords: ["los angeles lakers", "la lakers", "lakers nba", "crypto.com arena lakers"]
+            weight: 1.9
+          - name: "Memphis Grizzlies"
+            description: "Memphis Grizzlies NBA games, trades, and Western Conference news"
+            keywords: ["memphis grizzlies", "fedexforum", "grizzlies nba"]
+            weight: 1.9
+          - name: "Miami Heat"
+            description: "Miami Heat NBA games, trades, and Eastern Conference news"
+            keywords: ["miami heat", "kaseya center", "heat nba"]
+            weight: 1.9
+          - name: "Milwaukee Bucks"
+            description: "Milwaukee Bucks NBA games, trades, and Eastern Conference news"
+            keywords: ["milwaukee bucks", "fiserv forum", "bucks nba"]
+            weight: 1.9
+          - name: "Minnesota Timberwolves"
+            description: "Minnesota Timberwolves NBA games, trades, and Western Conference news"
+            keywords: ["minnesota timberwolves", "target center", "timberwolves nba", "wolves nba"]
+            weight: 1.9
+          - name: "New Orleans Pelicans"
+            description: "New Orleans Pelicans NBA games, trades, and Western Conference news"
+            keywords: ["new orleans pelicans", "smoothie king center", "pelicans nba"]
+            weight: 1.9
+          - name: "New York Knicks"
+            description: "New York Knicks NBA games, trades, and Madison Square Garden news"
+            keywords: ["new york knicks", "ny knicks", "knicks nba", "madison square garden knicks"]
+            weight: 1.9
+          - name: "Oklahoma City Thunder"
+            description: "Oklahoma City Thunder NBA games, trades, and Western Conference news"
+            keywords: ["oklahoma city thunder", "okc thunder", "paycom center", "thunder nba"]
+            weight: 1.9
+          - name: "Orlando Magic"
+            description: "Orlando Magic NBA games, trades, and Eastern Conference news"
+            keywords: ["orlando magic", "kia center", "magic nba"]
+            weight: 1.9
+          - name: "Philadelphia 76ers"
+            description: "Philadelphia 76ers NBA games, trades, and Eastern Conference news"
+            keywords: ["philadelphia 76ers", "sixers", "76ers nba"]
+            weight: 1.9
+          - name: "Phoenix Suns"
+            description: "Phoenix Suns NBA games, trades, and Western Conference news"
+            keywords: ["phoenix suns", "footprint center", "suns nba"]
+            weight: 1.9
+          - name: "Portland Trail Blazers"
+            description: "Portland Trail Blazers NBA games, trades, and Western Conference news"
+            keywords: ["portland trail blazers", "moda center", "trail blazers", "blazers nba"]
+            weight: 1.9
+          - name: "Sacramento Kings"
+            description: "Sacramento Kings NBA games, trades, and Golden 1 Center news"
+            keywords: ["sacramento kings", "golden 1 center", "kings nba", "light the beam"]
+            exclude: ["los angeles kings", "nhl"]
+            weight: 1.9
+          - name: "San Antonio Spurs"
+            description: "San Antonio Spurs NBA games, trades, and Western Conference news"
+            keywords: ["san antonio spurs", "frost bank center", "spurs nba"]
+            exclude: ["tottenham hotspur", "premier league"]
+            weight: 1.9
+          - name: "Toronto Raptors"
+            description: "Toronto Raptors NBA games, trades, and Eastern Conference news"
+            keywords: ["toronto raptors", "scotiabank arena raptors", "raptors nba"]
+            weight: 1.9
+          - name: "Utah Jazz"
+            description: "Utah Jazz NBA games, trades, and Western Conference news"
+            keywords: ["utah jazz", "delta center jazz", "jazz nba"]
+            weight: 1.9
+          - name: "Washington Wizards"
+            description: "Washington Wizards NBA games, trades, and Eastern Conference news"
+            keywords: ["washington wizards", "capital one arena wizards", "wizards nba"]
+            weight: 1.9
+      - name: "NHL"
+        description: "National Hockey League games, trades, draft, and Stanley Cup Playoffs"
+        keywords: ["nhl", "stanley cup", "ice hockey", "nhl playoffs", "nhl draft", "power play"]
+        weight: 1.4
+        children:
+          - name: "Anaheim Ducks"
+            description: "Anaheim Ducks NHL games, trades, and Pacific Division news"
+            keywords: ["anaheim ducks", "honda center", "ducks nhl"]
+            weight: 1.9
+          - name: "Boston Bruins"
+            description: "Boston Bruins NHL games, trades, and Atlantic Division news"
+            keywords: ["boston bruins", "td garden bruins", "bruins nhl"]
+            weight: 1.9
+          - name: "Buffalo Sabres"
+            description: "Buffalo Sabres NHL games, trades, and Atlantic Division news"
+            keywords: ["buffalo sabres", "keybank center", "sabres nhl"]
+            weight: 1.9
+          - name: "Calgary Flames"
+            description: "Calgary Flames NHL games, trades, and Pacific Division news"
+            keywords: ["calgary flames", "scotiabank saddledome", "flames nhl"]
+            weight: 1.9
+          - name: "Carolina Hurricanes"
+            description: "Carolina Hurricanes NHL games, trades, and Metropolitan Division news"
+            keywords: ["carolina hurricanes", "canes nhl", "lenovo center"]
+            weight: 1.9
+          - name: "Chicago Blackhawks"
+            description: "Chicago Blackhawks NHL games, prospects, and Central Division news"
+            keywords: ["chicago blackhawks", "united center blackhawks", "blackhawks nhl"]
+            weight: 1.9
+          - name: "Colorado Avalanche"
+            description: "Colorado Avalanche NHL games, trades, and Central Division news"
+            keywords: ["colorado avalanche", "ball arena avalanche", "avs nhl"]
+            weight: 1.9
+          - name: "Columbus Blue Jackets"
+            description: "Columbus Blue Jackets NHL games, trades, and Metropolitan Division news"
+            keywords: ["columbus blue jackets", "nationwide arena", "cbj nhl"]
+            weight: 1.9
+          - name: "Dallas Stars"
+            description: "Dallas Stars NHL games, trades, and Central Division news"
+            keywords: ["dallas stars", "american airlines center stars", "stars nhl"]
+            weight: 1.9
+          - name: "Detroit Red Wings"
+            description: "Detroit Red Wings NHL games, trades, and Atlantic Division news"
+            keywords: ["detroit red wings", "little caesars arena red wings", "red wings nhl"]
+            weight: 1.9
+          - name: "Edmonton Oilers"
+            description: "Edmonton Oilers NHL games, trades, and Pacific Division news"
+            keywords: ["edmonton oilers", "rogers place", "oilers nhl"]
+            weight: 1.9
+          - name: "Florida Panthers"
+            description: "Florida Panthers NHL games, trades, and Atlantic Division news"
+            keywords: ["florida panthers", "amerant bank arena", "panthers nhl"]
+            exclude: ["carolina panthers", "nfl"]
+            weight: 1.9
+          - name: "Los Angeles Kings"
+            description: "Los Angeles Kings NHL games, trades, and Pacific Division news"
+            keywords: ["los angeles kings", "la kings", "kings nhl"]
+            exclude: ["sacramento kings", "nba"]
+            weight: 1.9
+          - name: "Minnesota Wild"
+            description: "Minnesota Wild NHL games, trades, and Central Division news"
+            keywords: ["minnesota wild", "xcel energy center", "wild nhl"]
+            weight: 1.9
+          - name: "Montreal Canadiens"
+            description: "Montreal Canadiens NHL games, trades, and Atlantic Division news"
+            keywords: ["montreal canadiens", "bell centre", "habs nhl", "canadiens nhl"]
+            weight: 1.9
+          - name: "Nashville Predators"
+            description: "Nashville Predators NHL games, trades, and Central Division news"
+            keywords: ["nashville predators", "bridgestone arena", "preds nhl"]
+            weight: 1.9
+          - name: "New Jersey Devils"
+            description: "New Jersey Devils NHL games, trades, and Metropolitan Division news"
+            keywords: ["new jersey devils", "prudential center", "devils nhl"]
+            weight: 1.9
+          - name: "New York Islanders"
+            description: "New York Islanders NHL games, trades, and Metropolitan Division news"
+            keywords: ["new york islanders", "ubs arena", "islanders nhl", "isles nhl"]
+            weight: 1.9
+          - name: "New York Rangers"
+            description: "New York Rangers NHL games, trades, and Metropolitan Division news"
+            keywords: ["new york rangers", "ny rangers", "rangers nhl", "madison square garden rangers"]
+            exclude: ["texas rangers", "mlb"]
+            weight: 1.9
+          - name: "Ottawa Senators"
+            description: "Ottawa Senators NHL games, trades, and Atlantic Division news"
+            keywords: ["ottawa senators", "canadian tire centre", "sens nhl"]
+            weight: 1.9
+          - name: "Philadelphia Flyers"
+            description: "Philadelphia Flyers NHL games, trades, and Metropolitan Division news"
+            keywords: ["philadelphia flyers", "flyers nhl", "broad street bullies"]
+            weight: 1.9
+          - name: "Pittsburgh Penguins"
+            description: "Pittsburgh Penguins NHL games, trades, and Metropolitan Division news"
+            keywords: ["pittsburgh penguins", "ppg paints arena", "penguins nhl", "pens nhl"]
+            weight: 1.9
+          - name: "San Jose Sharks"
+            description: "San Jose Sharks NHL games, prospects, and Pacific Division news"
+            keywords: ["san jose sharks", "sap center", "sharks nhl"]
+            weight: 1.9
+          - name: "Seattle Kraken"
+            description: "Seattle Kraken NHL games, trades, and Pacific Division news"
+            keywords: ["seattle kraken", "climate pledge arena", "kraken nhl"]
+            weight: 1.9
+          - name: "St. Louis Blues"
+            description: "St. Louis Blues NHL games, trades, and Central Division news"
+            keywords: ["st. louis blues", "enterprise center", "blues nhl"]
+            weight: 1.9
+          - name: "Tampa Bay Lightning"
+            description: "Tampa Bay Lightning NHL games, trades, and Atlantic Division news"
+            keywords: ["tampa bay lightning", "amalie arena", "bolts nhl", "lightning nhl"]
+            weight: 1.9
+          - name: "Toronto Maple Leafs"
+            description: "Toronto Maple Leafs NHL games, trades, and Atlantic Division news"
+            keywords: ["toronto maple leafs", "maple leafs", "leafs nhl"]
+            weight: 1.9
+          - name: "Utah Mammoth"
+            description: "Utah Mammoth NHL games, trades, and Central Division news"
+            keywords: ["utah mammoth", "utah hockey club", "mammoth nhl", "delta center nhl"]
+            weight: 1.9
+          - name: "Vancouver Canucks"
+            description: "Vancouver Canucks NHL games, trades, and Pacific Division news"
+            keywords: ["vancouver canucks", "rogers arena", "canucks nhl"]
+            weight: 1.9
+          - name: "Vegas Golden Knights"
+            description: "Vegas Golden Knights NHL games, trades, and Pacific Division news"
+            keywords: ["vegas golden knights", "t-mobile arena", "golden knights", "vgk nhl"]
+            weight: 1.9
+          - name: "Washington Capitals"
+            description: "Washington Capitals NHL games, trades, and Metropolitan Division news"
+            keywords: ["washington capitals", "capital one arena capitals", "caps nhl"]
+            weight: 1.9
+          - name: "Winnipeg Jets"
+            description: "Winnipeg Jets NHL games, trades, and Central Division news"
+            keywords: ["winnipeg jets", "canada life centre", "jets nhl"]
+            exclude: ["new york jets", "nfl"]
+            weight: 1.9
+      - name: "Basketball"
+        description: "WNBA, college basketball, FIBA, and international hoops"
+        keywords: ["basketball", "wnba", "fiba", "euroleague", "march madness", "three-pointer"]
+        weight: 1.4
+        children:
+          - name: "WNBA"
+            description: "WNBA regular season, draft, playoffs, and championship news"
+            keywords: ["wnba", "wnba finals", "wnba draft", "wnba playoffs"]
+            weight: 1.8
+          - name: "NCAA Basketball"
+            description: "College basketball, March Madness, Final Four, and recruiting"
+            keywords: ["ncaa basketball", "march madness", "final four", "college basketball"]
+            weight: 1.8
+          - name: "FIBA & EuroLeague"
+            description: "International basketball tournaments, FIBA World Cup, and EuroLeague"
+            keywords: ["fiba", "euroleague", "fiba world cup", "olympic basketball"]
+            weight: 1.8
+      - name: "Cricket"
+        description: "Test cricket, ODI, T20 internationals, and ICC tournaments"
+        keywords: ["cricket", "test cricket", "black caps", "the ashes", "icc", "t20 world cup", "wicket"]
+        weight: 1.4
+      - name: "Tennis"
+        description: "Grand Slams, ATP, and WTA tours"
+        keywords: ["tennis", "wimbledon", "australian open", "roland garros", "us open tennis", "atp", "wta"]
+        weight: 1.4
+      - name: "Golf"
+        description: "PGA Tour, LPGA, majors, Ryder Cup, and tournament golf"
+        keywords: ["golf", "pga tour", "lpga", "masters tournament", "ryder cup", "open championship"]
+        weight: 1.4
+      - name: "Cycling"
+        description: "Grand Tours, Tour de France, classics, and UCI road racing"
+        keywords: ["tour de france", "giro d'italia", "vuelta a espana", "uci", "pro cycling", "peloton"]
+        weight: 1.4
+      - name: "MMA & Boxing"
+        description: "UFC, championship boxing, fight cards, and combat sports"
+        keywords: ["ufc", "mma", "heavyweight boxing", "title fight", "mixed martial arts", "boxing match"]
+        weight: 1.4
+      - name: "College Sports (NCAA)"
+        description: "College football, NCAA championships, conferences, and NIL"
+        keywords: ["college football", "ncaa", "college football playoff", "heisman", "big ten", "sec football"]
+        weight: 1.4
+
+  - name: "Arts & Culture"
+    description: "Books, cinema, music, games, and creative culture"
+    keywords: ["culture", "arts", "exhibition", "festival", "criticism", "museum"]
+    weight: 1.0
+    children:
+      - name: "Books & Literature"
+        description: "Fiction, nonfiction, publishing, and literary prizes"
+        keywords: ["book review", "novel", "nonfiction", "booker prize", "pulitzer", "publishing", "literature"]
+        weight: 1.4
+      - name: "Film & TV"
+        description: "Cinema releases, documentaries, festivals, and television"
+        keywords: ["cinema", "film festival", "cannes", "documentary", "box office", "television series", "director"]
+        weight: 1.4
+      - name: "Music"
+        description: "Album releases, live tours, classical, jazz, and independent music"
+        keywords: ["album review", "concert tour", "symphony", "independent music", "record label", "music festival"]
+        weight: 1.4
+      - name: "Gaming"
+        description: "PC, console, indie games, and game development"
+        keywords: ["video game", "indie game", "steam deck", "game development", "nintendo", "playstation", "pc gaming"]
+        weight: 1.5
+      - name: "Board Games & Tabletop"
+        description: "Board games, tabletop RPGs, wargaming, and game design"
+        keywords: ["board game", "tabletop rpg", "dungeons & dragons", "gen con", "spiel des jahres", "deckbuilder"]
+        weight: 1.5
+      - name: "Comics & Anime"
+        description: "Graphic novels, manga, anime releases, and animation studios"
+        keywords: ["anime", "manga", "graphic novel", "comic book", "studio ghibli", "animation"]
+        weight: 1.4
+      - name: "Podcasts & Media"
+        description: "Audio journalism, radio, streaming platforms, and media industry"
+        keywords: ["podcast", "public radio", "journalism", "media industry", "newsletter", "subscribing"]
+        weight: 1.4
+      - name: "Architecture & Design"
+        description: "Industrial design, urban architecture, typography, and craft"
+        keywords: ["architecture", "industrial design", "typography", "urban design", "architect", "adaptive reuse"]
+        weight: 1.4
+
+  - name: "Lifestyle & Home"
+    description: "Food, travel, home projects, wellness, mobility, and everyday interests"
+    keywords: ["lifestyle", "cooking", "travel", "wellness", "home improvement", "gardening"]
+    weight: 1.0
+    children:
+      - name: "Food & Cooking"
+        description: "Recipes, baking, restaurants, coffee, and culinary science"
+        keywords: ["recipe", "cooking", "baking", "sourdough", "specialty coffee", "restaurant review", "food science"]
+        weight: 1.4
+      - name: "Travel & Aviation"
+        description: "Airlines, rail journeys, destinations, and national parks"
+        keywords: ["travel", "aviation", "airline", "national park", "rail travel", "tourism", "flight route"]
+        weight: 1.4
+      - name: "Home & Garden"
+        description: "Gardening, DIY renovation, woodworking, and smart home living"
+        keywords: ["gardening", "diy project", "woodworking", "home renovation", "smart home", "home assistant", "composting"]
+        weight: 1.4
+      - name: "Fitness & Wellness"
+        description: "Running, strength training, outdoor endurance, and personal fitness"
+        keywords: ["running", "marathon", "strength training", "hiking", "fitness", "trail running", "triathlon"]
+        weight: 1.4
+      - name: "Automotive & EVs"
+        description: "Cars, electric vehicles, charging networks, and mobility technology"
+        keywords: ["automotive", "electric vehicle", "ev charging", "automaker", "car review", "hybrid vehicle"]
+        weight: 1.4
+        children:
+          - name: "Electric Vehicles"
+            description: "Battery electric cars, solid-state batteries, and fast-charging networks"
+            keywords: ["electric vehicle", "ev battery", "solid-state battery", "fast charging", "rivian", "lucid", "byd ev"]
+            weight: 1.8
+          - name: "Cars & Automotive"
+            description: "New vehicle releases, automotive engineering, and road tests"
+            keywords: ["car review", "automaker", "road test", "sports car", "pickup truck", "automotive engineering"]
+            weight: 1.8
+      - name: "Photography"
+        description: "Cameras, lenses, photojournalism, and digital/film photography"
+        keywords: ["photography", "mirrorless camera", "camera lens", "photojournalism", "film photography", "darkroom"]
+        weight: 1.4
+      - name: "Parenting & Family"
+        description: "Family life, child development, parenting research, and family travel"
+        keywords: ["parenting", "child development", "family life", "childcare", "early childhood", "pediatrics"]
+        weight: 1.4
+      - name: "Pets & Animals"
+        description: "Dogs, cats, veterinary care, and animal behavior"
+        keywords: ["veterinary", "dog training", "animal behavior", "pet care", "animal shelter", "cats and dogs"]
+        weight: 1.4
+
+  - name: "Society & Policy"
+    description: "Public institutions, cities, law, and civic life"
+    keywords: ["public policy", "legislation", "civic", "infrastructure", "regulation", "parliament"]
+    weight: 1.0
+    children:
+      - name: "Law & Tech Policy"
+        description: "Antitrust, copyright, AI regulation, and digital rights"
+        keywords: ["antitrust", "copyright", "digital rights", "gdpr", "ai regulation", "supreme court", "net neutrality"]
+        weight: 1.4
+      - name: "Urbanism & Transit"
+        description: "Public transit, rail, cycling infrastructure, and livable cities"
+        keywords: ["public transit", "high-speed rail", "bike lane", "urban planning", "walkability", "subway", "light rail"]
+        weight: 1.5
+      - name: "Education"
+        description: "Universities, schools, curriculum, and higher-education policy"
+        keywords: ["education policy", "university", "higher education", "public schools", "literacy", "research funding"]
+        weight: 1.4

@@ -2002,6 +2002,15 @@ var (
 	ErrInvalidInterest = errors.New("invalid interest")
 )
 
+// HasInterests reports whether at least one interest node exists without loading or decoding rows.
+func (s *Store) HasInterests(ctx context.Context) (bool, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM interests)`).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists != 0, nil
+}
+
 func (s *Store) ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled FROM interests ORDER BY path ASC`)
 	if err != nil {

@@ -36,6 +36,7 @@ type SourceRepository interface {
 
 // InterestRepository manages the hierarchical topic tree used to score and group articles.
 type InterestRepository interface {
+	HasInterests(ctx context.Context) (bool, error)
 	ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error)
 	ListInterestTree(ctx context.Context, onlyEnabled bool) ([]Interest, error)
 	AddInterest(ctx context.Context, parentID *int64, name string, keywords, exclude []string, weight float64, maxStories int) (int64, error)

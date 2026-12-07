@@ -1,5 +1,26 @@
 {{template "header" .}}
 
+{{if .Flash}}
+<div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
+{{end}}
+
+<section class="card interest-library-callout">
+  <div class="interest-library-callout-body">
+    <div>
+      <h2 class="topic-heading">Curated Interest Library</h2>
+      <p class="form-intro">
+        Browse pre-built topics across World News, Technology, Finance, Science, Sports, and Culture — complete with tuned keywords and exclusions.
+      </p>
+    </div>
+    <div class="interest-library-callout-actions">
+      <a class="btn btn-primary" href="/interests/browse">Browse Interest Library</a>
+      {{if not .Interests}}
+        <a class="btn" href="/onboarding">Guided Setup</a>
+      {{end}}
+    </div>
+  </div>
+</section>
+
 <section class="card">
   <h2 class="topic-heading">Add Interest (General &rarr; Specific)</h2>
   <form method="post" action="/interests">
@@ -113,7 +134,7 @@
     {{end}}
   </div>
   {{else}}
-  <p class="muted">No interests configured yet — all free articles will appear under General.</p>
+  <p class="muted">No interests configured yet — all free articles will appear under General. <a href="/interests/browse">Browse the Interest Library</a> or start <a href="/onboarding">guided setup</a> to add starter topics in one click.</p>
   {{end}}
 </section>
 

@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jcucci/openlede/internal/catalog"
 	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/ingest"
 	"github.com/jcucci/openlede/internal/paywall"
@@ -37,7 +38,8 @@ var assets embed.FS
 type Server struct {
 	SiteTitle            string
 	Store                store.Repository
-	Pipeline             *pipeline.Pipeline // optional; nil in read-only web container mode
+	Catalog              *catalog.InterestCatalog // embedded curated interest catalog; defaults to catalog.DefaultInterests()
+	Pipeline             *pipeline.Pipeline       // optional; nil in read-only web container mode
 	Fetcher              *ingest.Fetcher    // SSRF-safe fetcher used for feed auto-discovery
 	ConfigBlockedDomains []string           // configured paywall domains merged with persisted blocklist at runtime
 
@@ -68,7 +70,7 @@ func NewServer(siteTitle string, st store.Repository, pipe *pipeline.Pipeline, l
 			return ingest.SanitizeOutboundURL(a.CanonicalURL)
 		},
 	}
-	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html", "usage.html"}
+	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html", "onboarding.html", "usage.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		t, err := template.New(p).Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+p)
@@ -95,6 +97,7 @@ func NewServer(siteTitle string, st store.Repository, pipe *pipeline.Pipeline, l
 	return &Server{
 		SiteTitle:            siteTitle,
 		Store:                normalizeRepository(st),
+		Catalog:              catalog.DefaultInterests(),
 		Pipeline:             pipe,
 		Fetcher:              fetcher,
 		ConfigBlockedDomains: configBlocked,
@@ -142,7 +145,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /sources/{id}/retry", s.handleRetrySource)
 	mux.HandleFunc("POST /sources/{id}/delete", s.handleDeleteSource)
 
+	mux.HandleFunc("GET /onboarding", s.handleOnboardingPage)
+	mux.HandleFunc("POST /onboarding", s.handleOnboardingSubmit)
+	mux.HandleFunc("POST /onboarding/skip", s.handleOnboardingSkip)
+
 	mux.HandleFunc("GET /interests", s.handleInterestsPage)
+	mux.HandleFunc("GET /interests/browse", s.handleBrowseInterestsPage)
+	mux.HandleFunc("POST /interests/browse", s.handleBrowseInterestsSubmit)
 	mux.HandleFunc("POST /interests", s.handleAddInterest)
 	mux.HandleFunc("POST /interests/{id}", s.handleUpdateInterest)
 	mux.HandleFunc("POST /interests/{id}/toggle", s.handleToggleInterest)
@@ -190,6 +199,7 @@ type baseView struct {
 	PageTitle      string
 	ActiveNav      string
 	Theme          string
+	PageScript     string
 	ReturnTo       string
 	CanIngest      bool
 	Flash          string
@@ -550,36 +560,38 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 	currentURL := buildEditionURL(basePath, selectedTopic, selectedFilter)
 	data := struct {
 		baseView
-		Edition         *store.Edition
-		EditionDates    []editionDateLink
-		Groups          []topicGroup
-		TopicPills      []topicPill
-		SelectedTopic   string
-		SelectedFilter  string
-		TopicMatchCount int
-		UnreadCount     int
-		SavedCount      int
-		AllFilterURL    string
-		UnreadFilterURL string
-		SavedFilterURL  string
-		ClearFilterURL  string
-		CurrentURL      string
+		ShowOnboardingBanner bool
+		Edition              *store.Edition
+		EditionDates         []editionDateLink
+		Groups               []topicGroup
+		TopicPills           []topicPill
+		SelectedTopic        string
+		SelectedFilter       string
+		TopicMatchCount      int
+		UnreadCount          int
+		SavedCount           int
+		AllFilterURL         string
+		UnreadFilterURL      string
+		SavedFilterURL       string
+		ClearFilterURL       string
+		CurrentURL           string
 	}{
-		baseView:        s.buildBaseView(r, title, "edition", currentURL, statusMessages[r.URL.Query().Get("status")]),
-		Edition:         ed,
-		EditionDates:    dateLinks,
-		Groups:          groups,
-		TopicPills:      topicPills,
-		SelectedTopic:   selectedTopic,
-		SelectedFilter:  selectedFilter,
-		TopicMatchCount: topicMatchCount,
-		UnreadCount:     unreadCount,
-		SavedCount:      savedCount,
-		AllFilterURL:    buildEditionURL(basePath, selectedTopic, ""),
-		UnreadFilterURL: buildEditionURL(basePath, selectedTopic, "unread"),
-		SavedFilterURL:  buildEditionURL(basePath, selectedTopic, "saved"),
-		ClearFilterURL:  basePath,
-		CurrentURL:      currentURL,
+		baseView:             s.buildBaseView(r, title, "edition", currentURL, formatEditionFlash(r.URL.Query())),
+		ShowOnboardingBanner: s.shouldShowOnboardingBanner(r),
+		Edition:              ed,
+		EditionDates:         dateLinks,
+		Groups:               groups,
+		TopicPills:           topicPills,
+		SelectedTopic:        selectedTopic,
+		SelectedFilter:       selectedFilter,
+		TopicMatchCount:      topicMatchCount,
+		UnreadCount:          unreadCount,
+		SavedCount:           savedCount,
+		AllFilterURL:         buildEditionURL(basePath, selectedTopic, ""),
+		UnreadFilterURL:      buildEditionURL(basePath, selectedTopic, "unread"),
+		SavedFilterURL:       buildEditionURL(basePath, selectedTopic, "saved"),
+		ClearFilterURL:       basePath,
+		CurrentURL:           currentURL,
 	}
 	s.render(w, "edition.html", data)
 }
@@ -2168,7 +2180,7 @@ func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
 		baseView
 		Interests []interestRowView
 	}{
-		baseView:  s.buildBaseView(r, "Interests", "interests", "/interests", ""),
+		baseView:  s.buildBaseView(r, "Interests", "interests", "/interests", formatInterestsFlash(r.URL.Query())),
 		Interests: rows,
 	}
 	s.render(w, "interests.html", data)
