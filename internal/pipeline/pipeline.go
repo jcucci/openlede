@@ -589,11 +589,69 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		return stats, err
 	}
 
+	type pendingAIUsage struct {
+		clusterKey string
+		usage      store.AIUsage
+	}
+	var pendingUsages []pendingAIUsage
+	appendUsage := func(clusterKey, providerSpec string, promptTokens, completionTokens int, costUSD float64, costKnown bool) {
+		prov, model := summarize.SplitProviderModel(providerSpec)
+		if prov == "" || prov == "extractive" {
+			return
+		}
+		pendingUsages = append(pendingUsages, pendingAIUsage{
+			clusterKey: clusterKey,
+			usage: store.AIUsage{
+				CreatedAt:        p.now().UTC(),
+				Operation:        store.AIUsageOpSummarize,
+				Provider:         prov,
+				Model:            model,
+				PromptTokens:     promptTokens,
+				CompletionTokens: completionTokens,
+				CostUSD:          costUSD,
+				CostKnown:        costKnown,
+			},
+		})
+	}
+	flushPendingUsages := func(storyIDByKey map[string]int64) {
+		if p.Store == nil || len(pendingUsages) == 0 {
+			return
+		}
+		recCtx := ctx
+		var cancel context.CancelFunc
+		if recCtx.Err() != nil {
+			recCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+		}
+		for _, item := range pendingUsages {
+			u := item.usage
+			if item.clusterKey != "" {
+				if id, ok := storyIDByKey[item.clusterKey]; ok && id > 0 {
+					idCopy := id
+					u.StoryID = &idCopy
+				}
+			}
+			if _, recErr := p.Store.RecordAIUsage(recCtx, u); recErr != nil {
+				if u.StoryID != nil {
+					// A concurrent story deletion (e.g. DeleteSource) can invalidate the FK;
+					// retry without StoryID so the billable usage record is never lost.
+					u.StoryID = nil
+					if _, retryErr := p.Store.RecordAIUsage(recCtx, u); retryErr == nil {
+						continue
+					}
+				}
+				log.Printf("warning: record ai_usage for %s:%s: %v", u.Provider, u.Model, recErr)
+			}
+		}
+		pendingUsages = nil
+	}
+
 	stories := make([]store.Story, 0, len(clusters))
 	articleTotal := 0
 	updatesBuilt := 0
 	for i, cl := range clusters {
 		if ctx.Err() != nil {
+			flushPendingUsages(nil)
 			return stats, ctx.Err()
 		}
 		clusterKey := clusterKeys[i]
@@ -603,23 +661,40 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		if !cacheMiss[i] {
 			cached := cachedByKey[clusterKey]
 			sum = summarize.Summary{
-				Title:    cached.Title,
-				Brief:    cached.BriefSummary,
-				Detailed: cached.DetailedSummary,
-				Provider: cached.Provider,
+				Title:            cached.Title,
+				Brief:            cached.BriefSummary,
+				Detailed:         cached.DetailedSummary,
+				Provider:         cached.Provider,
+				PromptTokens:     cached.PromptTokens,
+				CompletionTokens: cached.CompletionTokens,
+				CostUSD:          cached.CostUSD,
+				CostKnown:        cached.CostKnown,
 			}
 			stats.SummariesReused++
 		} else {
 			sumArticles := prepareSummaryArticles(cl.Articles, transientTextByID, transientTextByURL)
 			var err error
 			sum, err = p.Summarizer.Summarize(ctx, cl.PrimaryTopic, sumArticles)
+			if sum.FailedUsage != nil {
+				fu := sum.FailedUsage
+				failedKey := clusterKey
+				if err != nil {
+					failedKey = ""
+				}
+				appendUsage(failedKey, fu.Provider, fu.PromptTokens, fu.CompletionTokens, fu.CostUSD, fu.CostKnown)
+			}
 			if err != nil {
+				if sum.PromptTokens > 0 || sum.CompletionTokens > 0 {
+					appendUsage("", sum.Provider, sum.PromptTokens, sum.CompletionTokens, sum.CostUSD, sum.CostKnown)
+				}
 				if ctx.Err() != nil {
+					flushPendingUsages(nil)
 					return stats, ctx.Err()
 				}
 				log.Printf("summarize story %q: %v", cl.Articles[0].Title, err)
 				continue
 			}
+			appendUsage(clusterKey, sum.Provider, sum.PromptTokens, sum.CompletionTokens, sum.CostUSD, sum.CostKnown)
 		}
 		var storyEmbBlob []byte
 		var storyEmbModel string
@@ -637,6 +712,10 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			DetailedSummary:     sum.Detailed,
 			Score:               cl.Score,
 			Provider:            sum.Provider,
+			PromptTokens:        sum.PromptTokens,
+			CompletionTokens:    sum.CompletionTokens,
+			CostUSD:             sum.CostUSD,
+			CostKnown:           sum.CostKnown,
 			IsUpdate:            cl.IsUpdate,
 			PreviousEditionDate: cl.PreviousEditionDate,
 			ClusterSignature:    cl.Signature,
@@ -666,7 +745,15 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		Stories:      stories,
 	}
 	if err := p.Store.SaveEdition(ctx, edition); err != nil {
+		flushPendingUsages(nil)
 		return stats, fmt.Errorf("save edition: %w", err)
+	}
+	if len(pendingUsages) > 0 {
+		storyIDByKey, loadErr := p.Store.GetEditionStoryIDs(ctx, editionDate)
+		if loadErr != nil {
+			log.Printf("warning: load saved story IDs for edition %s: %v", editionDate, loadErr)
+		}
+		flushPendingUsages(storyIDByKey)
 	}
 
 	// Prune old unreferenced articles (> 30 days) to keep storage compact.

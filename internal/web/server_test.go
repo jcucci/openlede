@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -2345,5 +2346,186 @@ func TestWebThemePreferenceSwitcher(t *testing.T) {
 				t.Errorf("GET %s (theme=%s) missing %s", page.reqPath, mode, wantReturnTo)
 			}
 		}
+	}
+}
+
+func TestStoryDetailSummarizationCostDisplay(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, store.Source{Name: "Cost Wire", URL: "https://costwire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name             string
+		provider         string
+		promptTokens     int
+		completionTokens int
+		costUSD          float64
+		costKnown        bool
+		wantContains     []string
+		wantAbsent       []string
+	}{
+		{
+			name:             "priced_gemini_story",
+			provider:         "gemini:gemini-2.5-flash",
+			promptTokens:     1200,
+			completionTokens: 160,
+			costUSD:          0.0004,
+			costKnown:        true,
+			wantContains: []string{
+				`Summarized via <code>gemini:gemini-2.5-flash</code> · <span class="story-cost" title="1,200 input &#43; 160 output tokens (1,360 total)">$0.0004</span>`,
+			},
+		},
+		{
+			name:             "micro_cost_story",
+			provider:         "gemini:gemini-2.5-flash-lite",
+			promptTokens:     300,
+			completionTokens: 50,
+			costUSD:          0.00005,
+			costKnown:        true,
+			wantContains: []string{
+				`&lt;$0.0001</span>`,
+				`title="300 input &#43; 50 output tokens (350 total) · ~$0.000050"`,
+			},
+		},
+		{
+			name:             "ollama_local_free",
+			provider:         "ollama:llama3.2",
+			promptTokens:     950,
+			completionTokens: 210,
+			costUSD:          0,
+			costKnown:        true,
+			wantContains: []string{
+				`Summarized via <code>ollama:llama3.2</code> · <span class="story-cost" title="950 input &#43; 210 output tokens (1,160 total)">Local (free)</span>`,
+			},
+		},
+		{
+			name:       "extractive_omits_cost",
+			provider:   "extractive",
+			costKnown:  true,
+			wantAbsent: []string{`class="story-cost"`, `Cost n/a`, `Local (free)`},
+		},
+		{
+			name:             "unpriced_custom_model",
+			provider:         "openai:my-custom-llm",
+			promptTokens:     1500,
+			completionTokens: 400,
+			costUSD:          0,
+			costKnown:        false,
+			wantContains: []string{
+				`Summarized via <code>openai:my-custom-llm</code> · <span class="story-cost" title="1,500 input &#43; 400 output tokens (1,900 total) · configure summarizer.pricing to estimate cost">Cost n/a</span>`,
+			},
+		},
+		{
+			name:      "legacy_cloud_story_without_usage",
+			provider:  "openai:gpt-4o-mini",
+			costKnown: false,
+			wantContains: []string{
+				`Summarized via <code>openai:gpt-4o-mini</code> · <span class="story-cost" title="Token usage or model pricing unavailable">Cost n/a</span>`,
+			},
+		},
+	}
+
+	var stories []store.Story
+	for i, tc := range cases {
+		url := fmt.Sprintf("https://costwire.example/article-%d", i+1)
+		artID, err := st.UpsertArticle(ctx, store.Article{
+			SourceID: srcID, CanonicalURL: url, OriginalURL: url,
+			Title: "Article " + tc.name, PublishedAt: now, PaywallStatus: "free",
+			ContentHash: fmt.Sprintf("hash-%d", i+1), RelevanceScore: float64(len(cases) - i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stories = append(stories, store.Story{
+			ClusterKey:       fmt.Sprintf("ck-%d", i+1),
+			PrimaryTopic:     "Tech",
+			Title:            "Story " + tc.name,
+			BriefSummary:     "Brief " + tc.name,
+			DetailedSummary:  "Detailed " + tc.name,
+			Score:            float64(len(cases) - i),
+			Provider:         tc.provider,
+			PromptTokens:     tc.promptTokens,
+			CompletionTokens: tc.completionTokens,
+			CostUSD:          tc.costUSD,
+			CostKnown:        tc.costKnown,
+			Articles:         []store.Article{{ID: artID, CanonicalURL: url}},
+		})
+	}
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date: "2026-12-06", GeneratedAt: now, StoryCount: len(stories), ArticleCount: len(stories),
+		Stories: stories,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ed, err := st.GetEdition(ctx, "2026-12-06")
+	if err != nil || ed == nil || len(ed.Stories) != len(cases) {
+		t.Fatalf("GetEdition failed: (%+v, %v)", ed, err)
+	}
+
+	srv, err := NewServer("OpenLede Cost", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			storyID := ed.Stories[i].ID
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d", storyID), nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /stories/%d returned %d", storyID, rec.Code)
+			}
+			body := rec.Body.String()
+			for _, want := range tc.wantContains {
+				if !strings.Contains(body, want) {
+					t.Errorf("story HTML missing %q\nbody excerpt around meta:\n%s", want, body)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(body, absent) {
+					t.Errorf("story HTML unexpectedly contained %q", absent)
+				}
+			}
+		})
+	}
+}
+
+func TestFormatStoryCostAndIntCommasEdgeCases(t *testing.T) {
+	nanDisp := formatStoryCost(&store.Story{
+		Provider:  "openai:gpt-4o-mini",
+		CostUSD:   math.NaN(),
+		CostKnown: true,
+	})
+	if nanDisp.Label != "Cost n/a" {
+		t.Errorf("expected Cost n/a for NaN cost, got %+v", nanDisp)
+	}
+
+	infDisp := formatStoryCost(&store.Story{
+		Provider:  "openai:gpt-4o-mini",
+		CostUSD:   math.Inf(1),
+		CostKnown: true,
+	})
+	if infDisp.Label != "Cost n/a" {
+		t.Errorf("expected Cost n/a for +Inf cost, got %+v", infDisp)
+	}
+
+	if got := formatCostUSD(math.NaN()); got != "$0.00" {
+		t.Errorf("formatCostUSD(NaN) = %q, want $0.00", got)
+	}
+	if got := formatIntCommas(math.MinInt); !strings.HasPrefix(got, "-") || !strings.Contains(got, ",") {
+		t.Errorf("unexpected formatIntCommas(math.MinInt) = %q", got)
+	}
+	if got := formatIntCommas(-1234567); got != "-1,234,567" {
+		t.Errorf("formatIntCommas(-1234567) = %q, want -1,234,567", got)
 	}
 }

@@ -56,6 +56,16 @@ summarizer:
   # model: ""
   api_key_env: "OPENLEDE_AI_API_KEY"
   timeout_seconds: 45
+  # Optional per-model pricing overrides (USD per 1M input/output tokens).
+  # Keys may be "provider:model" (e.g. "openai:gpt-4o-mini") or just "model".
+  # Built-in defaults cover common OpenAI and Gemini models; ollama and extractive default to $0.
+  # pricing:
+  #   gpt-4o-mini:
+  #     input_per_1m: 0.15
+  #     output_per_1m: 0.60
+  #   gemini:gemini-2.5-flash:
+  #     input_per_1m: 0.30
+  #     output_per_1m: 2.50
 
 embeddings:
   # Optional semantic deduplication and topic matching using vector embeddings.

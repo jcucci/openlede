@@ -2416,6 +2416,7 @@ type memoryPipelineRepo struct {
 	articles          map[string]store.Article
 	nextArticleID     int64
 	editions          map[string]store.Edition
+	aiUsage           []store.AIUsage
 	lastRun           *store.LastRunStats
 	markRunningCalls  int
 	clearRunningCalls int
@@ -2514,9 +2515,32 @@ func (m *memoryPipelineRepo) GetEdition(_ context.Context, date string) (*store.
 	cp := ed
 	return &cp, nil
 }
+func (m *memoryPipelineRepo) GetEditionStoryIDs(_ context.Context, date string) (map[string]int64, error) {
+	ed, ok := m.editions[date]
+	if !ok {
+		return map[string]int64{}, nil
+	}
+	out := make(map[string]int64, len(ed.Stories))
+	for _, st := range ed.Stories {
+		if st.ClusterKey != "" && st.ID > 0 {
+			out[st.ClusterKey] = st.ID
+		}
+	}
+	return out, nil
+}
 func (m *memoryPipelineRepo) SaveEdition(_ context.Context, ed store.Edition) error {
 	m.editions[ed.Date] = ed
 	return nil
+}
+func (m *memoryPipelineRepo) RecordAIUsage(_ context.Context, usage store.AIUsage) (int64, error) {
+	usage.ID = int64(len(m.aiUsage) + 1)
+	m.aiUsage = append(m.aiUsage, usage)
+	return usage.ID, nil
+}
+func (m *memoryPipelineRepo) ListAIUsage(_ context.Context, _ store.AIUsageListOptions) ([]store.AIUsage, error) {
+	out := make([]store.AIUsage, len(m.aiUsage))
+	copy(out, m.aiUsage)
+	return out, nil
 }
 func (m *memoryPipelineRepo) PruneOldArticles(context.Context, time.Time) (int64, error) {
 	m.pruneCalls++
@@ -2877,5 +2901,226 @@ func TestPipelineOnTheFlyHydrationRunsConcurrently(t *testing.T) {
 	}
 	if maxInFlight.Load() < 2 {
 		t.Errorf("expected concurrent on-the-fly hydration (>=2 in-flight fetches), observed maxInFlight=%d", maxInFlight.Load())
+	}
+}
+
+type meteredSummarizer struct {
+	provider         string
+	detailLevel      string
+	promptTokens     int
+	completionTokens int
+	costUSD          float64
+	costKnown        bool
+	fail             bool
+	calls            int
+}
+
+func (m *meteredSummarizer) Name() string               { return m.provider }
+func (m *meteredSummarizer) SummaryDetailLevel() string { return m.detailLevel }
+func (m *meteredSummarizer) Summarize(_ context.Context, _ string, articles []store.Article) (summarize.Summary, error) {
+	m.calls++
+	if m.fail {
+		return summarize.Summary{}, errors.New("provider outage")
+	}
+	return summarize.Summary{
+		Title:            fmt.Sprintf("[%s #%d] %s", m.provider, m.calls, articles[0].Title),
+		Brief:            fmt.Sprintf("Brief #%d from %s.", m.calls, m.provider),
+		Detailed:         fmt.Sprintf("Detailed summary #%d from %s.", m.calls, m.provider),
+		Provider:         m.provider,
+		PromptTokens:     m.promptTokens,
+		CompletionTokens: m.completionTokens,
+		CostUSD:          m.costUSD,
+		CostKnown:        m.costKnown,
+	}, nil
+}
+
+func TestPipelineTokenCostCachePreservationAndAIUsageLedger(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Cost Wire</title>
+<item>
+  <title>Linux kernel scheduler cuts tail latency</title>
+  <link>%s/a1</link>
+  <description>Linux scheduler benchmarks show lower tail latency across server workloads.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, now.Add(-1*time.Hour).Format(time.RFC1123Z))
+		case "/a1":
+			fmt.Fprint(w, `<html><body><article><p>Linux kernel developers merged a scheduler optimization that lowers server tail latency by 18 percent.</p></article></body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{{Name: "Cost Wire", URL: srv.URL + "/feed.xml"}}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Linux", Keywords: []string{"linux", "kernel", "scheduler"}, Weight: 2.0},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	metered := &meteredSummarizer{
+		provider:         "gemini:gemini-2.5-flash",
+		detailLevel:      config.DetailLevelStandard,
+		promptTokens:     1400,
+		completionTokens: 320,
+		costUSD:          0.00122,
+		costKnown:        true,
+	}
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+	pipe.Summarizer = metered
+
+	// Run 1: fresh LLM call -> story stores tokens/cost and ai_usage gets 1 row linked to story_id.
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if stats1.StoriesBuilt != 1 || stats1.SummariesReused != 0 || metered.calls != 1 {
+		t.Fatalf("unexpected Run 1 stats=%+v calls=%d", stats1, metered.calls)
+	}
+	ed1, err := st.GetEdition(ctx, "2026-12-06")
+	if err != nil || ed1 == nil || len(ed1.Stories) != 1 {
+		t.Fatalf("GetEdition after Run 1: (%+v, %v)", ed1, err)
+	}
+	s1 := ed1.Stories[0]
+	if s1.PromptTokens != 1400 || s1.CompletionTokens != 320 || !s1.CostKnown || s1.CostUSD != 0.00122 {
+		t.Errorf("Run 1 story missing token/cost fields: %+v", s1)
+	}
+	usage1, err := st.ListAIUsage(ctx, store.AIUsageListOptions{})
+	if err != nil || len(usage1) != 1 {
+		t.Fatalf("expected 1 ai_usage row after Run 1, got (%+v, %v)", usage1, err)
+	}
+	if usage1[0].Operation != store.AIUsageOpSummarize || usage1[0].Provider != "gemini" || usage1[0].Model != "gemini-2.5-flash" {
+		t.Errorf("unexpected ai_usage metadata: %+v", usage1[0])
+	}
+	if usage1[0].StoryID == nil || *usage1[0].StoryID != s1.ID {
+		t.Errorf("expected ai_usage story_id=%d, got %v", s1.ID, usage1[0].StoryID)
+	}
+	if usage1[0].PromptTokens != 1400 || usage1[0].CompletionTokens != 320 || usage1[0].CostUSD != 0.00122 || !usage1[0].CostKnown {
+		t.Errorf("unexpected ai_usage metrics: %+v", usage1[0])
+	}
+
+	// Run 2: identical inputs -> cached summary reused; story preserves tokens/cost and ai_usage does NOT double count.
+	now = now.Add(30 * time.Minute)
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	if stats2.SummariesReused != 1 || metered.calls != 1 {
+		t.Fatalf("expected cache hit on Run 2, got stats=%+v calls=%d", stats2, metered.calls)
+	}
+	ed2, err := st.GetEdition(ctx, "2026-12-06")
+	if err != nil || ed2 == nil || len(ed2.Stories) != 1 {
+		t.Fatalf("GetEdition after Run 2: (%+v, %v)", ed2, err)
+	}
+	s2 := ed2.Stories[0]
+	if s2.ID != s1.ID || s2.PromptTokens != 1400 || s2.CompletionTokens != 320 || !s2.CostKnown || s2.CostUSD != 0.00122 {
+		t.Errorf("Run 2 cache reuse lost token/cost metadata: %+v", s2)
+	}
+	usage2, err := st.ListAIUsage(ctx, store.AIUsageListOptions{})
+	if err != nil || len(usage2) != 1 {
+		t.Fatalf("expected still 1 ai_usage row after cached rerun (no double-counting), got %d rows (err=%v)", len(usage2), err)
+	}
+
+	// Run 3: detail level changes -> cache invalidated; new LLM call updates story and appends a 2nd ai_usage row.
+	now = now.Add(30 * time.Minute)
+	metered.detailLevel = config.DetailLevelComprehensive
+	metered.promptTokens = 2100
+	metered.completionTokens = 540
+	metered.costUSD = 0.00198
+	stats3, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Run 3 failed: %v", err)
+	}
+	if stats3.SummariesReused != 0 || metered.calls != 2 {
+		t.Fatalf("expected cache miss on Run 3, got stats=%+v calls=%d", stats3, metered.calls)
+	}
+	ed3, err := st.GetEdition(ctx, "2026-12-06")
+	if err != nil || ed3 == nil || len(ed3.Stories) != 1 {
+		t.Fatalf("GetEdition after Run 3: (%+v, %v)", ed3, err)
+	}
+	if ed3.Stories[0].PromptTokens != 2100 || ed3.Stories[0].CompletionTokens != 540 || ed3.Stories[0].CostUSD != 0.00198 {
+		t.Errorf("Run 3 story expected updated token/cost fields, got %+v", ed3.Stories[0])
+	}
+	usage3, err := st.ListAIUsage(ctx, store.AIUsageListOptions{})
+	if err != nil || len(usage3) != 2 {
+		t.Fatalf("expected 2 append-only ai_usage rows after Run 3, got %d (err=%v)", len(usage3), err)
+	}
+
+	// Run 4: FallbackSummarizer falls back to extractive on primary error -> no new ai_usage row recorded.
+	now = now.Add(30 * time.Minute)
+	failingPrimary := &meteredSummarizer{
+		provider:    "openai:gpt-4o-mini",
+		detailLevel: config.DetailLevelStandard,
+		fail:        true,
+	}
+	pipe.Summarizer = &summarize.FallbackSummarizer{
+		Primary:  failingPrimary,
+		Fallback: &summarize.ExtractiveSummarizer{DetailLevel: config.DetailLevelStandard},
+	}
+	if _, err := pipe.RunOnce(ctx); err != nil {
+		t.Fatalf("Run 4 (fallback) failed: %v", err)
+	}
+	ed4, err := st.GetEdition(ctx, "2026-12-06")
+	if err != nil || ed4 == nil || len(ed4.Stories) != 1 || ed4.Stories[0].Provider != "extractive" {
+		t.Fatalf("expected extractive fallback story on Run 4, got (%+v, %v)", ed4, err)
+	}
+	usage4, err := st.ListAIUsage(ctx, store.AIUsageListOptions{})
+	if err != nil || len(usage4) != 2 {
+		t.Fatalf("expected extractive fallback not to append ai_usage row (still 2), got %d (err=%v)", len(usage4), err)
+	}
+
+	// Run 5: primary LLM returns billable usage before failing JSON parse and falling back to extractive ->
+	// story uses extractive, while ai_usage still records the billed primary call.
+	now = now.Add(30 * time.Minute)
+	badJSONSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"not-json"}}],"usage":{"prompt_tokens":900,"completion_tokens":150}}`)
+	}))
+	defer badJSONSrv.Close()
+	pipe.Summarizer = &summarize.FallbackSummarizer{
+		Primary: &summarize.OpenAISummarizer{
+			Endpoint:    badJSONSrv.URL,
+			Model:       "gpt-4o-mini",
+			APIKey:      "test-key",
+			DetailLevel: config.DetailLevelStandard,
+			Client:      badJSONSrv.Client(),
+		},
+		Fallback: &summarize.ExtractiveSummarizer{DetailLevel: config.DetailLevelStandard},
+	}
+	if _, err := pipe.RunOnce(ctx); err != nil {
+		t.Fatalf("Run 5 (billed parse failure + fallback) failed: %v", err)
+	}
+	ed5, err := st.GetEdition(ctx, "2026-12-06")
+	if err != nil || ed5 == nil || len(ed5.Stories) != 1 || ed5.Stories[0].Provider != "extractive" {
+		t.Fatalf("expected extractive fallback story on Run 5, got (%+v, %v)", ed5, err)
+	}
+	usage5, err := st.ListAIUsage(ctx, store.AIUsageListOptions{})
+	if err != nil || len(usage5) != 3 {
+		t.Fatalf("expected 3 ai_usage rows (recording billed failed primary call), got %d (err=%v)", len(usage5), err)
+	}
+	if usage5[0].Provider != "openai" || usage5[0].Model != "gpt-4o-mini" || usage5[0].PromptTokens != 900 || usage5[0].CompletionTokens != 150 || !usage5[0].CostKnown {
+		t.Errorf("unexpected billed failed-attempt ai_usage row: %+v", usage5[0])
+	}
+	if usage5[0].StoryID == nil || *usage5[0].StoryID != ed5.Stories[0].ID {
+		t.Errorf("expected failed-attempt ai_usage linked to story %d, got %v", ed5.Stories[0].ID, usage5[0].StoryID)
 	}
 }

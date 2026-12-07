@@ -2427,3 +2427,82 @@ VALUES ('2026-01-01', 'Tech', 'Legacy Story', 'Legacy summary.', '', 3.0);
 		t.Fatalf("unexpected priors after migration: %+v err=%v", priors, err)
 	}
 }
+
+func TestMigrateLegacyStoriesAddsTokenCostColumnsAndAIUsageTable(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy_stories_cost.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+CREATE TABLE editions (
+	edition_date TEXT PRIMARY KEY,
+	generated_at TEXT NOT NULL,
+	story_count INTEGER NOT NULL DEFAULT 0,
+	article_count INTEGER NOT NULL DEFAULT 0,
+	intro_note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE stories (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	edition_date TEXT NOT NULL REFERENCES editions(edition_date) ON DELETE CASCADE,
+	cluster_key TEXT NOT NULL DEFAULT '',
+	summary_input_hash TEXT NOT NULL DEFAULT '',
+	primary_topic TEXT NOT NULL,
+	title TEXT NOT NULL,
+	brief_summary TEXT NOT NULL,
+	detailed_summary TEXT NOT NULL,
+	score REAL NOT NULL DEFAULT 0,
+	provider TEXT NOT NULL DEFAULT 'extractive',
+	is_update INTEGER NOT NULL DEFAULT 0,
+	previous_edition_date TEXT NOT NULL DEFAULT '',
+	cluster_signature TEXT NOT NULL DEFAULT '',
+	read_at TEXT,
+	saved INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+INSERT INTO editions (edition_date, generated_at, story_count, article_count, intro_note)
+VALUES ('2026-12-01', '2026-12-01T08:00:00Z', 1, 0, 'Legacy');
+INSERT INTO stories (edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary, score, provider, created_at)
+VALUES ('2026-12-01', 'ck-legacy-1', 'h-1', 'Tech', 'Pre-Cost Story', 'Brief', 'Detail', 2.0, 'openai:gpt-4o-mini', '2026-12-01T08:00:00Z');
+`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy DB failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	ed, err := st.GetEdition(ctx, "2026-12-01")
+	if err != nil || ed == nil || len(ed.Stories) != 1 {
+		t.Fatalf("GetEdition after migration failed: (%+v, %v)", ed, err)
+	}
+	got := ed.Stories[0]
+	if got.PromptTokens != 0 || got.CompletionTokens != 0 || got.CostUSD != 0 || got.CostKnown {
+		t.Errorf("expected legacy story cost columns defaulted to 0/false, got %+v", got)
+	}
+
+	storyID := got.ID
+	if _, err := st.RecordAIUsage(ctx, AIUsage{
+		Operation:        AIUsageOpSummarize,
+		Provider:         "openai",
+		Model:            "gpt-4o-mini",
+		StoryID:          &storyID,
+		PromptTokens:     500,
+		CompletionTokens: 150,
+		CostUSD:          0.000165,
+		CostKnown:        true,
+	}); err != nil {
+		t.Fatalf("RecordAIUsage after migration failed: %v", err)
+	}
+	rows, err := st.ListAIUsage(ctx, AIUsageListOptions{StoryID: &storyID})
+	if err != nil || len(rows) != 1 || rows[0].PromptTokens != 500 || !rows[0].CostKnown {
+		t.Fatalf("ListAIUsage after migration failed: (%+v, %v)", rows, err)
+	}
+}
