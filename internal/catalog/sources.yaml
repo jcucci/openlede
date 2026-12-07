@@ -1,0 +1,892 @@
+# OpenLede Curated Paywall-Free Source Directory
+#
+# Every feed listed here is chosen to be reliable, non-paywalled, and compatible
+# with OpenLede's paywall detector and RSS/Atom/JSON Feed ingestion pipeline.
+#
+# Licensing policy:
+# - `allow_full_copy: true` is set ONLY when the publisher grants a permissive
+#   open license matching config.Default().Paywall.AllowedCopyLicenses (such as
+#   CC-BY, CC-BY-SA, CC-BY-ND, CC0, or Public Domain) AND permits automated
+#   syndication/caching.
+# - ProPublica publishes under CC-BY-NC-ND-3.0 ("Steal Our Stories"), which
+#   explicitly prohibits automated wholesale feed republication; accordingly,
+#   OpenLede sets `allow_full_copy: false` and renders summaries + outbound links.
+# - Public broadcasters and free-to-read newsrooms leave `license` empty and
+#   `allow_full_copy: false` (summary + link only).
+#
+# Live-verified omissions (see docs/SOURCE_CATALOG.md):
+# - AP News (apnews.com): Official public RSS feeds were deprecated and shut
+#   down; programmatic access is restricted to the commercial AP Media API.
+# - Reuters (reuters.com): Official public RSS feeds (feeds.reuters.com) were
+#   deprecated and shut down, and reuters.com enforces a consumer paywall and
+#   anti-bot gating.
+# - Wikinews (en.wikinews.org): Special:NewsFeed returns HTTP 404 on Wikimedia
+#   and main-namespace RecentChanges currently yields 0 recent articles.
+# - CBC News (cbc.ca): Akamai resets/tarpits OpenLede's default aggregator
+#   User-Agent on both www.cbc.ca and rss.cbc.ca; Global News Canada and The
+#   Tyee are included for reliable, paywall-free Canadian coverage instead.
+# - MLB Trade Rumors: Main RSS feed mixes occasional Front Office subscriber-
+#   only items (isAccessibleForFree=false); ESPN (MLB) and CBS Sports (MLB)
+#   provide 100% paywall-free MLB coverage instead.
+
+sources:
+  # ── Open-Licensed (CC-BY / Public Domain) ───────────────────────────────────
+
+  - id: the-conversation-global
+    name: "The Conversation (Global)"
+    url: "https://theconversation.com/global/articles.atom"
+    kind: atom
+    category: "Open-Licensed"
+    topics:
+      - "world-news"
+      - "science"
+      - "science/health-medicine"
+      - "science/climate-energy"
+      - "society-policy"
+      - "society-policy/education"
+    region: "Global"
+    license: "CC-BY-ND-4.0"
+    allow_full_copy: true
+    description: "Academic experts and researchers writing explanatory journalism across world affairs, science, health, and policy."
+
+  - id: our-world-in-data
+    name: "Our World in Data"
+    url: "https://ourworldindata.org/atom.xml"
+    kind: atom
+    category: "Open-Licensed"
+    topics:
+      - "world-news"
+      - "science"
+      - "science/climate-energy"
+      - "science/health-medicine"
+      - "finance-economy/macroeconomics"
+    region: "Global"
+    license: "CC-BY-4.0"
+    allow_full_copy: true
+    description: "Data-driven research articles and charts on global health, energy, climate, poverty, and economics under CC-BY-4.0."
+
+  - id: public-domain-review
+    name: "The Public Domain Review"
+    url: "https://publicdomainreview.org/rss.xml"
+    kind: rss
+    category: "Open-Licensed"
+    topics:
+      - "arts-culture"
+      - "arts-culture/books-literature"
+      - "science/history-archaeology"
+    region: "Global"
+    license: "CC-BY-SA-3.0"
+    allow_full_copy: true
+    description: "Essays and curated collections exploring curious and compelling works from the history of art, literature, and ideas."
+
+  - id: global-voices
+    name: "Global Voices"
+    url: "https://globalvoices.org/feed/"
+    kind: rss
+    category: "Open-Licensed"
+    topics:
+      - "world-news"
+      - "world-news/middle-east-africa"
+      - "world-news/asia-pacific"
+      - "world-news/americas"
+      - "society-policy"
+      - "arts-culture"
+    region: "Global"
+    license: "CC-BY-3.0"
+    allow_full_copy: true
+    description: "International network of writers and translators reporting on under-covered civic media and human-rights stories worldwide."
+
+  - id: wikimedia-diff
+    name: "Wikimedia Diff"
+    url: "https://diff.wikimedia.org/feed/"
+    kind: rss
+    category: "Open-Licensed"
+    topics:
+      - "technology"
+      - "society-policy"
+      - "society-policy/law-tech-policy"
+      - "arts-culture"
+    region: "Global"
+    license: "CC-BY-SA-4.0"
+    allow_full_copy: true
+    description: "Community blog of the Wikimedia movement covering open knowledge, digital rights, and free-culture initiatives."
+
+  - id: eff-deeplinks
+    name: "EFF Deeplinks"
+    url: "https://www.eff.org/rss/updates.xml"
+    kind: rss
+    category: "Open-Licensed"
+    topics:
+      - "technology"
+      - "technology/cybersecurity"
+      - "society-policy"
+      - "society-policy/law-tech-policy"
+    region: "US"
+    license: "CC-BY-4.0"
+    allow_full_copy: true
+    description: "Electronic Frontier Foundation reporting on digital privacy, security, copyright, and technology policy."
+
+  - id: nasa-news
+    name: "NASA News Releases"
+    url: "https://www.nasa.gov/news-release/feed/"
+    kind: rss
+    category: "Open-Licensed"
+    topics:
+      - "science"
+      - "science/space"
+      - "science/climate-energy"
+    region: "US"
+    license: "PUBLIC-DOMAIN"
+    allow_full_copy: true
+    description: "Official public-domain NASA press releases covering space exploration, astronomy, aeronautics, and Earth science."
+
+  - id: propublica
+    name: "ProPublica"
+    url: "https://www.propublica.org/feeds/propublica/main"
+    kind: rss
+    category: "Open-Licensed"
+    topics:
+      - "world-news/americas/united-states"
+      - "world-news/elections-politics"
+      - "society-policy"
+      - "finance-economy"
+      - "science/health-medicine"
+    region: "US"
+    license: "CC-BY-NC-ND-3.0"
+    allow_full_copy: false
+    description: "Nonprofit investigative journalism in the public interest (summary + link; ProPublica prohibits automated full-feed copying)."
+
+  - id: fedora-magazine
+    name: "Fedora Magazine"
+    url: "https://fedoramagazine.org/feed/"
+    kind: rss
+    category: "Open-Licensed"
+    topics:
+      - "technology"
+      - "technology/linux-self-hosting"
+      - "technology/cloud-devops"
+    region: "Global"
+    license: "CC-BY-SA-4.0"
+    allow_full_copy: true
+    description: "Community-written Linux, open-source tooling, and Fedora guides published under Creative Commons Attribution-ShareAlike."
+
+  # ── World & General News (Public Broadcasters & Free Newsrooms) ─────────────
+
+  - id: npr-news
+    name: "NPR News"
+    url: "https://feeds.npr.org/1001/rss.xml"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/americas/united-states"
+      - "world-news/elections-politics"
+      - "society-policy"
+    region: "US"
+    description: "National Public Radio top US and international news headlines, policy reporting, and audio-backed journalism."
+
+  - id: pbs-newshour
+    name: "PBS NewsHour"
+    url: "https://www.pbs.org/newshour/feeds/rss/headlines"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/americas/united-states"
+      - "world-news/elections-politics"
+      - "world-news/geopolitics-diplomacy"
+    region: "US"
+    description: "In-depth public broadcasting headlines and analysis from PBS NewsHour."
+
+  - id: bbc-news-world
+    name: "BBC News (World)"
+    url: "https://feeds.bbci.co.uk/news/world/rss.xml"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/geopolitics-diplomacy"
+      - "world-news/defense-conflict"
+      - "world-news/europe"
+    region: "Global"
+    description: "BBC World Service and international correspondents covering breaking global news."
+
+  - id: bbc-news-uk
+    name: "BBC News (UK)"
+    url: "https://feeds.bbci.co.uk/news/uk/rss.xml"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news/europe/united-kingdom"
+      - "world-news/elections-politics"
+    region: "UK"
+    description: "UK national, parliamentary, and regional reporting from the BBC."
+
+  - id: dw-world
+    name: "Deutsche Welle (DW)"
+    url: "https://rss.dw.com/xml/rss-en-all"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/europe"
+      - "world-news/europe/european-union"
+      - "world-news/geopolitics-diplomacy"
+    region: "Europe"
+    description: "Germany's international public broadcaster reporting in English on European and global affairs."
+
+  - id: france24-en
+    name: "France 24 (English)"
+    url: "https://www.france24.com/en/rss"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/europe"
+      - "world-news/europe/european-union"
+      - "world-news/middle-east-africa"
+    region: "Europe"
+    description: "French public international news network covering Europe, Africa, the Middle East, and world affairs."
+
+  - id: al-jazeera
+    name: "Al Jazeera"
+    url: "https://www.aljazeera.com/xml/rss/all.xml"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/middle-east-africa"
+      - "world-news/geopolitics-diplomacy"
+      - "world-news/defense-conflict"
+    region: "Global"
+    description: "Paywall-free international newsroom with deep reporting across the Middle East, Africa, Asia, and global geopolitics."
+
+  - id: global-news-canada
+    name: "Global News (Canada)"
+    url: "https://globalnews.ca/feed/"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/americas"
+      - "world-news/americas/canada"
+    region: "Canada"
+    description: "Paywall-free Canadian national, regional, and international breaking news from Global News."
+
+  - id: the-tyee
+    name: "The Tyee"
+    url: "https://thetyee.ca/rss2.xml"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news/americas/canada"
+      - "world-news/elections-politics"
+      - "society-policy"
+      - "science/climate-energy"
+    region: "Canada"
+    description: "Independent, reader-funded, paywall-free Canadian journalism covering politics, climate, housing, and culture."
+
+  - id: abc-australia
+    name: "ABC News Australia"
+    url: "https://www.abc.net.au/news/feed/51120/rss.xml"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/asia-pacific"
+      - "world-news/asia-pacific/australia"
+    region: "Asia-Pacific"
+    description: "Australian Broadcasting Corporation latest reporting from Australia and the Asia-Pacific region."
+
+  - id: rnz-national
+    name: "RNZ News (New Zealand)"
+    url: "https://www.rnz.co.nz/rss/national.xml"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/asia-pacific"
+      - "world-news/asia-pacific/new-zealand"
+    region: "Asia-Pacific"
+    description: "Radio New Zealand public-service journalism covering Aotearoa New Zealand and the Pacific."
+
+  - id: the-guardian-world
+    name: "The Guardian (International)"
+    url: "https://www.theguardian.com/international/rss"
+    kind: rss
+    category: "World & General News"
+    topics:
+      - "world-news"
+      - "world-news/europe/united-kingdom"
+      - "world-news/geopolitics-diplomacy"
+      - "science/climate-energy"
+    region: "Global"
+    description: "Reader-funded, paywall-free international news, politics, and investigative coverage."
+
+  # ── Technology ──────────────────────────────────────────────────────────────
+
+  - id: ars-technica
+    name: "Ars Technica"
+    url: "https://feeds.arstechnica.com/arstechnica/index"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology"
+      - "technology/ai-ml"
+      - "technology/cybersecurity"
+      - "technology/hardware-chips"
+      - "technology/consumer-tech-gadgets"
+      - "science/space"
+    region: "US"
+    description: "In-depth reporting on computing, hardware, software, security, tech policy, and spaceflight."
+
+  - id: lobsters
+    name: "Lobste.rs"
+    url: "https://lobste.rs/rss"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology"
+      - "technology/programming"
+      - "technology/linux-self-hosting"
+      - "technology/cybersecurity"
+      - "technology/data-databases"
+    region: "Global"
+    description: "Computing-focused link aggregator emphasizing systems engineering, programming languages, and open-source software."
+
+  - id: hacker-news
+    name: "Hacker News (Frontpage)"
+    url: "https://hnrss.org/frontpage"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology"
+      - "technology/programming"
+      - "technology/ai-ml"
+      - "technology/cloud-devops"
+      - "finance-economy/business-startups"
+    region: "Global"
+    description: "Community-curated engineering, startup, and computer science links via hnrss.org."
+
+  - id: lwn-headlines
+    name: "LWN.net (Free Headlines)"
+    url: "https://lwn.net/headlines/rss"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/linux-self-hosting"
+      - "technology/programming"
+      - "technology/cybersecurity"
+    region: "Global"
+    description: "Linux kernel, free software, and systems security headlines (free public feed; deep-dive editions open publicly after 2 weeks)."
+
+  - id: bbc-technology
+    name: "BBC News (Technology)"
+    url: "https://feeds.bbci.co.uk/news/technology/rss.xml"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology"
+      - "technology/ai-ml"
+      - "technology/cybersecurity"
+      - "technology/consumer-tech-gadgets"
+    region: "Global"
+    description: "Mainstream paywall-free technology reporting covering AI, cybersecurity, platforms, and consumer tech."
+
+  - id: phoronix
+    name: "Phoronix"
+    url: "https://www.phoronix.com/rss.php"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/linux-self-hosting"
+      - "technology/hardware-chips"
+    region: "US"
+    description: "Linux kernel, open-source graphics drivers, CPU/GPU hardware reviews, and performance benchmarks."
+
+  - id: selfh-st
+    name: "selfh.st"
+    url: "https://selfh.st/rss/"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/linux-self-hosting"
+      - "technology/linux-self-hosting/homelab-containers"
+    region: "Global"
+    description: "Curated self-hosting, homelab, and open-source container news and weekly roundups."
+
+  - id: servethehome
+    name: "ServeTheHome"
+    url: "https://www.servethehome.com/feed/"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/hardware-chips"
+      - "technology/linux-self-hosting/homelab-containers"
+    region: "US"
+    description: "Server, workstation, mini-PC, networking, and homelab hardware reviews and datacenter news."
+
+  - id: krebs-on-security
+    name: "Krebs on Security"
+    url: "https://krebsonsecurity.com/feed/"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/cybersecurity"
+    region: "US"
+    description: "In-depth independent investigative reporting on cybersecurity, breaches, and cybercrime by Brian Krebs."
+
+  - id: bleepingcomputer
+    name: "BleepingComputer"
+    url: "https://www.bleepingcomputer.com/feed/"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology"
+      - "technology/cybersecurity"
+    region: "US"
+    description: "Breaking cybersecurity, vulnerability disclosures, ransomware, and Windows/Linux technical news."
+
+  - id: the-register
+    name: "The Register"
+    url: "https://www.theregister.com/headlines.atom"
+    kind: atom
+    category: "Technology"
+    topics:
+      - "technology"
+      - "technology/cloud-devops"
+      - "technology/cybersecurity"
+      - "technology/hardware-chips"
+    region: "UK"
+    description: "Independent enterprise IT, cloud infrastructure, cybersecurity, and hardware journalism."
+
+  - id: cloudflare-blog
+    name: "The Cloudflare Blog"
+    url: "https://blog.cloudflare.com/rss/"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/cloud-devops"
+      - "technology/cybersecurity"
+      - "technology/programming/web-apis-backend"
+    region: "US"
+    description: "Engineering deep dives on internet routing, web performance, distributed systems, and security."
+
+  - id: hugging-face-blog
+    name: "Hugging Face Blog"
+    url: "https://huggingface.co/blog/feed.xml"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/ai-ml"
+      - "technology/ai-ml/local-open-weight-llms"
+    region: "Global"
+    description: "Open-source machine learning releases, open-weight LLM evaluations, and applied AI engineering posts."
+
+  - id: simon-willison
+    name: "Simon Willison's Weblog"
+    url: "https://simonwillison.net/atom/everything/"
+    kind: atom
+    category: "Technology"
+    topics:
+      - "technology/ai-ml"
+      - "technology/ai-ml/local-open-weight-llms"
+      - "technology/programming/python"
+      - "technology/data-databases"
+    region: "US"
+    description: "Practical notes and analysis on LLMs, local AI tooling, Python, SQLite, and open web engineering."
+
+  - id: dotnet-blog
+    name: ".NET Blog"
+    url: "https://devblogs.microsoft.com/dotnet/feed/"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/programming"
+      - "technology/programming/csharp-dotnet"
+    region: "US"
+    description: "Official engineering announcements, release notes, and performance deep dives for C# and .NET."
+
+  - id: go-blog
+    name: "The Go Blog"
+    url: "https://go.dev/blog/feed.atom"
+    kind: atom
+    category: "Technology"
+    topics:
+      - "technology/programming"
+      - "technology/programming/go-systems"
+    region: "Global"
+    description: "Official Go language announcements, standard-library design posts, and runtime engineering updates."
+
+  - id: rust-blog
+    name: "The Rust Blog"
+    url: "https://blog.rust-lang.org/feed.xml"
+    kind: atom
+    category: "Technology"
+    topics:
+      - "technology/programming"
+      - "technology/programming/rust"
+    region: "Global"
+    description: "Official Rust release announcements, compiler updates, and ecosystem roadmap posts."
+
+  - id: toms-hardware
+    name: "Tom's Hardware"
+    url: "https://www.tomshardware.com/feeds/all"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology/hardware-chips"
+      - "technology/consumer-tech-gadgets"
+    region: "US"
+    description: "CPUs, GPUs, semiconductors, PC components, Raspberry Pi, and consumer hardware news and reviews."
+
+  - id: techcrunch
+    name: "TechCrunch"
+    url: "https://techcrunch.com/feed/"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology"
+      - "technology/ai-ml"
+      - "technology/consumer-tech-gadgets"
+      - "finance-economy/business-startups"
+    region: "US"
+    description: "Startups, venture capital, AI launches, and consumer technology reporting."
+
+  - id: rest-of-world
+    name: "Rest of World"
+    url: "https://restofworld.org/feed/"
+    kind: rss
+    category: "Technology"
+    topics:
+      - "technology"
+      - "world-news"
+      - "society-policy/law-tech-policy"
+    region: "Global"
+    description: "Nonprofit, paywall-free journalism covering technology's global impact outside Silicon Valley."
+
+  # ── Science ─────────────────────────────────────────────────────────────────
+
+  - id: sciencedaily
+    name: "ScienceDaily"
+    url: "https://www.sciencedaily.com/rss/all.xml"
+    kind: rss
+    category: "Science"
+    topics:
+      - "science"
+      - "science/physics-biology"
+      - "science/health-medicine"
+      - "science/climate-energy"
+      - "science/space"
+    region: "Global"
+    description: "Research summaries from universities and laboratories worldwide across physics, biology, health, and climate."
+
+  - id: phys-org
+    name: "Phys.org"
+    url: "https://phys.org/rss-feed/"
+    kind: rss
+    category: "Science"
+    topics:
+      - "science"
+      - "science/physics-biology"
+      - "science/space"
+      - "science/environment-weather"
+      - "technology/hardware-chips"
+    region: "Global"
+    description: "Daily science, research, and technology news covering physics, astronomy, Earth science, and engineering."
+
+  - id: bbc-science
+    name: "BBC News (Science & Environment)"
+    url: "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"
+    kind: rss
+    category: "Science"
+    topics:
+      - "science"
+      - "science/climate-energy"
+      - "science/environment-weather"
+      - "science/space"
+    region: "Global"
+    description: "BBC reporting on climate change, space missions, biodiversity, and major scientific breakthroughs."
+
+  # ── Finance & Economy ───────────────────────────────────────────────────────
+
+  - id: bbc-business
+    name: "BBC News (Business)"
+    url: "https://feeds.bbci.co.uk/news/business/rss.xml"
+    kind: rss
+    category: "Finance & Economy"
+    topics:
+      - "finance-economy"
+      - "finance-economy/markets"
+      - "finance-economy/macroeconomics"
+      - "finance-economy/business-startups"
+    region: "Global"
+    description: "Paywall-free business, markets, central bank, and global economy coverage from the BBC."
+
+  - id: npr-business
+    name: "NPR Business"
+    url: "https://feeds.npr.org/1006/rss.xml"
+    kind: rss
+    category: "Finance & Economy"
+    topics:
+      - "finance-economy"
+      - "finance-economy/macroeconomics"
+      - "finance-economy/personal-finance"
+      - "finance-economy/careers-workplace"
+    region: "US"
+    description: "NPR reporting on the US and global economy, labor markets, consumer finance, and industry trends."
+
+  - id: the-guardian-business
+    name: "The Guardian (Business)"
+    url: "https://www.theguardian.com/business/rss"
+    kind: rss
+    category: "Finance & Economy"
+    topics:
+      - "finance-economy"
+      - "finance-economy/markets"
+      - "finance-economy/macroeconomics"
+      - "finance-economy/housing"
+    region: "Global"
+    description: "Paywall-free economic policy, corporate news, housing, and global market coverage."
+
+  # ── Sports ──────────────────────────────────────────────────────────────────
+
+  - id: bbc-sport
+    name: "BBC Sport"
+    url: "https://feeds.bbci.co.uk/sport/rss.xml"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports"
+      - "sports/football"
+      - "sports/formula-1"
+      - "sports/cricket"
+      - "sports/tennis"
+    region: "Global"
+    description: "Major global sports coverage including football, Formula 1, rugby, cricket, tennis, and athletics."
+
+  - id: bbc-sport-rugby-union
+    name: "BBC Sport (Rugby Union)"
+    url: "https://feeds.bbci.co.uk/sport/rugby-union/rss.xml"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/rugby"
+      - "sports/rugby/six-nations"
+    region: "UK"
+    description: "Dedicated BBC Sport Rugby Union feed covering the Six Nations, international tests, and club competitions."
+
+  - id: rnz-sport
+    name: "RNZ Sport"
+    url: "https://www.rnz.co.nz/rss/sport.xml"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports"
+      - "sports/rugby"
+      - "sports/rugby/nz-all-blacks"
+      - "sports/cricket"
+    region: "Asia-Pacific"
+    description: "Radio New Zealand sports desk covering the All Blacks, Super Rugby, cricket, and international sport."
+
+  - id: the-guardian-sport
+    name: "The Guardian (Sport)"
+    url: "https://www.theguardian.com/sport/rss"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports"
+      - "sports/football"
+      - "sports/rugby"
+      - "sports/formula-1"
+      - "sports/nfl"
+      - "sports/nba"
+    region: "Global"
+    description: "Paywall-free international sports journalism spanning football, rugby, F1, tennis, cricket, and US leagues."
+
+  - id: cbs-sports
+    name: "CBS Sports (Top Headlines)"
+    url: "https://www.cbssports.com/rss/headlines/"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports"
+      - "sports/nfl"
+      - "sports/nba"
+      - "sports/baseball"
+      - "sports/nhl"
+      - "sports/college-sports-ncaa"
+    region: "US"
+    description: "Free-to-read US sports headlines across the NFL, NBA, MLB, NHL, college sports, golf, and soccer."
+
+  - id: cbs-sports-nfl
+    name: "CBS Sports (NFL)"
+    url: "https://www.cbssports.com/rss/headlines/nfl/"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/nfl"
+    region: "US"
+    description: "Dedicated CBS Sports NFL headlines, injury updates, draft coverage, and game analysis."
+
+  - id: espn-top-news
+    name: "ESPN (Top Headlines)"
+    url: "https://www.espn.com/espn/rss/news"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports"
+      - "sports/nfl"
+      - "sports/nba"
+      - "sports/baseball"
+      - "sports/nhl"
+      - "sports/college-sports-ncaa"
+    region: "US"
+    description: "Top breaking US and international sports news from ESPN."
+
+  - id: espn-nfl
+    name: "ESPN (NFL)"
+    url: "https://www.espn.com/espn/rss/nfl/news"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/nfl"
+    region: "US"
+    description: "Dedicated ESPN NFL news, trades, game recaps, and team reporting."
+
+  - id: espn-nba
+    name: "ESPN (NBA)"
+    url: "https://www.espn.com/espn/rss/nba/news"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/nba"
+      - "sports/basketball"
+    region: "US"
+    description: "Dedicated ESPN NBA news, game coverage, and league analysis."
+
+  - id: espn-mlb
+    name: "ESPN (MLB)"
+    url: "https://www.espn.com/espn/rss/mlb/news"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/baseball"
+    region: "US"
+    description: "Dedicated ESPN Major League Baseball reporting, scores, and analysis."
+
+  - id: espn-nhl
+    name: "ESPN (NHL)"
+    url: "https://www.espn.com/espn/rss/nhl/news"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/nhl"
+    region: "US"
+    description: "Dedicated ESPN NHL hockey news, trades, and playoff coverage."
+
+  - id: espn-soccer
+    name: "ESPN (Soccer & MLS)"
+    url: "https://www.espn.com/espn/rss/soccer/news"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/mls"
+      - "sports/football"
+    region: "US"
+    description: "ESPN soccer coverage spanning MLS, USMNT/USWNT, Premier League, and Champions League."
+
+  - id: espn-ncf
+    name: "ESPN (College Football)"
+    url: "https://www.espn.com/espn/rss/ncf/news"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/college-sports-ncaa"
+    region: "US"
+    description: "Dedicated ESPN NCAA college football reporting, rankings, and conference news."
+
+  - id: cbs-sports-mlb
+    name: "CBS Sports (MLB)"
+    url: "https://www.cbssports.com/rss/headlines/mlb/"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/baseball"
+    region: "US"
+    description: "Dedicated CBS Sports Major League Baseball headlines, standings, trades, and game analysis."
+
+  - id: pro-football-rumors
+    name: "Pro Football Rumors"
+    url: "https://www.profootballrumors.com/feed"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/nfl"
+    region: "US"
+    description: "Continuous paywall-free NFL roster moves, signings, trades, and coaching news."
+
+  - id: hoops-rumors
+    name: "Hoops Rumors"
+    url: "https://www.hoopsrumors.com/feed"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/nba"
+    region: "US"
+    description: "Paywall-free NBA roster moves, trade rumors, and free agency tracking."
+
+  - id: pro-hockey-rumors
+    name: "Pro Hockey Rumors"
+    url: "https://www.prohockeyrumors.com/feed"
+    kind: rss
+    category: "Sports"
+    topics:
+      - "sports/nhl"
+    region: "US"
+    description: "Paywall-free NHL transactions, waivers, signings, and league news."
+
+  - id: sb-nation
+    name: "SB Nation"
+    url: "https://www.sbnation.com/rss/index.xml"
+    kind: atom
+    category: "Sports"
+    topics:
+      - "sports"
+      - "sports/nfl"
+      - "sports/nba"
+      - "sports/baseball"
+      - "sports/mls"
+      - "sports/college-sports-ncaa"
+    region: "US"
+    description: "US sports news, analysis, and fan-oriented reporting across major American leagues."
+
+  # ── Arts, Culture & Lifestyle ───────────────────────────────────────────────
+
+  - id: npr-arts-life
+    name: "NPR Arts & Life"
+    url: "https://feeds.npr.org/1008/rss.xml"
+    kind: rss
+    category: "Arts & Culture"
+    topics:
+      - "arts-culture"
+      - "arts-culture/books-literature"
+      - "arts-culture/film-tv"
+      - "arts-culture/music"
+      - "lifestyle-home"
+    region: "US"
+    description: "Culture, books, film, music, and lifestyle features from NPR."
+
+  - id: the-guardian-culture
+    name: "The Guardian (Culture)"
+    url: "https://www.theguardian.com/culture/rss"
+    kind: rss
+    category: "Arts & Culture"
+    topics:
+      - "arts-culture"
+      - "arts-culture/books-literature"
+      - "arts-culture/film-tv"
+      - "arts-culture/music"
+      - "arts-culture/gaming"
+    region: "Global"
+    description: "Paywall-free reviews, essays, and reporting on film, television, books, music, and games."

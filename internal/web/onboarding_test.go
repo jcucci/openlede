@@ -140,8 +140,8 @@ func TestWebOnboardingMultiSelectAncestorCreationAndIdempotency(t *testing.T) {
 		t.Fatalf("POST /onboarding returned %d (%s)", rec.Code, rec.Body.String())
 	}
 	loc := rec.Header().Get("Location")
-	if !strings.HasPrefix(loc, "/?") || !strings.Contains(loc, "status=onboarding_complete") || !strings.Contains(loc, "added=5") {
-		t.Fatalf("unexpected redirect location %q", loc)
+	if !strings.HasPrefix(loc, "/onboarding/sources?") || !strings.Contains(loc, "interests_added=5") || !strings.Contains(loc, "interests_skipped=0") {
+		t.Fatalf("unexpected Step 1 redirect location %q", loc)
 	}
 
 	flat, err := st.ListInterestsFlat(ctx, false)
@@ -485,17 +485,40 @@ func TestWebOnboardingBannerSkipCookieAndCSRF(t *testing.T) {
 		t.Errorf("expected skip cookie to be cleared after onboarding, got %+v", clearedCookie)
 	}
 
-	// GET / with no cookie now hides banner because interests exist, and shows onboarding flash message.
+	// Step 1 redirects to Step 2 (/onboarding/sources) with Step 1 summary banner.
+	step2Rec := httptest.NewRecorder()
+	h.ServeHTTP(step2Rec, httptest.NewRequest(http.MethodGet, doneRec.Header().Get("Location"), nil))
+	if step2Rec.Code != http.StatusOK {
+		t.Fatalf("GET Step 2 redirect target returned %d", step2Rec.Code)
+	}
+	step2Body := step2Rec.Body.String()
+	if !strings.Contains(step2Body, "Step 2: Pick Paywall-Free Sources") || !strings.Contains(step2Body, "Step 1 saved: 2 interests added.") {
+		t.Errorf("expected Step 2 onboarding page with Step 1 summary banner, got body missing it")
+	}
+
+	// Completing Step 2 redirects to / with no onboarding banner and combined completion flash.
+	step2DoneReq := httptest.NewRequest(http.MethodPost, "/onboarding/sources", strings.NewReader(url.Values{
+		"interests_added": {"2"},
+		"source_id":       {"nasa-news"},
+	}.Encode()))
+	step2DoneReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	step2DoneReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	step2DoneRec := httptest.NewRecorder()
+	h.ServeHTTP(step2DoneRec, step2DoneReq)
+	if step2DoneRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /onboarding/sources returned %d", step2DoneRec.Code)
+	}
+
 	finalRec := httptest.NewRecorder()
-	h.ServeHTTP(finalRec, httptest.NewRequest(http.MethodGet, doneRec.Header().Get("Location"), nil))
+	h.ServeHTTP(finalRec, httptest.NewRequest(http.MethodGet, step2DoneRec.Header().Get("Location"), nil))
 	if finalRec.Code != http.StatusOK {
-		t.Fatalf("GET redirect target returned %d", finalRec.Code)
+		t.Fatalf("GET final redirect target returned %d", finalRec.Code)
 	}
 	finalBody := finalRec.Body.String()
 	if strings.Contains(finalBody, "Personalize Your Daily Briefing") {
 		t.Error("onboarding banner should not appear once interests are configured")
 	}
-	if !strings.Contains(finalBody, "Onboarding complete: 2 interests added.") {
+	if !strings.Contains(finalBody, "Onboarding complete: 2 interests and 1 source added.") {
 		t.Errorf("expected onboarding complete flash message, got body missing it")
 	}
 }

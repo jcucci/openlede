@@ -199,10 +199,15 @@
     }
 
     if (saveBtn) {
+      var isOnboarding = saveBtn.getAttribute("data-is-onboarding") === "1";
       if (totalToCreate > 0) {
-        saveBtn.textContent = "Save " + totalToCreate + (totalToCreate === 1 ? " Interest" : " Interests");
+        if (isOnboarding) {
+          saveBtn.textContent = "Save " + totalToCreate + (totalToCreate === 1 ? " Interest" : " Interests") + " & Continue";
+        } else {
+          saveBtn.textContent = "Save " + totalToCreate + (totalToCreate === 1 ? " Interest" : " Interests");
+        }
       } else {
-        saveBtn.textContent = "Save Selected Interests";
+        saveBtn.textContent = isOnboarding ? "Save & Continue to Sources" : "Save Selected Interests";
       }
     }
   }

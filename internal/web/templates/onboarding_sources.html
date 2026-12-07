@@ -1,0 +1,203 @@
+{{template "header" .}}
+
+{{if .Flash}}
+<div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
+{{end}}
+
+<section class="card onboarding-hero">
+  <div class="onboarding-hero-top">
+    <div>
+      <div class="wizard-steps" aria-label="Onboarding progress">
+        <a class="pill wizard-step-done" href="/onboarding">Step 1: Choose Interests &#10003;</a>
+        <span class="pill active">Step 2: Pick Paywall-Free Sources</span>
+      </div>
+      <h1 class="onboarding-title">Pick Your Paywall-Free News Sources</h1>
+      <p class="onboarding-subtitle">
+        Enable trustworthy, paywall-free public broadcasters, open-licensed newsrooms, and community feeds in one click. Sources matching your chosen interests are highlighted below.
+      </p>
+    </div>
+    <div class="onboarding-skip-box">
+      <form class="inline-form" method="post" action="/onboarding/sources">
+        <input type="hidden" name="interests_added" value="{{.InterestsAdded}}">
+        <input type="hidden" name="interests_skipped" value="{{.InterestsSkipped}}">
+        <button class="btn" type="submit">Finish without adding</button>
+      </form>
+    </div>
+  </div>
+</section>
+
+{{if .ErrorMessage}}
+<div class="card catalog-error" role="alert">
+  <strong>Unable to save sources:</strong> {{.ErrorMessage}}
+</div>
+{{end}}
+
+<form method="post" action="/onboarding/sources" class="catalog-form" data-onboarding-sources-form data-source-catalog>
+  <input type="hidden" name="interests_added" value="{{.InterestsAdded}}">
+  <input type="hidden" name="interests_skipped" value="{{.InterestsSkipped}}">
+
+  {{if .RecommendedSources}}
+  <section class="card curated-recommended-section">
+    <div class="curated-sources-header">
+      <div>
+        <h2 class="topic-heading">Recommended for Your Interests ({{len .RecommendedSources}})</h2>
+        <p class="form-intro">
+          Automatically matched to your configured topics. Top matches are pre-selected — uncheck any you don't want or pick more below.
+        </p>
+      </div>
+      <div class="curated-bulk-actions" data-recommended-actions hidden>
+        <button class="btn btn-sm" type="button" data-select-recommended>Select all recommended</button>
+        <button class="btn btn-sm" type="button" data-clear-sources>Clear all</button>
+      </div>
+    </div>
+
+    <div class="curated-sources-grid">
+      {{range .RecommendedSources}}
+      <label class="curated-source-card curated-source-selectable is-recommended{{if .AlreadyAdded}} is-added{{end}}">
+        <div class="curated-source-select-row">
+          {{if .AlreadyAdded}}
+            <input type="checkbox" checked disabled data-source-checkbox data-recommended="1" data-already-added="1">
+          {{else}}
+            <input type="checkbox" name="source_id" value="{{.ID}}"{{if .Preselected}} checked{{end}} data-source-checkbox data-recommended="1" data-already-added="0">
+          {{end}}
+          <div class="curated-source-body">
+            <div class="curated-source-title-wrap">
+              <strong class="curated-source-name">{{.Name}}</strong>
+              <div class="curated-source-badges">
+                {{if .AlreadyAdded}}<span class="pill open-copy">Already added</span>{{end}}
+                {{if .AllowFullCopy}}
+                  <span class="pill open-copy">{{.LicenseBadgeText}}</span>
+                {{else if .IsOpenLicense}}
+                  <span class="pill open-copy">{{.LicenseBadgeText}}</span>
+                  <span class="pill read-badge">Free to read</span>
+                {{else}}
+                  <span class="pill read-badge">Free to read</span>
+                {{end}}
+                <span class="pill">{{.Region}}</span>
+              </div>
+            </div>
+            <p class="curated-source-desc">{{.Description}}</p>
+            {{if .MatchedTopics}}
+            <div class="curated-matched-topics">
+              <span class="matched-label">Matches:</span>
+              {{range .MatchedTopics}}<span class="topic-tag is-match">{{.}}</span>{{end}}
+            </div>
+            {{end}}
+          </div>
+        </div>
+      </label>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  <section class="card">
+    <div class="curated-sources-header">
+      <div>
+        <h2 class="topic-heading">{{if .RecommendedSources}}More Curated Paywall-Free Sources ({{len .OtherSources}}){{else}}Browse Curated Paywall-Free Sources ({{len .OtherSources}}){{end}}</h2>
+        <p class="form-intro">
+          {{if .RecommendedSources}}Add any additional regions, open-licensed outlets, or topic feeds below.{{else}}Filter by category, region, or open license and check any sources you'd like in your daily briefing.{{end}}
+        </p>
+      </div>
+      <div class="curated-sources-count muted" data-source-count aria-live="polite">
+        Showing {{len .OtherSources}} sources
+      </div>
+    </div>
+
+    <div class="curated-filter-bar" data-source-filter-toolbar hidden>
+      <div class="curated-filter-grid">
+        <div class="curated-filter-search">
+          <label for="onboarding-source-q">Filter sources, topics, or regions</label>
+          <input id="onboarding-source-q" type="search" placeholder="Search e.g. bbc, dw, cc-by, science, canada..." data-source-search>
+        </div>
+        <div>
+          <label for="onboarding-source-category">Category</label>
+          <select id="onboarding-source-category" data-source-category>
+            <option value="">All categories</option>
+            {{range .Categories}}
+            <option value="{{.}}">{{.}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div>
+          <label for="onboarding-source-region">Region</label>
+          <select id="onboarding-source-region" data-source-region>
+            <option value="">All regions</option>
+            {{range .Regions}}
+            <option value="{{.}}">{{.}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div>
+          <label for="onboarding-source-license">License</label>
+          <select id="onboarding-source-license" data-source-license>
+            <option value="">All paywall-free</option>
+            <option value="open">CC-BY / Open License</option>
+            <option value="free">Free to read</option>
+          </select>
+        </div>
+      </div>
+      <div class="curated-filter-actions">
+        <button class="btn btn-sm" type="button" data-source-filter-clear hidden>Clear Filters</button>
+      </div>
+    </div>
+
+    {{if .OtherSources}}
+    <div class="curated-sources-grid" data-source-grid>
+      {{range .OtherSources}}
+      <label class="curated-source-card curated-source-selectable{{if .AlreadyAdded}} is-added{{end}}"
+        data-source-card
+        data-category="{{.Category}}"
+        data-region="{{.Region}}"
+        data-license-type="{{if .IsOpenLicense}}open{{else}}free{{end}}"
+        data-search-text="{{.SearchText}}">
+        <div class="curated-source-select-row">
+          {{if .AlreadyAdded}}
+            <input type="checkbox" checked disabled data-source-checkbox data-recommended="0" data-already-added="1">
+          {{else}}
+            <input type="checkbox" name="source_id" value="{{.ID}}" data-source-checkbox data-recommended="0" data-already-added="0">
+          {{end}}
+          <div class="curated-source-body">
+            <div class="curated-source-title-wrap">
+              <strong class="curated-source-name">{{.Name}}</strong>
+              <div class="curated-source-badges">
+                {{if .AlreadyAdded}}<span class="pill open-copy">Already added</span>{{end}}
+                {{if .AllowFullCopy}}
+                  <span class="pill open-copy">{{.LicenseBadgeText}}</span>
+                {{else if .IsOpenLicense}}
+                  <span class="pill open-copy">{{.LicenseBadgeText}}</span>
+                  <span class="pill read-badge">Free to read</span>
+                {{else}}
+                  <span class="pill read-badge">Free to read</span>
+                {{end}}
+                <span class="pill">{{.Region}}</span>
+                <span class="pill">{{.Category}}</span>
+              </div>
+            </div>
+            <p class="curated-source-desc">{{.Description}}</p>
+            <div class="curated-source-topics">
+              {{range .Topics}}<span class="topic-tag">{{.}}</span>{{end}}
+            </div>
+          </div>
+        </div>
+      </label>
+      {{end}}
+    </div>
+    <p class="muted curated-empty-note" data-source-empty hidden>No curated sources match your current filters.</p>
+    {{else}}
+    <p class="muted">Every curated source in the directory is already highlighted in your recommendations above.</p>
+    {{end}}
+  </section>
+
+  <div class="card catalog-action-bar">
+    <div class="catalog-selection-status" data-sources-selection-summary aria-live="polite">
+      Choose any paywall-free sources above, then finish onboarding.
+    </div>
+    <div class="catalog-action-buttons">
+      <a class="btn" href="/onboarding">&larr; Back to Interests</a>
+      <button class="btn btn-primary" type="submit" data-sources-save-btn>Add Selected Sources &amp; Finish</button>
+    </div>
+  </div>
+</form>
+
+{{template "footer" .}}
