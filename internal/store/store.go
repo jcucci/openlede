@@ -36,6 +36,8 @@ type BlockedDomain struct {
 // Store wraps SQLite persistence for sources, interests, articles, stories, and daily editions.
 type Store struct {
 	db      *sql.DB
+	userID  int64            // effective tenant ID; <= 0 defaults to DefaultUserID (1)
+	derived bool             // true for handles created via ForUser; Close() is a no-op
 	nowFunc func() time.Time // optional clock override for tests; defaults to time.Now
 }
 
@@ -415,13 +417,13 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("enable foreign_keys: %w", err)
 	}
 	if path != ":memory:" {
-		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+		if err := enableWALMode(ctx, db); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("enable WAL mode: %w", err)
 		}
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, userID: DefaultUserID}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -429,304 +431,45 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// enableWALMode switches a file-backed SQLite database to WAL mode, retrying briefly on
+// SQLITE_BUSY because SQLite does not always invoke the busy handler during concurrent
+// journal-mode transitions (e.g. when aggregator + web containers boot simultaneously).
+func enableWALMode(ctx context.Context, db *sql.DB) error {
+	deadline := time.Now().Add(5 * time.Second)
+	backoff := 10 * time.Millisecond
+	for {
+		var mode string
+		err := db.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&mode)
+		if err == nil {
+			return nil
+		}
+		if !isSQLiteBusyErr(err) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < 50*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked")
+}
+
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.derived {
 		return nil
 	}
 	return s.db.Close()
-}
-
-func (s *Store) migrate(ctx context.Context) error {
-	const schema = `
-CREATE TABLE IF NOT EXISTS sources (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	name TEXT NOT NULL,
-	url TEXT NOT NULL UNIQUE,
-	kind TEXT NOT NULL DEFAULT 'auto',
-	license TEXT NOT NULL DEFAULT '',
-	allow_full_copy INTEGER NOT NULL DEFAULT 0,
-	enabled INTEGER NOT NULL DEFAULT 1,
-	last_fetched_at TEXT,
-	last_error TEXT NOT NULL DEFAULT '',
-	last_error_at TEXT,
-	consecutive_failures INTEGER NOT NULL DEFAULT 0,
-	etag TEXT NOT NULL DEFAULT '',
-	last_modified TEXT NOT NULL DEFAULT '',
-	next_retry_at TEXT,
-	created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS interests (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	parent_id INTEGER REFERENCES interests(id) ON DELETE CASCADE,
-	name TEXT NOT NULL,
-	slug TEXT NOT NULL,
-	path TEXT NOT NULL UNIQUE,
-	keywords_json TEXT NOT NULL DEFAULT '[]',
-	exclude_json TEXT NOT NULL DEFAULT '[]',
-	weight REAL NOT NULL DEFAULT 1.0,
-	max_stories INTEGER NOT NULL DEFAULT 0,
-	enabled INTEGER NOT NULL DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS articles (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-	canonical_url TEXT NOT NULL UNIQUE,
-	original_url TEXT NOT NULL,
-	title TEXT NOT NULL,
-	author TEXT NOT NULL DEFAULT '',
-	published_at TEXT NOT NULL,
-	excerpt TEXT NOT NULL DEFAULT '',
-	full_text TEXT NOT NULL DEFAULT '',
-	license TEXT NOT NULL DEFAULT '',
-	allow_copy INTEGER NOT NULL DEFAULT 0,
-	paywall_status TEXT NOT NULL DEFAULT 'free',
-	content_hash TEXT NOT NULL,
-	matched_topics_json TEXT NOT NULL DEFAULT '[]',
-	relevance_score REAL NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC);
-CREATE INDEX IF NOT EXISTS idx_articles_paywall ON articles(paywall_status);
-
-CREATE TABLE IF NOT EXISTS editions (
-	edition_date TEXT PRIMARY KEY,
-	generated_at TEXT NOT NULL,
-	story_count INTEGER NOT NULL DEFAULT 0,
-	article_count INTEGER NOT NULL DEFAULT 0,
-	intro_note TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS stories (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	edition_date TEXT NOT NULL REFERENCES editions(edition_date) ON DELETE CASCADE,
-	cluster_key TEXT NOT NULL DEFAULT '',
-	summary_input_hash TEXT NOT NULL DEFAULT '',
-	primary_topic TEXT NOT NULL,
-	title TEXT NOT NULL,
-	brief_summary TEXT NOT NULL,
-	detailed_summary TEXT NOT NULL,
-	score REAL NOT NULL DEFAULT 0,
-	provider TEXT NOT NULL DEFAULT 'extractive',
-	prompt_tokens INTEGER NOT NULL DEFAULT 0,
-	completion_tokens INTEGER NOT NULL DEFAULT 0,
-	cost_usd REAL NOT NULL DEFAULT 0,
-	cost_known INTEGER NOT NULL DEFAULT 0,
-	is_update INTEGER NOT NULL DEFAULT 0,
-	previous_edition_date TEXT NOT NULL DEFAULT '',
-	cluster_signature TEXT NOT NULL DEFAULT '',
-	read_at TEXT,
-	saved INTEGER NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_stories_edition ON stories(edition_date, score DESC);
-
-CREATE TABLE IF NOT EXISTS story_articles (
-	story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
-	article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-	PRIMARY KEY (story_id, article_id)
-);
-CREATE INDEX IF NOT EXISTS idx_story_articles_article ON story_articles(article_id);
-
-CREATE TABLE IF NOT EXISTS published_articles (
-	edition_date TEXT NOT NULL,
-	article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-	content_hash TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (edition_date, article_id, content_hash)
-);
-CREATE INDEX IF NOT EXISTS idx_published_articles_date ON published_articles(edition_date, article_id, content_hash);
-CREATE INDEX IF NOT EXISTS idx_published_articles_article ON published_articles(article_id, edition_date, content_hash);
-
-CREATE TABLE IF NOT EXISTS published_stories (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	edition_date TEXT NOT NULL,
-	primary_topic TEXT NOT NULL,
-	title TEXT NOT NULL,
-	brief_summary TEXT NOT NULL,
-	cluster_signature TEXT NOT NULL DEFAULT '',
-	score REAL NOT NULL DEFAULT 0,
-	embedding BLOB,
-	embedding_model TEXT NOT NULL DEFAULT '',
-	UNIQUE(edition_date, title, cluster_signature)
-);
-CREATE INDEX IF NOT EXISTS idx_published_stories_edition ON published_stories(edition_date DESC, score DESC);
-
-CREATE TABLE IF NOT EXISTS article_embeddings (
-	article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
-	model TEXT NOT NULL,
-	content_hash TEXT NOT NULL DEFAULT '',
-	dimensions INTEGER NOT NULL DEFAULT 0,
-	vector BLOB NOT NULL,
-	updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_article_embeddings_model ON article_embeddings(model);
-
-CREATE TABLE IF NOT EXISTS interest_embeddings (
-	interest_id INTEGER PRIMARY KEY REFERENCES interests(id) ON DELETE CASCADE,
-	model TEXT NOT NULL,
-	text_hash TEXT NOT NULL,
-	dimensions INTEGER NOT NULL DEFAULT 0,
-	vector BLOB NOT NULL,
-	updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_interest_embeddings_model ON interest_embeddings(model);
-
-CREATE TABLE IF NOT EXISTS meta (
-	key TEXT PRIMARY KEY,
-	value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS blocked_domains (
-	domain TEXT PRIMARY KEY,
-	created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ai_usage (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	created_at TEXT NOT NULL,
-	operation TEXT NOT NULL,
-	provider TEXT NOT NULL,
-	model TEXT NOT NULL DEFAULT '',
-	story_id INTEGER REFERENCES stories(id) ON DELETE SET NULL,
-	prompt_tokens INTEGER NOT NULL DEFAULT 0,
-	completion_tokens INTEGER NOT NULL DEFAULT 0,
-	cost_usd REAL NOT NULL DEFAULT 0,
-	cost_known INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_ai_usage_story ON ai_usage(story_id);
-CREATE INDEX IF NOT EXISTS idx_ai_usage_op_created ON ai_usage(operation, created_at DESC);
-`
-	if _, err := s.db.ExecContext(ctx, schema); err != nil {
-		return fmt.Errorf("apply schema: %w", err)
-	}
-	return s.ensureStoryColumns(ctx)
-}
-
-func (s *Store) ensureStoryColumns(ctx context.Context) error {
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire connection for migration: %w", err)
-	}
-	defer conn.Close()
-
-	// Use BEGIN IMMEDIATE so concurrent containers (e.g. aggregator + web) serialize
-	// schema inspection, ALTER TABLE, and legacy history backfill under busy_timeout.
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return fmt.Errorf("begin migration transaction: %w", err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
-		}
-	}()
-
-	if err := ensureSourceColumnsTx(ctx, conn); err != nil {
-		return err
-	}
-	if err := ensureInterestColumnsTx(ctx, conn); err != nil {
-		return err
-	}
-	if err := ensurePublishedStoryColumnsTx(ctx, conn); err != nil {
-		return err
-	}
-
-	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(stories)`)
-	if err != nil {
-		return fmt.Errorf("inspect stories table: %w", err)
-	}
-	existing := make(map[string]struct{})
-	for rows.Next() {
-		var cid int
-		var name, colType string
-		var notNull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan stories table_info: %w", err)
-		}
-		existing[name] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	migrations := []struct {
-		column string
-		ddl    string
-	}{
-		{"is_update", `ALTER TABLE stories ADD COLUMN is_update INTEGER NOT NULL DEFAULT 0`},
-		{"previous_edition_date", `ALTER TABLE stories ADD COLUMN previous_edition_date TEXT NOT NULL DEFAULT ''`},
-		{"cluster_signature", `ALTER TABLE stories ADD COLUMN cluster_signature TEXT NOT NULL DEFAULT ''`},
-		{"cluster_key", `ALTER TABLE stories ADD COLUMN cluster_key TEXT NOT NULL DEFAULT ''`},
-		{"summary_input_hash", `ALTER TABLE stories ADD COLUMN summary_input_hash TEXT NOT NULL DEFAULT ''`},
-		{"read_at", `ALTER TABLE stories ADD COLUMN read_at TEXT`},
-		{"saved", `ALTER TABLE stories ADD COLUMN saved INTEGER NOT NULL DEFAULT 0`},
-		{"prompt_tokens", `ALTER TABLE stories ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0`},
-		{"completion_tokens", `ALTER TABLE stories ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0`},
-		{"cost_usd", `ALTER TABLE stories ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0`},
-		{"cost_known", `ALTER TABLE stories ADD COLUMN cost_known INTEGER NOT NULL DEFAULT 0`},
-	}
-	for _, m := range migrations {
-		if _, ok := existing[m.column]; ok {
-			continue
-		}
-		if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
-			return fmt.Errorf("add stories.%s: %w", m.column, err)
-		}
-	}
-
-	if err := backfillStoryClusterKeys(ctx, conn); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_stories_edition_cluster ON stories(edition_date, cluster_key)`); err != nil {
-		return fmt.Errorf("create idx_stories_edition_cluster: %w", err)
-	}
-	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_stories_saved ON stories(saved, edition_date DESC, score DESC)`); err != nil {
-		return fmt.Errorf("create idx_stories_saved: %w", err)
-	}
-	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_stories_topic ON stories(primary_topic, edition_date DESC, score DESC)`); err != nil {
-		return fmt.Errorf("create idx_stories_topic: %w", err)
-	}
-
-	if err := ensureStoriesFTSTx(ctx, conn); err != nil {
-		return err
-	}
-
-	var backfilled string
-	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'pub_history_backfilled'`).Scan(&backfilled)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("check pub_history_backfilled: %w", err)
-	}
-	if backfilled != "1" {
-		if _, err := conn.ExecContext(ctx, `
-INSERT OR IGNORE INTO published_articles (edition_date, article_id, content_hash)
-SELECT s.edition_date, sa.article_id, a.content_hash
-FROM story_articles sa
-JOIN stories s ON s.id = sa.story_id
-JOIN articles a ON a.id = sa.article_id`); err != nil {
-			return fmt.Errorf("backfill published_articles: %w", err)
-		}
-		if _, err := conn.ExecContext(ctx, `
-INSERT OR IGNORE INTO published_stories (edition_date, primary_topic, title, brief_summary, cluster_signature, score)
-SELECT edition_date, primary_topic, title, brief_summary, cluster_signature, score
-FROM stories`); err != nil {
-			return fmt.Errorf("backfill published_stories: %w", err)
-		}
-		if _, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('pub_history_backfilled', '1')`); err != nil {
-			return fmt.Errorf("mark pub_history_backfilled: %w", err)
-		}
-	}
-
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return fmt.Errorf("commit migration transaction: %w", err)
-	}
-	committed = true
-	return nil
 }
 
 func ensureSourceColumnsTx(ctx context.Context, conn *sql.Conn) error {
@@ -928,8 +671,8 @@ SELECT s.id,
            FROM (
                SELECT DISTINCT src.name
                FROM story_articles sa
-               JOIN articles a ON a.id = sa.article_id
-               JOIN sources src ON src.id = a.source_id
+               JOIN articles a ON a.id = sa.article_id AND a.user_id = s.user_id
+               JOIN sources src ON src.id = a.source_id AND src.user_id = s.user_id
                WHERE sa.story_id = s.id
                ORDER BY src.name ASC
            )
@@ -1081,11 +824,12 @@ func ClusterKeyFromArticles(articles []Article) string {
 	return ClusterKeyFromURLs(ids)
 }
 
-// SeedFromConfig seeds initial sources and interests ONLY once per database (so deletions
+// SeedFromConfig seeds initial sources and interests ONLY once per user (so deletions
 // or edits made via the Web UI / CLI are never resurrected on restart).
 func (s *Store) SeedFromConfig(ctx context.Context, cfg *config.Config) error {
+	seedKey := s.userMetaKey(metaKeyConfigSeeded)
 	var seeded string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'config_seeded'`).Scan(&seeded)
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, seedKey).Scan(&seeded)
 	if err == nil && seeded == "1" {
 		return nil
 	}
@@ -1096,14 +840,16 @@ func (s *Store) SeedFromConfig(ctx context.Context, cfg *config.Config) error {
 	if err := s.SyncFromConfig(ctx, cfg); err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('config_seeded', '1')`)
+	_, err = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')`, seedKey)
 	return err
 }
 
 const (
-	metaKeySchedulerState   = "scheduler_state"
-	metaKeyRefreshRequested = "refresh_requested"
-	metaKeyLastRunStats     = "last_run_stats"
+	metaKeyConfigSeeded      = "config_seeded"
+	metaKeySchedulerState    = "scheduler_state"
+	metaKeyRefreshRequested  = "refresh_requested"
+	metaKeyLastRunStats      = "last_run_stats"
+	metaKeyOnboardingSkipped = "onboarding_skipped"
 )
 
 var locationCache sync.Map // map[string]*time.Location
@@ -1120,7 +866,7 @@ func loadLocationCached(name string) (*time.Location, error) {
 	return loc, nil
 }
 
-// SetSchedulerState persists the latest scheduler status into the shared SQLite meta table.
+// SetSchedulerState persists the latest scheduler status into the shared SQLite meta table for this user.
 func (s *Store) SetSchedulerState(ctx context.Context, state SchedulerState) error {
 	if state.UpdatedAt.IsZero() {
 		state.UpdatedAt = time.Now().UTC()
@@ -1131,21 +877,21 @@ func (s *Store) SetSchedulerState(ctx context.Context, state SchedulerState) err
 	}
 	_, err = s.db.ExecContext(ctx,
 		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
-		metaKeySchedulerState, string(raw),
+		s.userMetaKey(metaKeySchedulerState), string(raw),
 	)
 	return err
 }
 
-// ClearSchedulerState removes the persisted scheduler status (called on graceful shutdown).
+// ClearSchedulerState removes the persisted scheduler status for this user (called on graceful shutdown).
 func (s *Store) ClearSchedulerState(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, metaKeySchedulerState)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, s.userMetaKey(metaKeySchedulerState))
 	return err
 }
 
-// GetSchedulerState returns the last recorded scheduler status, or (nil, nil) if none is stored.
+// GetSchedulerState returns the last recorded scheduler status for this user, or (nil, nil) if none is stored.
 func (s *Store) GetSchedulerState(ctx context.Context) (*SchedulerState, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeySchedulerState).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, s.userMetaKey(metaKeySchedulerState)).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1164,7 +910,7 @@ func (s *Store) GetSchedulerState(ctx context.Context) (*SchedulerState, error) 
 	return &state, nil
 }
 
-// SetLastRunStats persists the most recent ingestion run outcome in SQLite meta.
+// SetLastRunStats persists the most recent ingestion run outcome in SQLite meta for this user.
 func (s *Store) SetLastRunStats(ctx context.Context, stats LastRunStats) error {
 	if stats.CompletedAt.IsZero() {
 		stats.CompletedAt = s.now().UTC()
@@ -1175,15 +921,15 @@ func (s *Store) SetLastRunStats(ctx context.Context, stats LastRunStats) error {
 	}
 	_, err = s.db.ExecContext(ctx,
 		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
-		metaKeyLastRunStats, string(raw),
+		s.userMetaKey(metaKeyLastRunStats), string(raw),
 	)
 	return err
 }
 
-// GetLastRunStats returns the last recorded ingestion run outcome, or (nil, nil) if none is stored.
+// GetLastRunStats returns the last recorded ingestion run outcome for this user, or (nil, nil) if none is stored.
 func (s *Store) GetLastRunStats(ctx context.Context) (*LastRunStats, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyLastRunStats).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, s.userMetaKey(metaKeyLastRunStats)).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1197,10 +943,10 @@ func (s *Store) GetLastRunStats(ctx context.Context) (*LastRunStats, error) {
 	return &stats, nil
 }
 
-// GetRefreshRequest returns the current refresh coordination record, or (nil, nil) if none is stored.
+// GetRefreshRequest returns the current refresh coordination record for this user, or (nil, nil) if none is stored.
 func (s *Store) GetRefreshRequest(ctx context.Context) (*RefreshRequest, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, s.userMetaKey(metaKeyRefreshRequested)).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1214,11 +960,15 @@ func (s *Store) GetRefreshRequest(ctx context.Context) (*RefreshRequest, error) 
 	return &req, nil
 }
 
-// GetRuntimeStatus reads scheduler_state, refresh_requested, and last_run_stats in a single query.
+// GetRuntimeStatus reads scheduler_state, refresh_requested, and last_run_stats for this user in a single query.
 func (s *Store) GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error) {
+	schedKey := s.userMetaKey(metaKeySchedulerState)
+	refreshKey := s.userMetaKey(metaKeyRefreshRequested)
+	lastRunKey := s.userMetaKey(metaKeyLastRunStats)
+
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT key, value FROM meta WHERE key IN (?, ?, ?)`,
-		metaKeySchedulerState, metaKeyRefreshRequested, metaKeyLastRunStats,
+		schedKey, refreshKey, lastRunKey,
 	)
 	if err != nil {
 		return RuntimeStatus{}, err
@@ -1232,7 +982,7 @@ func (s *Store) GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error) {
 			return RuntimeStatus{}, err
 		}
 		switch key {
-		case metaKeySchedulerState:
+		case schedKey:
 			var st SchedulerState
 			if json.Unmarshal([]byte(raw), &st) == nil {
 				if st.Timezone != "" && !st.NextRunAt.IsZero() {
@@ -1242,12 +992,12 @@ func (s *Store) GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error) {
 				}
 				status.Scheduler = &st
 			}
-		case metaKeyRefreshRequested:
+		case refreshKey:
 			var req RefreshRequest
 			if json.Unmarshal([]byte(raw), &req) == nil {
 				status.Refresh = &req
 			}
-		case metaKeyLastRunStats:
+		case lastRunKey:
 			var lr LastRunStats
 			if json.Unmarshal([]byte(raw), &lr) == nil {
 				status.LastRun = &lr
@@ -1260,9 +1010,34 @@ func (s *Store) GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error) {
 	return status, nil
 }
 
-// RequestRefresh atomically enqueues a pending refresh request in SQLite meta for the aggregator.
+// GetOnboardingSkipped reports whether this user dismissed the onboarding prompt.
+func (s *Store) GetOnboardingSkipped(ctx context.Context) (bool, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, s.userMetaKey(metaKeyOnboardingSkipped)).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(raw) == "1", nil
+}
+
+// SetOnboardingSkipped records or clears whether this user dismissed the onboarding prompt.
+func (s *Store) SetOnboardingSkipped(ctx context.Context, skipped bool) error {
+	key := s.userMetaKey(metaKeyOnboardingSkipped)
+	if skipped {
+		_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')`, key)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, key)
+	return err
+}
+
+// RequestRefresh atomically enqueues a pending refresh request in SQLite meta for this user.
 // If a fresh pending or running request already exists, queued is false and the existing record is returned.
 func (s *Store) RequestRefresh(ctx context.Context) (RefreshRequest, bool, error) {
+	refreshKey := s.userMetaKey(metaKeyRefreshRequested)
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return RefreshRequest{}, false, fmt.Errorf("acquire connection for refresh request: %w", err)
@@ -1281,7 +1056,7 @@ func (s *Store) RequestRefresh(ctx context.Context) (RefreshRequest, bool, error
 
 	now := s.now().UTC()
 	var existingRaw string
-	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&existingRaw)
+	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, refreshKey).Scan(&existingRaw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return RefreshRequest{}, false, fmt.Errorf("read refresh request: %w", err)
 	}
@@ -1306,7 +1081,7 @@ func (s *Store) RequestRefresh(ctx context.Context) (RefreshRequest, bool, error
 	}
 	if _, err := conn.ExecContext(ctx,
 		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
-		metaKeyRefreshRequested, string(raw),
+		refreshKey, string(raw),
 	); err != nil {
 		return RefreshRequest{}, false, fmt.Errorf("write refresh request: %w", err)
 	}
@@ -1317,11 +1092,12 @@ func (s *Store) RequestRefresh(ctx context.Context) (RefreshRequest, bool, error
 	return req, true, nil
 }
 
-// ClaimRefreshRequest atomically claims a pending refresh request by transitioning it to "running".
+// ClaimRefreshRequest atomically claims a pending refresh request for this user by transitioning it to "running".
 // Uses a lock-free read fast path when idle so polling incurs zero SQLite write contention.
 func (s *Store) ClaimRefreshRequest(ctx context.Context) (bool, error) {
+	refreshKey := s.userMetaKey(metaKeyRefreshRequested)
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, refreshKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1349,7 +1125,7 @@ func (s *Store) ClaimRefreshRequest(ctx context.Context) (bool, error) {
 		}
 	}()
 
-	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&raw)
+	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, refreshKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1369,7 +1145,7 @@ func (s *Store) ClaimRefreshRequest(ctx context.Context) (bool, error) {
 	}
 	if _, err := conn.ExecContext(ctx,
 		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
-		metaKeyRefreshRequested, string(updated),
+		refreshKey, string(updated),
 	); err != nil {
 		return false, fmt.Errorf("update claimed refresh request: %w", err)
 	}
@@ -1380,9 +1156,10 @@ func (s *Store) ClaimRefreshRequest(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// MarkRefreshRunning marks an ingestion pass as actively running in SQLite meta,
+// MarkRefreshRunning marks an ingestion pass for this user as actively running in SQLite meta,
 // preserving RequestedAt if a pending request was already queued.
 func (s *Store) MarkRefreshRunning(ctx context.Context) error {
+	refreshKey := s.userMetaKey(metaKeyRefreshRequested)
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire connection for mark running: %w", err)
@@ -1405,7 +1182,7 @@ func (s *Store) MarkRefreshRunning(ctx context.Context) error {
 		StartedAt: now,
 	}
 	var existingRaw string
-	if err := conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&existingRaw); err == nil {
+	if err := conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, refreshKey).Scan(&existingRaw); err == nil {
 		var existing RefreshRequest
 		if json.Unmarshal([]byte(existingRaw), &existing) == nil && !existing.RequestedAt.IsZero() {
 			req.RequestedAt = existing.RequestedAt
@@ -1418,7 +1195,7 @@ func (s *Store) MarkRefreshRunning(ctx context.Context) error {
 	}
 	if _, err := conn.ExecContext(ctx,
 		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
-		metaKeyRefreshRequested, string(raw),
+		refreshKey, string(raw),
 	); err != nil {
 		return fmt.Errorf("write running refresh state: %w", err)
 	}
@@ -1429,9 +1206,10 @@ func (s *Store) MarkRefreshRunning(ctx context.Context) error {
 	return nil
 }
 
-// ClearRunningRefresh clears the refresh coordination record if it is currently marked "running"
+// ClearRunningRefresh clears the refresh coordination record for this user if it is currently marked "running"
 // (or malformed), leaving any newly queued "pending" request intact.
 func (s *Store) ClearRunningRefresh(ctx context.Context) error {
+	refreshKey := s.userMetaKey(metaKeyRefreshRequested)
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire connection for clear running: %w", err)
@@ -1449,7 +1227,7 @@ func (s *Store) ClearRunningRefresh(ctx context.Context) error {
 	}()
 
 	var raw string
-	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, metaKeyRefreshRequested).Scan(&raw)
+	err = conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, refreshKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -1462,7 +1240,7 @@ func (s *Store) ClearRunningRefresh(ctx context.Context) error {
 		return nil
 	}
 
-	if _, err := conn.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, metaKeyRefreshRequested); err != nil {
+	if _, err := conn.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, refreshKey); err != nil {
 		return fmt.Errorf("delete running refresh state: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
@@ -1522,10 +1300,11 @@ func (s *Store) syncInterestTree(ctx context.Context, parentID *int64, parentPat
 	kwJSON := marshalStringSlice(node.Keywords)
 	exJSON := marshalStringSlice(node.Exclude)
 
+	uid := s.effectiveUserID()
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO interests (parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-ON CONFLICT(path) DO UPDATE SET
+INSERT INTO interests (user_id, parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+ON CONFLICT(user_id, path) DO UPDATE SET
 	parent_id = excluded.parent_id,
 	name = excluded.name,
 	slug = excluded.slug,
@@ -1533,14 +1312,14 @@ ON CONFLICT(path) DO UPDATE SET
 	exclude_json = excluded.exclude_json,
 	weight = excluded.weight,
 	max_stories = excluded.max_stories`,
-		parentID, node.Name, slug, path, kwJSON, exJSON, weight, maxStories,
+		uid, parentID, node.Name, slug, path, kwJSON, exJSON, weight, maxStories,
 	)
 	if err != nil {
 		return fmt.Errorf("sync interest %q: %w", path, err)
 	}
 
 	var id int64
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM interests WHERE path = ?`, path).Scan(&id); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM interests WHERE user_id = ? AND path = ?`, uid, path).Scan(&id); err != nil {
 		return fmt.Errorf("lookup interest %q: %w", path, err)
 	}
 
@@ -1592,7 +1371,7 @@ func scanSource(scanner interface{ Scan(...any) error }) (Source, error) {
 }
 
 func (s *Store) GetSource(ctx context.Context, id int64) (*Source, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+sourceSelectColumns+` FROM sources WHERE id = ? AND user_id = ?`, id, s.effectiveUserID())
 	src, err := scanSource(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -1604,13 +1383,13 @@ func (s *Store) GetSource(ctx context.Context, id int64) (*Source, error) {
 }
 
 func (s *Store) ListSources(ctx context.Context, onlyEnabled bool) ([]Source, error) {
-	query := `SELECT ` + sourceSelectColumns + ` FROM sources`
+	query := `SELECT ` + sourceSelectColumns + ` FROM sources WHERE user_id = ?`
 	if onlyEnabled {
-		query += ` WHERE enabled = 1`
+		query += ` AND enabled = 1`
 	}
 	query += ` ORDER BY name ASC`
 
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.db.QueryContext(ctx, query, s.effectiveUserID())
 	if err != nil {
 		return nil, err
 	}
@@ -1639,8 +1418,9 @@ func (s *Store) AddSource(ctx context.Context, src Source) (int64, error) {
 		src.Kind = "auto"
 	}
 	res, err := s.db.ExecContext(ctx, `
-INSERT INTO sources (name, url, kind, license, allow_full_copy, enabled, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)`,
+INSERT INTO sources (user_id, name, url, kind, license, allow_full_copy, enabled, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		s.effectiveUserID(),
 		strings.TrimSpace(src.Name),
 		srcURL,
 		src.Kind,
@@ -1672,13 +1452,14 @@ func (s *Store) ImportSources(ctx context.Context, sources []Source) (ImportSour
 	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.PrepareContext(ctx, `
-INSERT OR IGNORE INTO sources (name, url, kind, license, allow_full_copy, enabled, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)`)
+INSERT OR IGNORE INTO sources (user_id, name, url, kind, license, allow_full_copy, enabled, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return ImportSourcesResult{}, err
 	}
 	defer stmt.Close()
 
+	uid := s.effectiveUserID()
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	var result ImportSourcesResult
 	for _, src := range sources {
@@ -1696,6 +1477,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`)
 			kind = "auto"
 		}
 		res, err := stmt.ExecContext(ctx,
+			uid,
 			name,
 			srcURL,
 			kind,
@@ -1725,16 +1507,18 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`)
 }
 
 func (s *Store) SetSourceEnabled(ctx context.Context, id int64, enabled bool) error {
+	uid := s.effectiveUserID()
 	if enabled {
-		_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = 1, next_retry_at = NULL WHERE id = ?`, id)
+		_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = 1, next_retry_at = NULL WHERE id = ? AND user_id = ?`, id, uid)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = 0 WHERE id = ?`, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE sources SET enabled = 0 WHERE id = ? AND user_id = ?`, id, uid)
 	return err
 }
 
 // DeleteSource removes a source and cleans up any stories left without articles.
 func (s *Store) DeleteSource(ctx context.Context, id int64) error {
+	uid := s.effectiveUserID()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1745,7 +1529,8 @@ func (s *Store) DeleteSource(ctx context.Context, id int64) error {
 SELECT DISTINCT sa.story_id
 FROM story_articles sa
 JOIN articles a ON a.id = sa.article_id
-WHERE a.source_id = ?`, id)
+JOIN stories st ON st.id = sa.story_id
+WHERE a.source_id = ? AND a.user_id = ? AND st.user_id = ?`, id, uid, uid)
 	if err != nil {
 		return err
 	}
@@ -1764,23 +1549,35 @@ WHERE a.source_id = ?`, id)
 	}
 	affectedRows.Close()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sources WHERE id = ?`, id); err != nil {
+	res, err := tx.ExecContext(ctx, `DELETE FROM sources WHERE id = ? AND user_id = ?`, id, uid)
+	if err != nil {
 		return err
+	}
+	if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+		return tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM stories
-WHERE id NOT IN (SELECT DISTINCT story_id FROM story_articles)`); err != nil {
+WHERE user_id = ?
+  AND NOT EXISTS (SELECT 1 FROM story_articles sa WHERE sa.story_id = stories.id)`, uid); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE editions
-SET story_count = (SELECT COUNT(*) FROM stories WHERE stories.edition_date = editions.edition_date),
+SET story_count = (
+        SELECT COUNT(*)
+        FROM stories
+        WHERE stories.user_id = editions.user_id
+          AND stories.edition_date = editions.edition_date
+    ),
     article_count = (
         SELECT COUNT(DISTINCT sa.article_id)
         FROM stories st
         JOIN story_articles sa ON sa.story_id = st.id
-        WHERE st.edition_date = editions.edition_date
-    )`); err != nil {
+        WHERE st.user_id = editions.user_id
+          AND st.edition_date = editions.edition_date
+    )
+WHERE user_id = ?`, uid); err != nil {
 		return err
 	}
 	for _, sid := range affectedStoryIDs {
@@ -1792,6 +1589,7 @@ SET story_count = (SELECT COUNT(*) FROM stories WHERE stories.edition_date = edi
 }
 
 func (s *Store) upsertSourceAndReindexFTS(ctx context.Context, name, srcURL, kind, license string, allowFullCopy, enabled bool) error {
+	uid := s.effectiveUserID()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1800,7 +1598,7 @@ func (s *Store) upsertSourceAndReindexFTS(ctx context.Context, name, srcURL, kin
 
 	var existingID int64
 	var existingName string
-	err = tx.QueryRowContext(ctx, `SELECT id, name FROM sources WHERE url = ?`, srcURL).Scan(&existingID, &existingName)
+	err = tx.QueryRowContext(ctx, `SELECT id, name FROM sources WHERE user_id = ? AND url = ?`, uid, srcURL).Scan(&existingID, &existingName)
 	foundExisting := false
 	switch {
 	case err == nil:
@@ -1811,34 +1609,35 @@ func (s *Store) upsertSourceAndReindexFTS(ctx context.Context, name, srcURL, kin
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO sources (name, url, kind, license, allow_full_copy, enabled, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(url) DO UPDATE SET
+INSERT INTO sources (user_id, name, url, kind, license, allow_full_copy, enabled, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(user_id, url) DO UPDATE SET
 	name = excluded.name,
 	kind = excluded.kind,
 	license = excluded.license,
 	allow_full_copy = excluded.allow_full_copy,
 	enabled = excluded.enabled`,
-		name, srcURL, kind, license,
+		uid, name, srcURL, kind, license,
 		boolToInt(allowFullCopy), boolToInt(enabled), time.Now().UTC().Format(time.RFC3339),
 	); err != nil {
 		return err
 	}
 
 	if foundExisting && existingName != name {
-		if err := reindexStoriesForSourceTx(ctx, tx, existingID); err != nil {
+		if err := reindexStoriesForSourceTx(ctx, tx, uid, existingID); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func reindexStoriesForSourceTx(ctx context.Context, tx *sql.Tx, sourceID int64) error {
+func reindexStoriesForSourceTx(ctx context.Context, tx *sql.Tx, userID, sourceID int64) error {
 	rows, err := tx.QueryContext(ctx, `
 SELECT DISTINCT sa.story_id
 FROM story_articles sa
 JOIN articles a ON a.id = sa.article_id
-WHERE a.source_id = ?`, sourceID)
+JOIN stories st ON st.id = sa.story_id
+WHERE a.source_id = ? AND a.user_id = ? AND st.user_id = ?`, sourceID, userID, userID)
 	if err != nil {
 		return err
 	}
@@ -1873,7 +1672,7 @@ SET last_fetched_at = ?,
     last_error_at = NULL,
     consecutive_failures = 0,
     next_retry_at = NULL
-WHERE id = ?`, when.UTC().Format(time.RFC3339), id)
+WHERE id = ? AND user_id = ?`, when.UTC().Format(time.RFC3339), id, s.effectiveUserID())
 	return err
 }
 
@@ -1889,11 +1688,12 @@ SET last_fetched_at = ?,
     etag = ?,
     last_modified = ?,
     next_retry_at = NULL
-WHERE id = ?`,
+WHERE id = ? AND user_id = ?`,
 		when.UTC().Format(time.RFC3339),
 		sanitizeHTTPValidator(etag),
 		sanitizeHTTPValidator(lastModified),
 		id,
+		s.effectiveUserID(),
 	)
 	return err
 }
@@ -1901,6 +1701,7 @@ WHERE id = ?`,
 // RecordSourceFetchError increments a source's consecutive failure count, records the sanitized
 // error message and timestamp, and schedules the next retry using exponential backoff.
 func (s *Store) RecordSourceFetchError(ctx context.Context, id int64, when time.Time, errMsg string) (int, time.Time, error) {
+	uid := s.effectiveUserID()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return 0, time.Time{}, fmt.Errorf("acquire connection for source fetch error: %w", err)
@@ -1920,7 +1721,7 @@ func (s *Store) RecordSourceFetchError(ctx context.Context, id int64, when time.
 	}()
 
 	var prevFailures int
-	err = conn.QueryRowContext(ctx, `SELECT consecutive_failures FROM sources WHERE id = ?`, id).Scan(&prevFailures)
+	err = conn.QueryRowContext(ctx, `SELECT consecutive_failures FROM sources WHERE id = ? AND user_id = ?`, id, uid).Scan(&prevFailures)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, time.Time{}, nil
 	}
@@ -1938,12 +1739,13 @@ SET last_error = ?,
     last_error_at = ?,
     consecutive_failures = ?,
     next_retry_at = ?
-WHERE id = ?`,
+WHERE id = ? AND user_id = ?`,
 		sanitizeSourceError(errMsg),
 		whenUTC.Format(time.RFC3339),
 		failures,
 		nextRetry.Format(time.RFC3339),
 		id,
+		uid,
 	); err != nil {
 		return 0, time.Time{}, err
 	}
@@ -1956,7 +1758,7 @@ WHERE id = ?`,
 
 // ResetSourceBackoff clears a source's backoff window so it will be attempted on the next run.
 func (s *Store) ResetSourceBackoff(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sources SET next_retry_at = NULL WHERE id = ?`, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE sources SET next_retry_at = NULL WHERE id = ? AND user_id = ?`, id, s.effectiveUserID())
 	return err
 }
 
@@ -2002,17 +1804,17 @@ var (
 	ErrInvalidInterest = errors.New("invalid interest")
 )
 
-// HasInterests reports whether at least one interest node exists without loading or decoding rows.
+// HasInterests reports whether at least one interest node exists for this user without loading or decoding rows.
 func (s *Store) HasInterests(ctx context.Context) (bool, error) {
 	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM interests)`).Scan(&exists); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM interests WHERE user_id = ?)`, s.effectiveUserID()).Scan(&exists); err != nil {
 		return false, err
 	}
 	return exists != 0, nil
 }
 
 func (s *Store) ListInterestsFlat(ctx context.Context, onlyEnabled bool) ([]Interest, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled FROM interests ORDER BY path ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled FROM interests WHERE user_id = ? ORDER BY path ASC`, s.effectiveUserID())
 	if err != nil {
 		return nil, err
 	}
@@ -2141,18 +1943,19 @@ func (s *Store) AddInterest(ctx context.Context, parentID *int64, name string, k
 	if maxStories < 0 {
 		return 0, fmt.Errorf("%w: interest max_stories must be >= 0", ErrInvalidInterest)
 	}
+	uid := s.effectiveUserID()
 	path := name
 	if parentID != nil {
 		var parentPath string
-		if err := s.db.QueryRowContext(ctx, `SELECT path FROM interests WHERE id = ?`, *parentID).Scan(&parentPath); err != nil {
+		if err := s.db.QueryRowContext(ctx, `SELECT path FROM interests WHERE id = ? AND user_id = ?`, *parentID, uid).Scan(&parentPath); err != nil {
 			return 0, fmt.Errorf("parent interest not found: %w", err)
 		}
 		path = parentPath + " > " + name
 	}
 	res, err := s.db.ExecContext(ctx, `
-INSERT INTO interests (parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-		parentID, name, config.Slugify(name), path, marshalStringSlice(keywords), marshalStringSlice(exclude), weight, maxStories,
+INSERT INTO interests (user_id, parent_id, name, slug, path, keywords_json, exclude_json, weight, max_stories, enabled)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+		uid, parentID, name, config.Slugify(name), path, marshalStringSlice(keywords), marshalStringSlice(exclude), weight, maxStories,
 	)
 	if err != nil {
 		return 0, err
@@ -2195,9 +1998,10 @@ func (s *Store) UpdateInterest(ctx context.Context, id int64, name string, keywo
 		}
 	}()
 
+	uid := s.effectiveUserID()
 	var parentID sql.NullInt64
 	var oldPath string
-	err = conn.QueryRowContext(ctx, `SELECT parent_id, path FROM interests WHERE id = ?`, id).Scan(&parentID, &oldPath)
+	err = conn.QueryRowContext(ctx, `SELECT parent_id, path FROM interests WHERE id = ? AND user_id = ?`, id, uid).Scan(&parentID, &oldPath)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrInterestNotFound
 	}
@@ -2208,7 +2012,7 @@ func (s *Store) UpdateInterest(ctx context.Context, id int64, name string, keywo
 	newPath := name
 	if parentID.Valid {
 		var parentPath string
-		if err := conn.QueryRowContext(ctx, `SELECT path FROM interests WHERE id = ?`, parentID.Int64).Scan(&parentPath); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT path FROM interests WHERE id = ? AND user_id = ?`, parentID.Int64, uid).Scan(&parentPath); err != nil {
 			return fmt.Errorf("lookup parent interest %d: %w", parentID.Int64, err)
 		}
 		newPath = parentPath + " > " + name
@@ -2222,8 +2026,8 @@ func (s *Store) UpdateInterest(ctx context.Context, id int64, name string, keywo
 		if _, err := conn.ExecContext(ctx, `
 UPDATE interests
 SET name = ?, slug = ?, keywords_json = ?, exclude_json = ?, weight = ?, max_stories = ?
-WHERE id = ?`,
-			name, slug, kwJSON, exJSON, weight, maxStories, id,
+WHERE id = ? AND user_id = ?`,
+			name, slug, kwJSON, exJSON, weight, maxStories, id, uid,
 		); err != nil {
 			return err
 		}
@@ -2243,13 +2047,14 @@ WHERE id = ?`,
 WITH RECURSIVE subtree(id, parent_id, name, depth) AS (
 	SELECT id, parent_id, name, 1
 	FROM interests
-	WHERE parent_id = ?
+	WHERE parent_id = ? AND user_id = ?
 	UNION ALL
 	SELECT i.id, i.parent_id, i.name, s.depth + 1
 	FROM interests i
 	JOIN subtree s ON i.parent_id = s.id
+	WHERE i.user_id = ?
 )
-SELECT id, parent_id, name FROM subtree ORDER BY depth ASC, id ASC`, id)
+SELECT id, parent_id, name FROM subtree ORDER BY depth ASC, id ASC`, id, uid, uid)
 	if err != nil {
 		return err
 	}
@@ -2281,7 +2086,7 @@ SELECT id, parent_id, name FROM subtree ORDER BY depth ASC, id ASC`, id)
 	// Ensure none of the target paths collide with any row outside the renamed subtree.
 	for _, nid := range orderedIDs {
 		var conflictID int64
-		err := conn.QueryRowContext(ctx, `SELECT id FROM interests WHERE path = ?`, newPaths[nid]).Scan(&conflictID)
+		err := conn.QueryRowContext(ctx, `SELECT id FROM interests WHERE user_id = ? AND path = ?`, uid, newPaths[nid]).Scan(&conflictID)
 		if err == nil {
 			if _, inSubtree := newPaths[conflictID]; !inSubtree {
 				return fmt.Errorf("%w: %q", ErrInterestConflict, newPaths[nid])
@@ -2292,11 +2097,11 @@ SELECT id, parent_id, name FROM subtree ORDER BY depth ASC, id ASC`, id)
 	}
 
 	// Assign temporary unique paths within the transaction when updating a subtree
-	// so intermediate updates cannot trip UNIQUE(path) on self-overlapping renames.
+	// so intermediate updates cannot trip UNIQUE(user_id, path) on self-overlapping renames.
 	if len(descendants) > 0 {
 		for _, nid := range orderedIDs {
 			tmpPath := fmt.Sprintf("\x00rename:%d:%d", id, nid)
-			if _, err := conn.ExecContext(ctx, `UPDATE interests SET path = ? WHERE id = ?`, tmpPath, nid); err != nil {
+			if _, err := conn.ExecContext(ctx, `UPDATE interests SET path = ? WHERE id = ? AND user_id = ?`, tmpPath, nid, uid); err != nil {
 				return err
 			}
 		}
@@ -2305,13 +2110,13 @@ SELECT id, parent_id, name FROM subtree ORDER BY depth ASC, id ASC`, id)
 	if _, err := conn.ExecContext(ctx, `
 UPDATE interests
 SET name = ?, slug = ?, path = ?, keywords_json = ?, exclude_json = ?, weight = ?, max_stories = ?
-WHERE id = ?`,
-		name, slug, newPath, kwJSON, exJSON, weight, maxStories, id,
+WHERE id = ? AND user_id = ?`,
+		name, slug, newPath, kwJSON, exJSON, weight, maxStories, id, uid,
 	); err != nil {
 		return err
 	}
 	for _, d := range descendants {
-		if _, err := conn.ExecContext(ctx, `UPDATE interests SET path = ? WHERE id = ?`, newPaths[d.id], d.id); err != nil {
+		if _, err := conn.ExecContext(ctx, `UPDATE interests SET path = ? WHERE id = ? AND user_id = ?`, newPaths[d.id], d.id, uid); err != nil {
 			return err
 		}
 	}
@@ -2322,9 +2127,9 @@ WHERE id = ?`,
 	return nil
 }
 
-// SetInterestEnabled pauses or enables an interest node. Returns false if no interest with id exists.
+// SetInterestEnabled pauses or enables an interest node. Returns false if no interest with id exists for this user.
 func (s *Store) SetInterestEnabled(ctx context.Context, id int64, enabled bool) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE interests SET enabled = ? WHERE id = ?`, boolToInt(enabled), id)
+	res, err := s.db.ExecContext(ctx, `UPDATE interests SET enabled = ? WHERE id = ? AND user_id = ?`, boolToInt(enabled), id, s.effectiveUserID())
 	if err != nil {
 		return false, err
 	}
@@ -2336,7 +2141,7 @@ func (s *Store) SetInterestEnabled(ctx context.Context, id int64, enabled bool) 
 }
 
 func (s *Store) DeleteInterest(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM interests WHERE id = ?`, id)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM interests WHERE id = ? AND user_id = ?`, id, s.effectiveUserID())
 	return err
 }
 
@@ -2360,14 +2165,15 @@ func (s *Store) UpsertArticle(ctx context.Context, a Article) (int64, error) {
 		hasKnownPub = 1
 	}
 
+	uid := s.effectiveUserID()
 	var id int64
 	err := s.db.QueryRowContext(ctx, `
 INSERT INTO articles (
-	source_id, canonical_url, original_url, title, author, published_at,
+	user_id, source_id, canonical_url, original_url, title, author, published_at,
 	excerpt, full_text, license, allow_copy, paywall_status, content_hash,
 	matched_topics_json, relevance_score, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(canonical_url) DO UPDATE SET
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(user_id, canonical_url) DO UPDATE SET
 	original_url = excluded.original_url,
 	title = excluded.title,
 	author = CASE WHEN excluded.author != '' THEN excluded.author ELSE articles.author END,
@@ -2384,7 +2190,7 @@ ON CONFLICT(canonical_url) DO UPDATE SET
 	matched_topics_json = excluded.matched_topics_json,
 	relevance_score = excluded.relevance_score
 RETURNING id`,
-		a.SourceID, a.CanonicalURL, a.OriginalURL, a.Title, a.Author, pubStr,
+		uid, a.SourceID, a.CanonicalURL, a.OriginalURL, a.Title, a.Author, pubStr,
 		a.Excerpt, a.FullText, a.License, boolToInt(a.AllowCopy), a.PaywallStatus, a.ContentHash,
 		topicsJSON, a.RelevanceScore, nowStr,
 		hasKnownPub,
@@ -2396,15 +2202,15 @@ RETURNING id`,
 func (s *Store) MarkArticlePaywalled(ctx context.Context, canonicalURL string) error {
 	_, err := s.db.ExecContext(ctx, `
 UPDATE articles SET paywall_status = 'paywalled', allow_copy = 0, full_text = ''
-WHERE canonical_url = ?`, canonicalURL)
+WHERE user_id = ? AND canonical_url = ?`, s.effectiveUserID(), canonicalURL)
 	return err
 }
 
 // --- Paywall Blocked Domains ---
 
-// ListBlockedDomains returns all custom paywall blocked domains persisted in SQLite, sorted alphabetically.
+// ListBlockedDomains returns all custom paywall blocked domains persisted for this user, sorted alphabetically.
 func (s *Store) ListBlockedDomains(ctx context.Context) ([]BlockedDomain, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT domain, created_at FROM blocked_domains ORDER BY domain ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT domain, created_at FROM blocked_domains WHERE user_id = ? ORDER BY domain ASC`, s.effectiveUserID())
 	if err != nil {
 		return nil, err
 	}
@@ -2423,14 +2229,14 @@ func (s *Store) ListBlockedDomains(ctx context.Context) ([]BlockedDomain, error)
 	return out, rows.Err()
 }
 
-// HasBlockedDomain reports whether the normalized domain is present in SQLite blocked_domains.
+// HasBlockedDomain reports whether the normalized domain is present in blocked_domains for this user.
 func (s *Store) HasBlockedDomain(ctx context.Context, rawDomain string) (bool, error) {
 	domain, err := paywall.NormalizeDomain(rawDomain)
 	if err != nil {
 		return false, ErrInvalidDomain
 	}
 	var exists int
-	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM blocked_domains WHERE domain = ?`, domain).Scan(&exists)
+	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM blocked_domains WHERE user_id = ? AND domain = ?`, s.effectiveUserID(), domain).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -2440,15 +2246,15 @@ func (s *Store) HasBlockedDomain(ctx context.Context, rawDomain string) (bool, e
 	return true, nil
 }
 
-// BlockDomainAndMarkArticlesPaywalled atomically persists a custom blocked domain and marks
-// all matching articles (exact domain or subdomain in canonical_url or original_url) as paywalled,
-// clearing allow_copy and any cached full_text.
+// BlockDomainAndMarkArticlesPaywalled atomically persists a custom blocked domain for this user and marks
+// all matching articles belonging to this user as paywalled, clearing allow_copy and any cached full_text.
 func (s *Store) BlockDomainAndMarkArticlesPaywalled(ctx context.Context, rawDomain string) (string, bool, int64, error) {
 	domain, err := paywall.NormalizeDomain(rawDomain)
 	if err != nil {
 		return "", false, 0, ErrInvalidDomain
 	}
 
+	uid := s.effectiveUserID()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", false, 0, err
@@ -2457,8 +2263,8 @@ func (s *Store) BlockDomainAndMarkArticlesPaywalled(ctx context.Context, rawDoma
 
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	res, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO blocked_domains (domain, created_at)
-VALUES (?, ?)`, domain, nowStr)
+INSERT OR IGNORE INTO blocked_domains (user_id, domain, created_at)
+VALUES (?, ?, ?)`, uid, domain, nowStr)
 	if err != nil {
 		return "", false, 0, err
 	}
@@ -2471,9 +2277,10 @@ VALUES (?, ?)`, domain, nowStr)
 	rows, err := tx.QueryContext(ctx, `
 SELECT id, canonical_url, original_url
 FROM articles
-WHERE (paywall_status != 'paywalled' OR allow_copy != 0 OR full_text != '')
+WHERE user_id = ?
+  AND (paywall_status != 'paywalled' OR allow_copy != 0 OR full_text != '')
   AND (LOWER(canonical_url) LIKE ? OR LOWER(original_url) LIKE ?)`,
-		pattern, pattern,
+		uid, pattern, pattern,
 	)
 	if err != nil {
 		return "", false, 0, err
@@ -2507,14 +2314,15 @@ WHERE (paywall_status != 'paywalled' OR allow_copy != 0 OR full_text != '')
 		chunk := matchedIDs[start:end]
 		placeholders := strings.Repeat("?,", len(chunk))
 		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, uid)
+		for _, id := range chunk {
+			args = append(args, id)
 		}
 		upd, err := tx.ExecContext(ctx, fmt.Sprintf(`
 UPDATE articles
 SET paywall_status = 'paywalled', allow_copy = 0, full_text = ''
-WHERE id IN (%s)`, placeholders), args...)
+WHERE user_id = ? AND id IN (%s)`, placeholders), args...)
 		if err != nil {
 			return "", false, 0, err
 		}
@@ -2537,13 +2345,13 @@ func urlMatchesNormalizedDomain(rawURL, normalizedDomain string) bool {
 	return paywall.MatchesDomain(host, normalizedDomain)
 }
 
-// RemoveBlockedDomain deletes a custom paywall blocked domain from SQLite.
+// RemoveBlockedDomain deletes a custom paywall blocked domain for this user from SQLite.
 func (s *Store) RemoveBlockedDomain(ctx context.Context, rawDomain string) (bool, error) {
 	domain, err := paywall.NormalizeDomain(rawDomain)
 	if err != nil {
 		return false, ErrInvalidDomain
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM blocked_domains WHERE domain = ?`, domain)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM blocked_domains WHERE user_id = ? AND domain = ?`, s.effectiveUserID(), domain)
 	if err != nil {
 		return false, err
 	}
@@ -2558,22 +2366,25 @@ func (s *Store) RemoveBlockedDomain(ctx context.Context, rawDomain string) (bool
 func (s *Store) UpdateArticleTopics(ctx context.Context, id int64, matchedTopics []string, score float64) error {
 	_, err := s.db.ExecContext(ctx, `
 UPDATE articles SET matched_topics_json = ?, relevance_score = ?
-WHERE id = ?`, marshalStringSlice(matchedTopics), score, id)
+WHERE id = ? AND user_id = ?`, marshalStringSlice(matchedTopics), score, id, s.effectiveUserID())
 	return err
 }
 
 func (s *Store) ListRecentFreeArticles(ctx context.Context, since time.Time, minScore float64) ([]Article, error) {
+	uid := s.effectiveUserID()
 	rows, err := s.db.QueryContext(ctx, `
 SELECT a.id, a.source_id, src.name, a.canonical_url, a.original_url, a.title, a.author,
        a.published_at, a.excerpt, a.full_text, a.license, a.allow_copy, a.paywall_status,
        a.content_hash, a.matched_topics_json, a.relevance_score, a.created_at
 FROM articles a
 JOIN sources src ON src.id = a.source_id
-WHERE a.paywall_status = 'free'
+WHERE a.user_id = ?
+  AND src.user_id = ?
+  AND a.paywall_status = 'free'
   AND a.published_at >= ?
   AND a.relevance_score >= ?
 ORDER BY a.relevance_score DESC, a.published_at DESC`,
-		since.UTC().Format(time.RFC3339), minScore,
+		uid, uid, since.UTC().Format(time.RFC3339), minScore,
 	)
 	if err != nil {
 		return nil, err
@@ -2591,13 +2402,14 @@ ORDER BY a.relevance_score DESC, a.published_at DESC`,
 	return out, rows.Err()
 }
 
-// PruneOldArticles removes unreferenced articles older than cutoff to bound SQLite size.
+// PruneOldArticles removes unreferenced articles older than cutoff for this user to bound SQLite size.
 func (s *Store) PruneOldArticles(ctx context.Context, olderThan time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
 DELETE FROM articles
-WHERE published_at < ?
-  AND id NOT IN (SELECT DISTINCT article_id FROM story_articles)`,
-		olderThan.UTC().Format(time.RFC3339),
+WHERE user_id = ?
+  AND published_at < ?
+  AND NOT EXISTS (SELECT 1 FROM story_articles sa WHERE sa.article_id = articles.id)`,
+		s.effectiveUserID(), olderThan.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
 		return 0, err
@@ -2607,10 +2419,17 @@ WHERE published_at < ?
 
 // --- Embeddings ---
 
-// UpsertArticleEmbedding stores or replaces the compact float32 embedding blob for an article.
+// UpsertArticleEmbedding stores or replaces the compact float32 embedding blob for an article owned by this user.
 func (s *Store) UpsertArticleEmbedding(ctx context.Context, emb ArticleEmbedding) error {
 	if emb.ArticleID <= 0 || strings.TrimSpace(emb.Model) == "" || len(emb.Vector) == 0 {
 		return nil
+	}
+	var owned int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM articles WHERE id = ? AND user_id = ?`, emb.ArticleID, s.effectiveUserID()).Scan(&owned); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("article %d not found", emb.ArticleID)
+		}
+		return err
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	_, err := s.db.ExecContext(ctx, `
@@ -2627,12 +2446,13 @@ ON CONFLICT(article_id) DO UPDATE SET
 	return err
 }
 
-// GetArticleEmbeddings loads cached embeddings for articleIDs matching model.
+// GetArticleEmbeddings loads cached embeddings for articleIDs owned by this user matching model.
 func (s *Store) GetArticleEmbeddings(ctx context.Context, articleIDs []int64, model string) (map[int64]ArticleEmbedding, error) {
 	out := make(map[int64]ArticleEmbedding)
 	if len(articleIDs) == 0 || strings.TrimSpace(model) == "" {
 		return out, nil
 	}
+	uid := s.effectiveUserID()
 	const chunkSize = 500
 	for start := 0; start < len(articleIDs); start += chunkSize {
 		end := start + chunkSize
@@ -2642,15 +2462,16 @@ func (s *Store) GetArticleEmbeddings(ctx context.Context, articleIDs []int64, mo
 		chunk := articleIDs[start:end]
 		placeholders := strings.Repeat("?,", len(chunk))
 		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, 0, len(chunk)+1)
-		args = append(args, model)
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, uid, model)
 		for _, id := range chunk {
 			args = append(args, id)
 		}
 		query := fmt.Sprintf(`
-SELECT article_id, model, content_hash, dimensions, vector, updated_at
-FROM article_embeddings
-WHERE model = ? AND article_id IN (%s)`, placeholders)
+SELECT ae.article_id, ae.model, ae.content_hash, ae.dimensions, ae.vector, ae.updated_at
+FROM article_embeddings ae
+JOIN articles a ON a.id = ae.article_id
+WHERE a.user_id = ? AND ae.model = ? AND ae.article_id IN (%s)`, placeholders)
 		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
@@ -2674,12 +2495,13 @@ WHERE model = ? AND article_id IN (%s)`, placeholders)
 	return out, nil
 }
 
-// GetArticleEmbeddingsByCanonicalURL loads cached embeddings for canonical URLs matching model.
+// GetArticleEmbeddingsByCanonicalURL loads cached embeddings for canonical URLs owned by this user matching model.
 func (s *Store) GetArticleEmbeddingsByCanonicalURL(ctx context.Context, urls []string, model string) (map[string]ArticleEmbedding, error) {
 	out := make(map[string]ArticleEmbedding)
 	if len(urls) == 0 || strings.TrimSpace(model) == "" {
 		return out, nil
 	}
+	uid := s.effectiveUserID()
 	const chunkSize = 500
 	for start := 0; start < len(urls); start += chunkSize {
 		end := start + chunkSize
@@ -2689,8 +2511,8 @@ func (s *Store) GetArticleEmbeddingsByCanonicalURL(ctx context.Context, urls []s
 		chunk := urls[start:end]
 		placeholders := strings.Repeat("?,", len(chunk))
 		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, 0, len(chunk)+1)
-		args = append(args, model)
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, uid, model)
 		for _, u := range chunk {
 			args = append(args, u)
 		}
@@ -2698,7 +2520,7 @@ func (s *Store) GetArticleEmbeddingsByCanonicalURL(ctx context.Context, urls []s
 SELECT a.canonical_url, ae.article_id, ae.model, ae.content_hash, ae.dimensions, ae.vector, ae.updated_at
 FROM article_embeddings ae
 JOIN articles a ON a.id = ae.article_id
-WHERE ae.model = ? AND a.canonical_url IN (%s)`, placeholders)
+WHERE a.user_id = ? AND ae.model = ? AND a.canonical_url IN (%s)`, placeholders)
 		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
@@ -2723,10 +2545,17 @@ WHERE ae.model = ? AND a.canonical_url IN (%s)`, placeholders)
 	return out, nil
 }
 
-// UpsertInterestEmbedding stores or replaces the cached embedding blob for an interest node.
+// UpsertInterestEmbedding stores or replaces the cached embedding blob for an interest node owned by this user.
 func (s *Store) UpsertInterestEmbedding(ctx context.Context, emb InterestEmbedding) error {
 	if emb.InterestID <= 0 || strings.TrimSpace(emb.Model) == "" || len(emb.Vector) == 0 {
 		return nil
+	}
+	var owned int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM interests WHERE id = ? AND user_id = ?`, emb.InterestID, s.effectiveUserID()).Scan(&owned); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInterestNotFound
+		}
+		return err
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	_, err := s.db.ExecContext(ctx, `
@@ -2743,16 +2572,17 @@ ON CONFLICT(interest_id) DO UPDATE SET
 	return err
 }
 
-// ListInterestEmbeddings loads all cached interest embeddings matching model.
+// ListInterestEmbeddings loads all cached interest embeddings for this user matching model.
 func (s *Store) ListInterestEmbeddings(ctx context.Context, model string) (map[int64]InterestEmbedding, error) {
 	out := make(map[int64]InterestEmbedding)
 	if strings.TrimSpace(model) == "" {
 		return out, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT interest_id, model, text_hash, dimensions, vector, updated_at
-FROM interest_embeddings
-WHERE model = ?`, model)
+SELECT ie.interest_id, ie.model, ie.text_hash, ie.dimensions, ie.vector, ie.updated_at
+FROM interest_embeddings ie
+JOIN interests i ON i.id = ie.interest_id
+WHERE i.user_id = ? AND ie.model = ?`, s.effectiveUserID(), model)
 	if err != nil {
 		return nil, err
 	}
@@ -2779,9 +2609,10 @@ type existingEditionStory struct {
 	articleURLs map[string]struct{}
 }
 
-// SaveEdition persists an edition snapshot while preserving stable story IDs for unchanged
+// SaveEdition persists an edition snapshot for this user while preserving stable story IDs for unchanged
 // and evolving same-day story clusters.
 func (s *Store) SaveEdition(ctx context.Context, ed Edition) error {
+	uid := s.effectiveUserID()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -2789,31 +2620,31 @@ func (s *Store) SaveEdition(ctx context.Context, ed Edition) error {
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO editions (edition_date, generated_at, story_count, article_count, intro_note)
-VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(edition_date) DO UPDATE SET
+INSERT INTO editions (user_id, edition_date, generated_at, story_count, article_count, intro_note)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(user_id, edition_date) DO UPDATE SET
 	generated_at = excluded.generated_at,
 	story_count = excluded.story_count,
 	article_count = excluded.article_count,
 	intro_note = excluded.intro_note`,
-		ed.Date, ed.GeneratedAt.UTC().Format(time.RFC3339), ed.StoryCount, ed.ArticleCount, ed.IntroNote,
+		uid, ed.Date, ed.GeneratedAt.UTC().Format(time.RFC3339), ed.StoryCount, ed.ArticleCount, ed.IntroNote,
 	); err != nil {
 		return err
 	}
 
-	existing, err := loadExistingEditionStoriesTx(ctx, tx, ed.Date)
+	existing, err := loadExistingEditionStoriesTx(ctx, tx, uid, ed.Date)
 	if err != nil {
 		return err
 	}
 
-	resolvedKeys, err := resolveIncomingClusterKeysTx(ctx, tx, ed.Stories)
+	resolvedKeys, err := resolveIncomingClusterKeysTx(ctx, tx, uid, ed.Stories)
 	if err != nil {
 		return err
 	}
 
 	matchedIDs, claimedIDs := matchStoriesToExisting(ed.Stories, resolvedKeys, existing)
 
-	if err := deleteUnclaimedStoriesTx(ctx, tx, ed.Date, claimedIDs); err != nil {
+	if err := deleteUnclaimedStoriesTx(ctx, tx, uid, ed.Date, claimedIDs); err != nil {
 		return err
 	}
 
@@ -2842,10 +2673,10 @@ SET cluster_key = ?,
     is_update = ?,
     previous_edition_date = ?,
     cluster_signature = ?
-WHERE id = ?`,
+WHERE id = ? AND user_id = ?`,
 				clusterKey, st.SummaryInputHash, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
 				st.Score, st.Provider, promptTokens, completionTokens, costUSD, boolToInt(st.CostKnown),
-				boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, storyID,
+				boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, storyID, uid,
 			); err != nil {
 				return err
 			}
@@ -2855,11 +2686,11 @@ WHERE id = ?`,
 		} else {
 			res, err := tx.ExecContext(ctx, `
 INSERT INTO stories (
-	edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
+	user_id, edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
 	score, provider, prompt_tokens, completion_tokens, cost_usd, cost_known,
 	is_update, previous_edition_date, cluster_signature, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				ed.Date, clusterKey, st.SummaryInputHash, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				uid, ed.Date, clusterKey, st.SummaryInputHash, st.PrimaryTopic, st.Title, st.BriefSummary, st.DetailedSummary,
 				st.Score, st.Provider, promptTokens, completionTokens, costUSD, boolToInt(st.CostKnown),
 				boolToInt(st.IsUpdate), st.PreviousEditionDate, st.ClusterSignature, now,
 			)
@@ -2874,29 +2705,34 @@ INSERT INTO stories (
 
 		// Record durable story signature history so same-day replacements never forget displaced stories.
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO published_stories (edition_date, primary_topic, title, brief_summary, cluster_signature, score, embedding, embedding_model)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(edition_date, title, cluster_signature) DO UPDATE SET
+INSERT INTO published_stories (user_id, edition_date, primary_topic, title, brief_summary, cluster_signature, score, embedding, embedding_model)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(user_id, edition_date, title, cluster_signature) DO UPDATE SET
 	primary_topic = excluded.primary_topic,
 	brief_summary = excluded.brief_summary,
 	score = MAX(published_stories.score, excluded.score),
 	embedding = CASE WHEN excluded.embedding IS NOT NULL AND length(excluded.embedding) > 0 THEN excluded.embedding ELSE published_stories.embedding END,
 	embedding_model = CASE WHEN excluded.embedding IS NOT NULL AND length(excluded.embedding) > 0 THEN excluded.embedding_model ELSE published_stories.embedding_model END`,
-			ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.ClusterSignature, st.Score, st.EmbeddingBlob, st.EmbeddingModel,
+			uid, ed.Date, st.PrimaryTopic, st.Title, st.BriefSummary, st.ClusterSignature, st.Score, st.EmbeddingBlob, st.EmbeddingModel,
 		); err != nil {
 			return err
 		}
 		for _, art := range st.Articles {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO story_articles (story_id, article_id) VALUES (?, ?)`, storyID, art.ID); err != nil {
+			// Enforce same-user article ownership when linking articles to stories and publication history.
+			if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO story_articles (story_id, article_id)
+SELECT ?, a.id
+FROM articles a
+WHERE a.id = ? AND a.user_id = ?`, storyID, art.ID, uid); err != nil {
 				return err
 			}
 			// Snapshot publication-time content_hash alongside durable article publication history.
 			if _, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO published_articles (edition_date, article_id, content_hash)
-SELECT ?, a.id, COALESCE(NULLIF(?, ''), a.content_hash)
+INSERT OR IGNORE INTO published_articles (user_id, edition_date, article_id, content_hash)
+SELECT ?, ?, a.id, COALESCE(NULLIF(?, ''), a.content_hash)
 FROM articles a
-WHERE a.id = ?`,
-				ed.Date, art.ContentHash, art.ID,
+WHERE a.id = ? AND a.user_id = ?`,
+				uid, ed.Date, art.ContentHash, art.ID, uid,
 			); err != nil {
 				return err
 			}
@@ -2909,12 +2745,12 @@ WHERE a.id = ?`,
 	return tx.Commit()
 }
 
-func loadExistingEditionStoriesTx(ctx context.Context, tx *sql.Tx, editionDate string) ([]existingEditionStory, error) {
+func loadExistingEditionStoriesTx(ctx context.Context, tx *sql.Tx, userID int64, editionDate string) ([]existingEditionStory, error) {
 	rows, err := tx.QueryContext(ctx, `
 SELECT id, cluster_key
 FROM stories
-WHERE edition_date = ?
-ORDER BY id ASC`, editionDate)
+WHERE user_id = ? AND edition_date = ?
+ORDER BY id ASC`, userID, editionDate)
 	if err != nil {
 		return nil, err
 	}
@@ -2946,7 +2782,7 @@ SELECT sa.story_id, sa.article_id, a.canonical_url
 FROM story_articles sa
 JOIN stories s ON s.id = sa.story_id
 JOIN articles a ON a.id = sa.article_id
-WHERE s.edition_date = ?`, editionDate)
+WHERE s.user_id = ? AND s.edition_date = ? AND a.user_id = ?`, userID, editionDate, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -2975,7 +2811,7 @@ WHERE s.edition_date = ?`, editionDate)
 	return out, nil
 }
 
-func resolveIncomingClusterKeysTx(ctx context.Context, tx *sql.Tx, stories []Story) ([]string, error) {
+func resolveIncomingClusterKeysTx(ctx context.Context, tx *sql.Tx, userID int64, stories []Story) ([]string, error) {
 	keys := make([]string, len(stories))
 	seen := make(map[string]struct{}, len(stories))
 	for i, st := range stories {
@@ -2983,7 +2819,7 @@ func resolveIncomingClusterKeysTx(ctx context.Context, tx *sql.Tx, stories []Sto
 		explicit := key != ""
 		if !explicit {
 			var err error
-			key, err = deriveStoryClusterKeyTx(ctx, tx, st)
+			key, err = deriveStoryClusterKeyTx(ctx, tx, userID, st)
 			if err != nil {
 				return nil, err
 			}
@@ -3007,13 +2843,13 @@ func resolveIncomingClusterKeysTx(ctx context.Context, tx *sql.Tx, stories []Sto
 	return keys, nil
 }
 
-func deriveStoryClusterKeyTx(ctx context.Context, tx *sql.Tx, st Story) (string, error) {
+func deriveStoryClusterKeyTx(ctx context.Context, tx *sql.Tx, userID int64, st Story) (string, error) {
 	ids := make([]string, 0, len(st.Articles))
 	for _, art := range st.Articles {
 		id := strings.TrimSpace(art.CanonicalURL)
 		if id == "" && art.ID > 0 {
 			var canonicalURL string
-			err := tx.QueryRowContext(ctx, `SELECT canonical_url FROM articles WHERE id = ?`, art.ID).Scan(&canonicalURL)
+			err := tx.QueryRowContext(ctx, `SELECT canonical_url FROM articles WHERE id = ? AND user_id = ?`, art.ID, userID).Scan(&canonicalURL)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return "", err
 			}
@@ -3247,19 +3083,19 @@ func countArticleOverlap(articles []Article, ex existingEditionStory) int {
 	return overlap
 }
 
-func deleteUnclaimedStoriesTx(ctx context.Context, tx *sql.Tx, editionDate string, claimedIDs []int64) error {
+func deleteUnclaimedStoriesTx(ctx context.Context, tx *sql.Tx, userID int64, editionDate string, claimedIDs []int64) error {
 	if len(claimedIDs) == 0 {
-		_, err := tx.ExecContext(ctx, `DELETE FROM stories WHERE edition_date = ?`, editionDate)
+		_, err := tx.ExecContext(ctx, `DELETE FROM stories WHERE user_id = ? AND edition_date = ?`, userID, editionDate)
 		return err
 	}
 	placeholders := strings.Repeat("?,", len(claimedIDs))
 	placeholders = placeholders[:len(placeholders)-1]
-	args := make([]any, 0, 1+len(claimedIDs))
-	args = append(args, editionDate)
+	args := make([]any, 0, 2+len(claimedIDs))
+	args = append(args, userID, editionDate)
 	for _, id := range claimedIDs {
 		args = append(args, id)
 	}
-	_, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM stories WHERE edition_date = ? AND id NOT IN (%s)`, placeholders), args...)
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM stories WHERE user_id = ? AND edition_date = ? AND id NOT IN (%s)`, placeholders), args...)
 	return err
 }
 
@@ -3270,8 +3106,9 @@ func (s *Store) ListEditions(ctx context.Context, limit int) ([]Edition, error) 
 	rows, err := s.db.QueryContext(ctx, `
 SELECT edition_date, generated_at, story_count, article_count, intro_note
 FROM editions
+WHERE user_id = ?
 ORDER BY edition_date DESC
-LIMIT ?`, limit)
+LIMIT ?`, s.effectiveUserID(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -3290,8 +3127,9 @@ LIMIT ?`, limit)
 	return out, rows.Err()
 }
 
-// GetEdition reads an edition and all its stories+articles inside a consistent read transaction.
+// GetEdition reads an edition and all its stories+articles for this user inside a consistent read transaction.
 func (s *Store) GetEdition(ctx context.Context, date string) (*Edition, error) {
+	uid := s.effectiveUserID()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -3302,7 +3140,7 @@ func (s *Store) GetEdition(ctx context.Context, date string) (*Edition, error) {
 	var gen string
 	err = tx.QueryRowContext(ctx, `
 SELECT edition_date, generated_at, story_count, article_count, intro_note
-FROM editions WHERE edition_date = ?`, date).Scan(&ed.Date, &gen, &ed.StoryCount, &ed.ArticleCount, &ed.IntroNote)
+FROM editions WHERE user_id = ? AND edition_date = ?`, uid, date).Scan(&ed.Date, &gen, &ed.StoryCount, &ed.ArticleCount, &ed.IntroNote)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -3316,8 +3154,8 @@ SELECT id, edition_date, cluster_key, summary_input_hash, primary_topic, title, 
        score, provider, prompt_tokens, completion_tokens, cost_usd, cost_known,
        is_update, previous_edition_date, cluster_signature, read_at, saved, created_at
 FROM stories
-WHERE edition_date = ?
-ORDER BY score DESC, id ASC`, date)
+WHERE user_id = ? AND edition_date = ?
+ORDER BY score DESC, id ASC`, uid, date)
 	if err != nil {
 		return nil, err
 	}
@@ -3337,7 +3175,7 @@ ORDER BY score DESC, id ASC`, date)
 	rows.Close()
 
 	for i := range ed.Stories {
-		arts, err := listArticlesForStoryTx(ctx, tx, ed.Stories[i].ID)
+		arts, err := listArticlesForStoryTx(ctx, tx, uid, ed.Stories[i].ID)
 		if err != nil {
 			return nil, err
 		}
@@ -3347,12 +3185,12 @@ ORDER BY score DESC, id ASC`, date)
 }
 
 // GetEditionStoryIDs returns a map of cluster_key -> story ID for an edition without loading
-// story bodies or linked articles, backed by the (edition_date, cluster_key) unique index.
+// story bodies or linked articles, backed by the (user_id, edition_date, cluster_key) unique index.
 func (s *Store) GetEditionStoryIDs(ctx context.Context, date string) (map[string]int64, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT cluster_key, id
 FROM stories
-WHERE edition_date = ? AND cluster_key != ''`, date)
+WHERE user_id = ? AND edition_date = ? AND cluster_key != ''`, s.effectiveUserID(), date)
 	if err != nil {
 		return nil, err
 	}
@@ -3372,7 +3210,7 @@ WHERE edition_date = ? AND cluster_key != ''`, date)
 
 func (s *Store) GetLatestEdition(ctx context.Context) (*Edition, error) {
 	var date string
-	err := s.db.QueryRowContext(ctx, `SELECT edition_date FROM editions ORDER BY edition_date DESC LIMIT 1`).Scan(&date)
+	err := s.db.QueryRowContext(ctx, `SELECT edition_date FROM editions WHERE user_id = ? ORDER BY edition_date DESC LIMIT 1`, s.effectiveUserID()).Scan(&date)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -3383,6 +3221,7 @@ func (s *Store) GetLatestEdition(ctx context.Context) (*Edition, error) {
 }
 
 func (s *Store) GetStory(ctx context.Context, id int64) (*Story, error) {
+	uid := s.effectiveUserID()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -3393,7 +3232,7 @@ func (s *Store) GetStory(ctx context.Context, id int64) (*Story, error) {
 SELECT id, edition_date, cluster_key, summary_input_hash, primary_topic, title, brief_summary, detailed_summary,
        score, provider, prompt_tokens, completion_tokens, cost_usd, cost_known,
        is_update, previous_edition_date, cluster_signature, read_at, saved, created_at
-FROM stories WHERE id = ?`, id)
+FROM stories WHERE id = ? AND user_id = ?`, id, uid)
 	st, err := scanStory(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -3401,7 +3240,7 @@ FROM stories WHERE id = ?`, id)
 	if err != nil {
 		return nil, err
 	}
-	arts, err := listArticlesForStoryTx(ctx, tx, st.ID)
+	arts, err := listArticlesForStoryTx(ctx, tx, uid, st.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -3409,18 +3248,19 @@ FROM stories WHERE id = ?`, id)
 	return &st, nil
 }
 
-// SetStoryRead marks a story as read (recording read_at if unset) or unread (clearing read_at).
-// Returns false if no story with the given ID exists.
+// SetStoryRead marks a story owned by this user as read (recording read_at if unset) or unread (clearing read_at).
+// Returns false if no story with the given ID exists for this user.
 func (s *Store) SetStoryRead(ctx context.Context, id int64, read bool) (bool, error) {
+	uid := s.effectiveUserID()
 	var (
 		res sql.Result
 		err error
 	)
 	if read {
 		nowStr := time.Now().UTC().Format(time.RFC3339)
-		res, err = s.db.ExecContext(ctx, `UPDATE stories SET read_at = COALESCE(read_at, ?) WHERE id = ?`, nowStr, id)
+		res, err = s.db.ExecContext(ctx, `UPDATE stories SET read_at = COALESCE(read_at, ?) WHERE id = ? AND user_id = ?`, nowStr, id, uid)
 	} else {
-		res, err = s.db.ExecContext(ctx, `UPDATE stories SET read_at = NULL WHERE id = ?`, id)
+		res, err = s.db.ExecContext(ctx, `UPDATE stories SET read_at = NULL WHERE id = ? AND user_id = ?`, id, uid)
 	}
 	if err != nil {
 		return false, err
@@ -3432,9 +3272,10 @@ func (s *Store) SetStoryRead(ctx context.Context, id int64, read bool) (bool, er
 	return affected > 0, nil
 }
 
-// SetStorySaved bookmarks or unbookmarks a story. Returns false if no story with the given ID exists.
+// SetStorySaved bookmarks or unbookmarks a story owned by this user.
+// Returns false if no story with the given ID exists for this user.
 func (s *Store) SetStorySaved(ctx context.Context, id int64, saved bool) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE stories SET saved = ? WHERE id = ?`, boolToInt(saved), id)
+	res, err := s.db.ExecContext(ctx, `UPDATE stories SET saved = ? WHERE id = ? AND user_id = ?`, boolToInt(saved), id, s.effectiveUserID())
 	if err != nil {
 		return false, err
 	}
@@ -3445,7 +3286,7 @@ func (s *Store) SetStorySaved(ctx context.Context, id int64, saved bool) (bool, 
 	return affected > 0, nil
 }
 
-// SearchStories queries stories across current and archived daily editions using SQLite FTS5
+// SearchStories queries stories owned by this user across current and archived daily editions using SQLite FTS5
 // when opts.Query is non-empty, or lists filtered (e.g. saved/topic) stories when opts.Query is empty.
 func (s *Store) SearchStories(ctx context.Context, opts SearchOptions) ([]SearchResult, error) {
 	limit := opts.Limit
@@ -3457,6 +3298,7 @@ func (s *Store) SearchStories(ctx context.Context, opts SearchOptions) ([]Search
 	}
 	rawQuery := strings.TrimSpace(opts.Query)
 	topic := strings.TrimSpace(opts.Topic)
+	uid := s.effectiveUserID()
 
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -3480,8 +3322,8 @@ SELECT s.id, s.edition_date, s.cluster_key, s.summary_input_hash, s.primary_topi
        snippet(stories_fts, -1, ?, ?, '…', 28) AS match_snippet
 FROM stories_fts
 JOIN stories s ON s.id = stories_fts.rowid
-WHERE stories_fts MATCH ?`)
-		args := []any{FTSSnippetStart, FTSSnippetEnd, ftsQuery}
+WHERE stories_fts MATCH ? AND s.user_id = ?`)
+		args := []any{FTSSnippetStart, FTSSnippetEnd, ftsQuery, uid}
 		appendTopicAndSavedFilters(&sb, &args, topic, opts.SavedOnly)
 		sb.WriteString(` ORDER BY rank ASC, s.edition_date DESC, s.score DESC, s.id ASC LIMIT ?`)
 		args = append(args, limit)
@@ -3524,8 +3366,8 @@ SELECT s.id, s.edition_date, s.cluster_key, s.summary_input_hash, s.primary_topi
        s.prompt_tokens, s.completion_tokens, s.cost_usd, s.cost_known,
        s.is_update, s.previous_edition_date, s.cluster_signature, s.read_at, s.saved, s.created_at
 FROM stories s
-WHERE 1 = 1`)
-		var args []any
+WHERE s.user_id = ?`)
+		args := []any{uid}
 		appendTopicAndSavedFilters(&sb, &args, topic, opts.SavedOnly)
 		sb.WriteString(` ORDER BY s.edition_date DESC, s.score DESC, s.id ASC LIMIT ?`)
 		args = append(args, limit)
@@ -3554,7 +3396,7 @@ WHERE 1 = 1`)
 		for i := range results {
 			storyIDs[i] = results[i].Story.ID
 		}
-		artsByStory, err := listArticlesForStoriesTx(ctx, tx, storyIDs)
+		artsByStory, err := listArticlesForStoriesTx(ctx, tx, uid, storyIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -3681,11 +3523,11 @@ func hydrateStoryMeta(st *Story, costKnown, isUpdate int, readAt sql.NullString,
 }
 
 // ListPriorPublishedArticleRefs returns article IDs and non-empty publication-time content hashes
-// already published in editions strictly earlier than beforeEditionDate (YYYY-MM-DD). When
+// already published for this user in editions strictly earlier than beforeEditionDate (YYYY-MM-DD). When
 // sinceEditionDate and/or publishedSince are provided, each branch is driven from its bounded
 // date index via UNION so query cost scales with the lookback window rather than full history.
 func (s *Store) ListPriorPublishedArticleRefs(ctx context.Context, sinceEditionDate string, publishedSince time.Time, beforeEditionDate string) (map[int64]struct{}, map[string]struct{}, error) {
-	query, args := buildPriorPublishedArticleRefsQuery(sinceEditionDate, publishedSince, beforeEditionDate)
+	query, args := buildPriorPublishedArticleRefsQueryForUser(s.effectiveUserID(), sinceEditionDate, publishedSince, beforeEditionDate)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -3710,51 +3552,58 @@ func (s *Store) ListPriorPublishedArticleRefs(ctx context.Context, sinceEditionD
 }
 
 func buildPriorPublishedArticleRefsQuery(sinceEditionDate string, publishedSince time.Time, beforeEditionDate string) (string, []any) {
+	return buildPriorPublishedArticleRefsQueryForUser(DefaultUserID, sinceEditionDate, publishedSince, beforeEditionDate)
+}
+
+func buildPriorPublishedArticleRefsQueryForUser(userID int64, sinceEditionDate string, publishedSince time.Time, beforeEditionDate string) (string, []any) {
+	if userID <= 0 {
+		userID = DefaultUserID
+	}
 	switch {
 	case sinceEditionDate != "" && !publishedSince.IsZero():
 		// Split into two index-driven branches:
-		// 1) Covering range scan on idx_published_articles_date (edition_date)
-		// 2) Range scan on idx_articles_published (published_at) CROSS JOIN covering index on published_articles(article_id, edition_date)
+		// 1) Covering range scan on idx_published_articles_date (user_id, edition_date)
+		// 2) Range scan on idx_articles_published (user_id, published_at) CROSS JOIN covering index on published_articles(user_id, article_id, edition_date)
 		return `
 SELECT pa.article_id, pa.content_hash
 FROM published_articles pa
-WHERE pa.edition_date >= ? AND pa.edition_date < ?
+WHERE pa.user_id = ? AND pa.edition_date >= ? AND pa.edition_date < ?
 UNION
 SELECT pa.article_id, pa.content_hash
 FROM articles a
-CROSS JOIN published_articles pa ON pa.article_id = a.id
-WHERE a.published_at >= ? AND pa.edition_date < ?`,
-			[]any{sinceEditionDate, beforeEditionDate, publishedSince.UTC().Format(time.RFC3339), beforeEditionDate}
+CROSS JOIN published_articles pa ON pa.user_id = a.user_id AND pa.article_id = a.id
+WHERE a.user_id = ? AND a.published_at >= ? AND pa.edition_date < ?`,
+			[]any{userID, sinceEditionDate, beforeEditionDate, userID, publishedSince.UTC().Format(time.RFC3339), beforeEditionDate}
 	case sinceEditionDate != "":
 		return `
 SELECT DISTINCT pa.article_id, pa.content_hash
 FROM published_articles pa
-WHERE pa.edition_date >= ? AND pa.edition_date < ?`,
-			[]any{sinceEditionDate, beforeEditionDate}
+WHERE pa.user_id = ? AND pa.edition_date >= ? AND pa.edition_date < ?`,
+			[]any{userID, sinceEditionDate, beforeEditionDate}
 	case !publishedSince.IsZero():
 		return `
 SELECT DISTINCT pa.article_id, pa.content_hash
 FROM articles a
-CROSS JOIN published_articles pa ON pa.article_id = a.id
-WHERE a.published_at >= ? AND pa.edition_date < ?`,
-			[]any{publishedSince.UTC().Format(time.RFC3339), beforeEditionDate}
+CROSS JOIN published_articles pa ON pa.user_id = a.user_id AND pa.article_id = a.id
+WHERE a.user_id = ? AND a.published_at >= ? AND pa.edition_date < ?`,
+			[]any{userID, publishedSince.UTC().Format(time.RFC3339), beforeEditionDate}
 	default:
 		return `
 SELECT DISTINCT pa.article_id, pa.content_hash
 FROM published_articles pa
-WHERE pa.edition_date < ?`,
-			[]any{beforeEditionDate}
+WHERE pa.user_id = ? AND pa.edition_date < ?`,
+			[]any{userID, beforeEditionDate}
 	}
 }
 
-// ListPriorStories returns durable story signatures published in editions strictly earlier than
+// ListPriorStories returns durable story signatures published for this user in editions strictly earlier than
 // beforeEditionDate and on or after sinceEditionDate (when non-empty), ordered newest edition first.
 func (s *Store) ListPriorStories(ctx context.Context, sinceEditionDate, beforeEditionDate string) ([]PriorStoryRef, error) {
 	query := `
 SELECT id, edition_date, primary_topic, title, brief_summary, cluster_signature, embedding, embedding_model
 FROM published_stories
-WHERE edition_date < ?`
-	args := []any{beforeEditionDate}
+WHERE user_id = ? AND edition_date < ?`
+	args := []any{s.effectiveUserID(), beforeEditionDate}
 	if sinceEditionDate != "" {
 		query += ` AND edition_date >= ?`
 		args = append(args, sinceEditionDate)
@@ -3778,16 +3627,17 @@ WHERE edition_date < ?`
 	return out, rows.Err()
 }
 
-func listArticlesForStoriesTx(ctx context.Context, tx *sql.Tx, storyIDs []int64) (map[int64][]Article, error) {
+func listArticlesForStoriesTx(ctx context.Context, tx *sql.Tx, userID int64, storyIDs []int64) (map[int64][]Article, error) {
 	out := make(map[int64][]Article, len(storyIDs))
 	if len(storyIDs) == 0 {
 		return out, nil
 	}
 	placeholders := strings.Repeat("?,", len(storyIDs))
 	placeholders = placeholders[:len(placeholders)-1]
-	args := make([]any, len(storyIDs))
-	for i, id := range storyIDs {
-		args[i] = id
+	args := make([]any, 0, len(storyIDs)+2)
+	args = append(args, userID, userID)
+	for _, id := range storyIDs {
+		args = append(args, id)
 	}
 	query := fmt.Sprintf(`
 SELECT sa.story_id, a.id, a.source_id, src.name, a.canonical_url, a.original_url, a.title, a.author,
@@ -3796,7 +3646,7 @@ SELECT sa.story_id, a.id, a.source_id, src.name, a.canonical_url, a.original_url
 FROM story_articles sa
 JOIN articles a ON a.id = sa.article_id
 JOIN sources src ON src.id = a.source_id
-WHERE sa.story_id IN (%s)
+WHERE a.user_id = ? AND src.user_id = ? AND sa.story_id IN (%s)
 ORDER BY sa.story_id ASC, a.relevance_score DESC, a.published_at DESC`, placeholders)
 
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -3826,7 +3676,7 @@ ORDER BY sa.story_id ASC, a.relevance_score DESC, a.published_at DESC`, placehol
 	return out, rows.Err()
 }
 
-func listArticlesForStoryTx(ctx context.Context, tx *sql.Tx, storyID int64) ([]Article, error) {
+func listArticlesForStoryTx(ctx context.Context, tx *sql.Tx, userID, storyID int64) ([]Article, error) {
 	rows, err := tx.QueryContext(ctx, `
 SELECT a.id, a.source_id, src.name, a.canonical_url, a.original_url, a.title, a.author,
        a.published_at, a.excerpt, a.full_text, a.license, a.allow_copy, a.paywall_status,
@@ -3834,8 +3684,8 @@ SELECT a.id, a.source_id, src.name, a.canonical_url, a.original_url, a.title, a.
 FROM story_articles sa
 JOIN articles a ON a.id = sa.article_id
 JOIN sources src ON src.id = a.source_id
-WHERE sa.story_id = ?
-ORDER BY a.relevance_score DESC, a.published_at DESC`, storyID)
+WHERE a.user_id = ? AND src.user_id = ? AND sa.story_id = ?
+ORDER BY a.relevance_score DESC, a.published_at DESC`, userID, userID, storyID)
 	if err != nil {
 		return nil, err
 	}
@@ -3898,7 +3748,7 @@ func marshalStringSlice(in []string) string {
 	return string(b)
 }
 
-// RecordAIUsage appends a single actual LLM API call to the ai_usage ledger.
+// RecordAIUsage appends a single actual LLM API call to the ai_usage ledger for this user.
 func (s *Store) RecordAIUsage(ctx context.Context, usage AIUsage) (int64, error) {
 	op := strings.TrimSpace(usage.Operation)
 	if op == "" {
@@ -3915,16 +3765,24 @@ func (s *Store) RecordAIUsage(ctx context.Context, usage AIUsage) (int64, error)
 	} else {
 		createdAt = createdAt.UTC()
 	}
+	uid := s.effectiveUserID()
 	var storyID any
 	if usage.StoryID != nil && *usage.StoryID > 0 {
+		var owned int
+		if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM stories WHERE id = ? AND user_id = ?`, *usage.StoryID, uid).Scan(&owned); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, fmt.Errorf("story %d not found for user", *usage.StoryID)
+			}
+			return 0, err
+		}
 		storyID = *usage.StoryID
 	}
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO ai_usage (
-	created_at, operation, provider, model, story_id,
+	user_id, created_at, operation, provider, model, story_id,
 	prompt_tokens, completion_tokens, cost_usd, cost_known
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		createdAt.Format(time.RFC3339), op, prov, model, storyID,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		uid, createdAt.Format(time.RFC3339), op, prov, model, storyID,
 		maxInt0(usage.PromptTokens), maxInt0(usage.CompletionTokens),
 		sanitizeCostUSD(usage.CostUSD), boolToInt(usage.CostKnown),
 	)
@@ -3934,7 +3792,7 @@ INSERT INTO ai_usage (
 	return res.LastInsertId()
 }
 
-// ListAIUsage returns append-only ai_usage rows matching opts ordered newest first.
+// ListAIUsage returns append-only ai_usage rows for this user matching opts ordered newest first.
 func (s *Store) ListAIUsage(ctx context.Context, opts AIUsageListOptions) ([]AIUsage, error) {
 	limit := opts.Limit
 	if limit <= 0 {
@@ -3949,8 +3807,8 @@ func (s *Store) ListAIUsage(ctx context.Context, opts AIUsageListOptions) ([]AIU
 SELECT id, created_at, operation, provider, model, story_id,
        prompt_tokens, completion_tokens, cost_usd, cost_known
 FROM ai_usage
-WHERE 1 = 1`)
-	var args []any
+WHERE user_id = ?`)
+	args := []any{s.effectiveUserID()}
 	if !opts.Since.IsZero() {
 		sb.WriteString(` AND created_at >= ?`)
 		args = append(args, opts.Since.UTC().Format(time.RFC3339))
@@ -4003,7 +3861,7 @@ WHERE 1 = 1`)
 	return out, rows.Err()
 }
 
-// GetAIUsageSummary aggregates actual LLM API usage over the half-open UTC range [start, end).
+// GetAIUsageSummary aggregates actual LLM API usage for this user over the half-open UTC range [start, end).
 // Either bound may be zero to leave that side unbounded. Results include overall totals plus a
 // deterministic breakdown grouped by (operation, provider, model).
 func (s *Store) GetAIUsageSummary(ctx context.Context, start, end time.Time) (AIUsageSummary, error) {
@@ -4022,8 +3880,8 @@ SELECT operation,
        COALESCE(SUM(CASE WHEN cost_known != 0 THEN cost_usd ELSE 0 END), 0) AS cost_usd,
        COALESCE(SUM(CASE WHEN cost_known = 0 THEN 1 ELSE 0 END), 0) AS unknown_cost_calls
 FROM ai_usage
-WHERE 1 = 1`)
-	var args []any
+WHERE user_id = ?`)
+	args := []any{s.effectiveUserID()}
 	if !start.IsZero() {
 		sb.WriteString(` AND created_at >= ?`)
 		args = append(args, ceilSecondUTC(start).Format(time.RFC3339))

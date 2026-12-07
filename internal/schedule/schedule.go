@@ -170,6 +170,31 @@ func (s *Schedule) Timezone() string {
 	return s.loc.String()
 }
 
+// WithLocation returns a copy of this Schedule anchored to loc (or s.loc when loc is nil).
+func (s *Schedule) WithLocation(loc *time.Location) *Schedule {
+	if s == nil {
+		return nil
+	}
+	if loc == nil {
+		loc = s.loc
+	}
+	cp := &Schedule{
+		mode:     s.mode,
+		interval: s.interval,
+		loc:      loc,
+	}
+	if len(s.times) > 0 {
+		cp.times = make([]TimeOfDay, len(s.times))
+		copy(cp.times, s.times)
+	}
+	return cp
+}
+
+// AdvanceAfterRun computes the next scheduled run time after the run for scheduledAt completes at now.
+func (s *Schedule) AdvanceAfterRun(scheduledAt, now time.Time) time.Time {
+	return s.advanceAfterRun(scheduledAt, now)
+}
+
 // Spec returns a concise human-readable specification of the schedule (e.g. "06:30, 18:00" or "6h").
 func (s *Schedule) Spec() string {
 	if s.mode == ModeDaily {

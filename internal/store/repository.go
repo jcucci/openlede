@@ -14,11 +14,33 @@ import (
 const (
 	// DriverSQLite is the default, zero-ops local storage backend.
 	DriverSQLite = "sqlite"
+
+	// DefaultUserID is the deterministic sentinel user ID for single-user deployments
+	// and upgraded legacy SQLite databases.
+	DefaultUserID int64 = 1
+	// DefaultUserSubject is the deterministic external_subject for the local sentinel user.
+	DefaultUserSubject = "local"
+
+	// UserRoleAdmin identifies an instance administrator.
+	UserRoleAdmin = "admin"
+	// UserRoleMember identifies a standard household/family reader.
+	UserRoleMember = "member"
 )
 
 // ErrUnsupportedDriver is returned by OpenFromConfig when storage.driver names a backend
 // that is not supported or not yet enabled in this build.
 var ErrUnsupportedDriver = errors.New("unsupported storage driver")
+
+// UserRepository manages user accounts and account lifecycle metadata across tenants.
+type UserRepository interface {
+	GetUser(ctx context.Context, id int64) (*User, error)
+	GetUserBySubject(ctx context.Context, externalSubject string) (*User, error)
+	ListUsers(ctx context.Context, onlyEnabled bool) ([]User, error)
+	CreateUser(ctx context.Context, user User) (int64, error)
+	UpdateUser(ctx context.Context, user User) error
+	SetUserEnabled(ctx context.Context, id int64, enabled bool) (bool, error)
+	TouchUserLastSeen(ctx context.Context, id int64, when time.Time) error
+}
 
 // SourceRepository manages configured news feeds and their fetch health/backoff metadata.
 type SourceRepository interface {
@@ -94,7 +116,8 @@ type AIUsageRepository interface {
 	GetAIUsageSummary(ctx context.Context, start, end time.Time) (AIUsageSummary, error)
 }
 
-// RuntimeRepository manages config seeding/syncing, scheduler telemetry, and cross-process refresh coordination.
+// RuntimeRepository manages config seeding/syncing, scheduler telemetry, onboarding state,
+// and cross-process refresh coordination scoped to the active tenant user.
 type RuntimeRepository interface {
 	SeedFromConfig(ctx context.Context, cfg *config.Config) error
 	SyncFromConfig(ctx context.Context, cfg *config.Config) error
@@ -109,6 +132,8 @@ type RuntimeRepository interface {
 	ClaimRefreshRequest(ctx context.Context) (bool, error)
 	MarkRefreshRunning(ctx context.Context) error
 	ClearRunningRefresh(ctx context.Context) error
+	GetOnboardingSkipped(ctx context.Context) (bool, error)
+	SetOnboardingSkipped(ctx context.Context, skipped bool) error
 }
 
 // Repository is the storage abstraction used by the ingestion pipeline, web server, and CLI.
@@ -116,6 +141,12 @@ type RuntimeRepository interface {
 // implement this interface without coupling higher layers to SQLite.
 type Repository interface {
 	io.Closer
+	// ForUser returns a tenant-scoped Repository handle bound to userID (defaulting to
+	// DefaultUserID when userID <= 0). Calling Close() on a derived handle is a no-op.
+	ForUser(userID int64) Repository
+	// UserID returns the tenant user ID bound to this repository handle.
+	UserID() int64
+	UserRepository
 	SourceRepository
 	InterestRepository
 	ArticleRepository

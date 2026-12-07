@@ -38,11 +38,12 @@ var assets embed.FS
 type Server struct {
 	SiteTitle            string
 	Store                store.Repository
-	Catalog              *catalog.InterestCatalog // embedded curated interest catalog; defaults to catalog.DefaultInterests()
-	SourceCatalog        *catalog.SourceCatalog   // embedded curated paywall-free source catalog; defaults to catalog.DefaultSources()
-	Pipeline             *pipeline.Pipeline       // optional; nil in read-only web container mode
-	Fetcher              *ingest.Fetcher    // SSRF-safe fetcher used for feed auto-discovery
-	ConfigBlockedDomains []string           // configured paywall domains merged with persisted blocklist at runtime
+	Catalog              *catalog.InterestCatalog                 // embedded curated interest catalog; defaults to catalog.DefaultInterests()
+	SourceCatalog        *catalog.SourceCatalog                   // embedded curated paywall-free source catalog; defaults to catalog.DefaultSources()
+	Pipeline             *pipeline.Pipeline                       // optional; nil in read-only web container mode
+	PipelineForUser      func(userID int64) *pipeline.Pipeline    // optional per-user pipeline resolver for multi-user `openlede run`
+	Fetcher              *ingest.Fetcher                          // SSRF-safe fetcher used for feed auto-discovery
+	ConfigBlockedDomains []string                                 // configured paywall domains merged with persisted blocklist at runtime
 
 	baseCtx   context.Context
 	bgWG      *sync.WaitGroup
@@ -254,8 +255,12 @@ type baseViewState struct {
 
 func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, returnTo, flash string) baseViewState {
 	ctx := r.Context()
+	repo := s.storeForRequest(r)
 	now := s.now()
-	runtimeStatus, _ := s.Store.GetRuntimeStatus(ctx)
+	var runtimeStatus store.RuntimeStatus
+	if repo != nil {
+		runtimeStatus, _ = repo.GetRuntimeStatus(ctx)
+	}
 	schedState := runtimeStatus.Scheduler
 	refreshReq := runtimeStatus.Refresh
 	lastRun := runtimeStatus.LastRun
@@ -263,6 +268,10 @@ func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, retur
 	displayLoc := now.Location()
 	if schedState != nil && !schedState.NextRunAt.IsZero() {
 		displayLoc = schedState.NextRunAt.Location()
+	} else if u, ok := UserFromContext(ctx); ok && strings.TrimSpace(u.Timezone) != "" {
+		if loc, err := time.LoadLocation(strings.TrimPrefix(strings.TrimSpace(u.Timezone), ":")); err == nil {
+			displayLoc = loc
+		}
 	}
 
 	var schedStatus, refreshStatus string
@@ -298,9 +307,9 @@ func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, retur
 		currentMonthUsage store.AIUsageSummary
 		currentMonthErr   error
 	)
-	if s.Store != nil {
+	if repo != nil {
 		startUTC, endUTC, monthLabel := calendarMonthBounds(now, displayLoc)
-		currentMonthUsage, currentMonthErr = s.Store.GetAIUsageSummary(ctx, startUTC, endUTC)
+		currentMonthUsage, currentMonthErr = repo.GetAIUsageSummary(ctx, startUTC, endUTC)
 		if currentMonthErr == nil {
 			monthlySpend = formatMonthlyAISpend(currentMonthUsage, monthLabel)
 		}
@@ -313,7 +322,7 @@ func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, retur
 			ActiveNav:      activeNav,
 			Theme:          readThemePreference(r),
 			ReturnTo:       safeRedirectTarget(returnTo, "/"),
-			CanIngest:      s.Pipeline != nil || s.Store != nil,
+			CanIngest:      s.Pipeline != nil || s.PipelineForUser != nil || repo != nil,
 			Flash:          flash,
 			ScheduleStatus: schedStatus,
 			RefreshStatus:  refreshStatus,
@@ -450,30 +459,32 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{"status": "ok"}
 	healthCtx, cancel := context.WithTimeout(r.Context(), healthDBTimeout)
 	defer cancel()
-	if rt, err := s.Store.GetRuntimeStatus(healthCtx); err == nil {
-		if rt.Scheduler != nil && !rt.Scheduler.NextRunAt.IsZero() {
-			payload["next_run_at"] = rt.Scheduler.NextRunAt.Format(time.RFC3339)
-			payload["schedule_mode"] = rt.Scheduler.Mode
-			payload["schedule_spec"] = rt.Scheduler.Spec
-		}
-		if rt.Refresh != nil && rt.Refresh.IsFresh(s.now()) {
-			payload["refresh_state"] = rt.Refresh.State
-		}
-		if rt.LastRun != nil {
-			payload["last_run"] = healthLastRun{
-				OK:                 rt.LastRun.Error == "",
-				CompletedAt:        rt.LastRun.CompletedAt,
-				EditionDate:        rt.LastRun.EditionDate,
-				StoriesBuilt:       rt.LastRun.StoriesBuilt,
-				ArticlesIngest:     rt.LastRun.ArticlesIngest,
-				SourcesOK:          rt.LastRun.SourcesOK,
-				SourcesNotModified: rt.LastRun.SourcesNotModified,
-				SourcesBackedOff:   rt.LastRun.SourcesBackedOff,
-				SourcesFailed:      rt.LastRun.SourcesFailed,
-				PaywalledSkip:      rt.LastRun.PaywalledSkip,
-				FetchErrorSkip:     rt.LastRun.FetchErrorSkip,
-				SummariesReused:    rt.LastRun.SummariesReused,
-				DurationMs:         rt.LastRun.DurationMs,
+	if repo := s.storeForRequest(r); repo != nil {
+		if rt, err := repo.GetRuntimeStatus(healthCtx); err == nil {
+			if rt.Scheduler != nil && !rt.Scheduler.NextRunAt.IsZero() {
+				payload["next_run_at"] = rt.Scheduler.NextRunAt.Format(time.RFC3339)
+				payload["schedule_mode"] = rt.Scheduler.Mode
+				payload["schedule_spec"] = rt.Scheduler.Spec
+			}
+			if rt.Refresh != nil && rt.Refresh.IsFresh(s.now()) {
+				payload["refresh_state"] = rt.Refresh.State
+			}
+			if rt.LastRun != nil {
+				payload["last_run"] = healthLastRun{
+					OK:                 rt.LastRun.Error == "",
+					CompletedAt:        rt.LastRun.CompletedAt,
+					EditionDate:        rt.LastRun.EditionDate,
+					StoriesBuilt:       rt.LastRun.StoriesBuilt,
+					ArticlesIngest:     rt.LastRun.ArticlesIngest,
+					SourcesOK:          rt.LastRun.SourcesOK,
+					SourcesNotModified: rt.LastRun.SourcesNotModified,
+					SourcesBackedOff:   rt.LastRun.SourcesBackedOff,
+					SourcesFailed:      rt.LastRun.SourcesFailed,
+					PaywalledSkip:      rt.LastRun.PaywalledSkip,
+					FetchErrorSkip:     rt.LastRun.FetchErrorSkip,
+					SummariesReused:    rt.LastRun.SummariesReused,
+					DurationMs:         rt.LastRun.DurationMs,
+				}
 			}
 		}
 	}
@@ -481,7 +492,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLatestEdition(w http.ResponseWriter, r *http.Request) {
-	ed, err := s.Store.GetLatestEdition(r.Context())
+	ed, err := s.storeForRequest(r).GetLatestEdition(r.Context())
 	if err != nil {
 		s.internalError(w, "get latest edition", err)
 		return
@@ -491,7 +502,7 @@ func (s *Server) handleLatestEdition(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEditionByDate(w http.ResponseWriter, r *http.Request) {
 	date := r.PathValue("date")
-	ed, err := s.Store.GetEdition(r.Context(), date)
+	ed, err := s.storeForRequest(r).GetEdition(r.Context(), date)
 	if err != nil {
 		s.internalError(w, "get edition", err)
 		return
@@ -504,7 +515,7 @@ func (s *Server) handleEditionByDate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store.Edition, basePath string) {
-	editions, _ := s.Store.ListEditions(r.Context(), 14)
+	editions, _ := s.storeForRequest(r).ListEditions(r.Context(), 14)
 
 	selectedTopic := strings.TrimSpace(r.URL.Query().Get("topic"))
 	selectedFilter := normalizeEditionFilter(r.URL.Query().Get("filter"))
@@ -867,7 +878,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if isCurrentMonth {
 		summary, err = state.currentMonthUsage, state.currentMonthErr
 	} else {
-		summary, err = s.Store.GetAIUsageSummary(r.Context(), selectedStart.UTC(), selectedEnd.UTC())
+		summary, err = s.storeForRequest(r).GetAIUsageSummary(r.Context(), selectedStart.UTC(), selectedEnd.UTC())
 	}
 	if err != nil {
 		s.internalError(w, "get ai usage summary", err)
@@ -1007,7 +1018,8 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	st, err := s.Store.GetStory(r.Context(), id)
+	repo := s.storeForRequest(r)
+	st, err := repo.GetStory(r.Context(), id)
 	if err != nil {
 		s.internalError(w, "get story", err)
 		return
@@ -1017,7 +1029,7 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detector, customBlocked, configBlocked, err := s.effectivePaywallState(r.Context())
+	detector, customBlocked, configBlocked, err := s.effectivePaywallState(r.Context(), repo)
 	if err != nil {
 		s.internalError(w, "load blocked domains", err)
 		return
@@ -1115,7 +1127,7 @@ func (s *Server) handleStoryReader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detector, _, _, err := s.effectivePaywallState(r.Context())
+	detector, _, _, err := s.effectivePaywallState(r.Context(), s.storeForRequest(r))
 	if err != nil {
 		s.internalError(w, "load blocked domains for reader", err)
 		return
@@ -1218,7 +1230,7 @@ func (s *Server) lookupStoryArticle(w http.ResponseWriter, r *http.Request) (*st
 		http.NotFound(w, r)
 		return nil, store.Article{}, false
 	}
-	st, err := s.Store.GetStory(r.Context(), storyID)
+	st, err := s.storeForRequest(r).GetStory(r.Context(), storyID)
 	if err != nil {
 		s.internalError(w, "get story for reader", err)
 		return nil, store.Article{}, false
@@ -1404,7 +1416,8 @@ func (s *Server) handleBlockStoryDomain(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
 	}
-	st, err := s.Store.GetStory(r.Context(), id)
+	repo := s.storeForRequest(r)
+	st, err := repo.GetStory(r.Context(), id)
 	if err != nil {
 		s.internalError(w, "get story for block domain", err)
 		return
@@ -1414,7 +1427,7 @@ func (s *Server) handleBlockStoryDomain(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	domain, added, marked, err := s.Store.BlockDomainAndMarkArticlesPaywalled(r.Context(), r.FormValue("domain"))
+	domain, added, marked, err := repo.BlockDomainAndMarkArticlesPaywalled(r.Context(), r.FormValue("domain"))
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidDomain) {
 			http.Error(w, "domain must be a valid hostname (e.g. example.com)", http.StatusBadRequest)
@@ -1452,7 +1465,7 @@ func (s *Server) handleSetStoryRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read must be 0 or 1", http.StatusBadRequest)
 		return
 	}
-	found, err := s.Store.SetStoryRead(r.Context(), id, read)
+	found, err := s.storeForRequest(r).SetStoryRead(r.Context(), id, read)
 	if err != nil {
 		s.internalError(w, "set story read", err)
 		return
@@ -1481,7 +1494,7 @@ func (s *Server) handleSetStorySaved(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "saved must be 0 or 1", http.StatusBadRequest)
 		return
 	}
-	found, err := s.Store.SetStorySaved(r.Context(), id, saved)
+	found, err := s.storeForRequest(r).SetStorySaved(r.Context(), id, saved)
 	if err != nil {
 		s.internalError(w, "set story saved", err)
 		return
@@ -1500,7 +1513,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	savedOnly := r.URL.Query().Get("saved") == "1" || strings.EqualFold(r.URL.Query().Get("saved"), "true")
 	hasCriteria := query != "" || topic != "" || savedOnly
 
-	interests, _ := s.Store.ListInterestsFlat(r.Context(), false)
+	repo := s.storeForRequest(r)
+	interests, _ := repo.ListInterestsFlat(r.Context(), false)
 	topicOptions := make([]string, 0, len(interests)+1)
 	seenTopic := make(map[string]struct{}, len(interests)+1)
 	for _, it := range interests {
@@ -1517,7 +1531,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	var results []searchResultView
 	if hasCriteria {
-		rawResults, err := s.Store.SearchStories(r.Context(), store.SearchOptions{
+		rawResults, err := repo.SearchStories(r.Context(), store.SearchOptions{
 			Query:     query,
 			Topic:     topic,
 			SavedOnly: savedOnly,
@@ -1607,8 +1621,8 @@ type blockedDomainRowView struct {
 	InConfig     bool
 }
 
-func (s *Server) effectivePaywallState(ctx context.Context) (*paywall.Detector, []store.BlockedDomain, []string, error) {
-	customBlocked, err := s.Store.ListBlockedDomains(ctx)
+func (s *Server) effectivePaywallState(ctx context.Context, repo store.Repository) (*paywall.Detector, []store.BlockedDomain, []string, error) {
+	customBlocked, err := repo.ListBlockedDomains(ctx)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1654,12 +1668,13 @@ func extractArticleDomain(a store.Article, outboundURL string) string {
 }
 
 func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
-	sources, err := s.Store.ListSources(r.Context(), false)
+	repo := s.storeForRequest(r)
+	sources, err := repo.ListSources(r.Context(), false)
 	if err != nil {
 		s.internalError(w, "list sources", err)
 		return
 	}
-	_, customBlocked, configBlocked, err := s.effectivePaywallState(r.Context())
+	_, customBlocked, configBlocked, err := s.effectivePaywallState(r.Context(), repo)
 	if err != nil {
 		s.internalError(w, "list blocked domains", err)
 		return
@@ -1880,7 +1895,7 @@ func (s *Server) handleAddBlockedDomain(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
 	}
-	domain, added, marked, err := s.Store.BlockDomainAndMarkArticlesPaywalled(r.Context(), r.FormValue("domain"))
+	domain, added, marked, err := s.storeForRequest(r).BlockDomainAndMarkArticlesPaywalled(r.Context(), r.FormValue("domain"))
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidDomain) {
 			http.Error(w, "domain must be a valid hostname (e.g. example.com)", http.StatusBadRequest)
@@ -1907,7 +1922,7 @@ func (s *Server) handleDeleteBlockedDomain(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
 	}
-	removed, err := s.Store.RemoveBlockedDomain(r.Context(), r.FormValue("domain"))
+	removed, err := s.storeForRequest(r).RemoveBlockedDomain(r.Context(), r.FormValue("domain"))
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidDomain) {
 			http.Error(w, "domain must be a valid hostname (e.g. example.com)", http.StatusBadRequest)
@@ -1976,7 +1991,7 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 		AllowFullCopy: r.FormValue("allow_full_copy") == "1",
 		Enabled:       true,
 	}
-	if _, err := s.Store.AddSource(r.Context(), src); err != nil {
+	if _, err := s.storeForRequest(r).AddSource(r.Context(), src); err != nil {
 		log.Printf("add source failed: %v", err)
 		http.Error(w, "unable to add source (check that URL is valid and not a duplicate)", http.StatusBadRequest)
 		return
@@ -2059,7 +2074,7 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	res, err := s.Store.ImportSources(r.Context(), toImport)
+	res, err := s.storeForRequest(r).ImportSources(r.Context(), toImport)
 	if err != nil {
 		s.internalError(w, "import OPML sources", err)
 		return
@@ -2072,7 +2087,7 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleExportOPML(w http.ResponseWriter, r *http.Request) {
-	sources, err := s.Store.ListSources(r.Context(), false)
+	sources, err := s.storeForRequest(r).ListSources(r.Context(), false)
 	if err != nil {
 		s.internalError(w, "export OPML sources", err)
 		return
@@ -2107,7 +2122,7 @@ func (s *Server) handleToggleSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	enabled := r.FormValue("enabled") == "1"
-	if err := s.Store.SetSourceEnabled(r.Context(), id, enabled); err != nil {
+	if err := s.storeForRequest(r).SetSourceEnabled(r.Context(), id, enabled); err != nil {
 		s.internalError(w, "toggle source", err)
 		return
 	}
@@ -2122,7 +2137,8 @@ func (s *Server) handleRetrySource(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	src, err := s.Store.GetSource(r.Context(), id)
+	repo := s.storeForRequest(r)
+	src, err := repo.GetSource(r.Context(), id)
 	if err != nil {
 		s.internalError(w, "get source for retry", err)
 		return
@@ -2149,14 +2165,14 @@ func (s *Server) handleRetrySource(w http.ResponseWriter, r *http.Request) {
 	nowUTC := s.now().UTC()
 	if fetchErr != nil {
 		log.Printf("manual retry failed for source %q (%s): %v", src.Name, src.URL, fetchErr)
-		if _, _, recErr := s.Store.RecordSourceFetchError(r.Context(), src.ID, nowUTC, fetchErr.Error()); recErr != nil {
+		if _, _, recErr := repo.RecordSourceFetchError(r.Context(), src.ID, nowUTC, fetchErr.Error()); recErr != nil {
 			s.internalError(w, "record source retry error", recErr)
 			return
 		}
 		http.Redirect(w, r, "/sources?status=source_retry_failed", http.StatusSeeOther)
 		return
 	}
-	if err := s.Store.RecordSourceFetchSuccess(r.Context(), src.ID, nowUTC, "", ""); err != nil {
+	if err := repo.RecordSourceFetchSuccess(r.Context(), src.ID, nowUTC, "", ""); err != nil {
 		s.internalError(w, "record source retry success", err)
 		return
 	}
@@ -2169,7 +2185,7 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err := s.Store.DeleteSource(r.Context(), id); err != nil {
+	if err := s.storeForRequest(r).DeleteSource(r.Context(), id); err != nil {
 		s.internalError(w, "delete source", err)
 		return
 	}
@@ -2183,7 +2199,7 @@ type interestRowView struct {
 }
 
 func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
-	interests, err := s.Store.ListInterestsFlat(r.Context(), false)
+	interests, err := s.storeForRequest(r).ListInterestsFlat(r.Context(), false)
 	if err != nil {
 		s.internalError(w, "list interests", err)
 		return
@@ -2277,7 +2293,7 @@ func (s *Server) handleAddInterest(w http.ResponseWriter, r *http.Request) {
 	}
 	keywords := splitCSV(r.FormValue("keywords"))
 	exclude := splitCSV(r.FormValue("exclude"))
-	if _, err := s.Store.AddInterest(r.Context(), parentID, r.FormValue("name"), keywords, exclude, weight, maxStories); err != nil {
+	if _, err := s.storeForRequest(r).AddInterest(r.Context(), parentID, r.FormValue("name"), keywords, exclude, weight, maxStories); err != nil {
 		log.Printf("add interest failed: %v", err)
 		http.Error(w, "unable to add interest (check name, parent, and uniqueness)", http.StatusBadRequest)
 		return
@@ -2314,7 +2330,7 @@ func (s *Server) handleUpdateInterest(w http.ResponseWriter, r *http.Request) {
 	}
 	keywords := splitCSV(r.FormValue("keywords"))
 	exclude := splitCSV(r.FormValue("exclude"))
-	if err := s.Store.UpdateInterest(r.Context(), id, name, keywords, exclude, weight, maxStories); err != nil {
+	if err := s.storeForRequest(r).UpdateInterest(r.Context(), id, name, keywords, exclude, weight, maxStories); err != nil {
 		switch {
 		case errors.Is(err, store.ErrInterestNotFound):
 			http.NotFound(w, r)
@@ -2346,7 +2362,7 @@ func (s *Server) handleToggleInterest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "enabled must be 0 or 1", http.StatusBadRequest)
 		return
 	}
-	found, err := s.Store.SetInterestEnabled(r.Context(), id, enabled)
+	found, err := s.storeForRequest(r).SetInterestEnabled(r.Context(), id, enabled)
 	if err != nil {
 		s.internalError(w, "toggle interest", err)
 		return
@@ -2364,7 +2380,7 @@ func (s *Server) handleDeleteInterest(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err := s.Store.DeleteInterest(r.Context(), id); err != nil {
+	if err := s.storeForRequest(r).DeleteInterest(r.Context(), id); err != nil {
 		s.internalError(w, "delete interest", err)
 		return
 	}
@@ -2372,8 +2388,10 @@ func (s *Server) handleDeleteInterest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunIngest(w http.ResponseWriter, r *http.Request) {
-	if s.Pipeline == nil {
-		req, queued, err := s.Store.RequestRefresh(r.Context())
+	pipe := s.pipelineForRequest(r)
+	if pipe == nil {
+		repo := s.storeForRequest(r)
+		req, queued, err := repo.RequestRefresh(r.Context())
 		if err != nil {
 			s.internalError(w, "request refresh", err)
 			return
@@ -2385,7 +2403,7 @@ func (s *Server) handleRunIngest(w http.ResponseWriter, r *http.Request) {
 			} else {
 				status = "refresh_already_queued"
 			}
-		} else if schedState, err := s.Store.GetSchedulerState(r.Context()); err != nil || formatScheduleStatus(schedState, s.now()) == "" {
+		} else if schedState, err := repo.GetSchedulerState(r.Context()); err != nil || formatScheduleStatus(schedState, s.now()) == "" {
 			status = "refresh_queued_offline"
 		}
 		http.Redirect(w, r, "/?status="+status, http.StatusSeeOther)
@@ -2401,7 +2419,7 @@ func (s *Server) handleRunIngest(w http.ResponseWriter, r *http.Request) {
 			defer s.bgWG.Done()
 		}
 		// Briefly invoke RunOnce; Pipeline enforces exclusive locking internally.
-		stats, err := s.Pipeline.RunOnce(s.baseCtx)
+		stats, err := pipe.RunOnce(s.baseCtx)
 		if errors.Is(err, pipeline.ErrAlreadyRunning) {
 			started <- false
 			return

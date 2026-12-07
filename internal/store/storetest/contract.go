@@ -2,9 +2,11 @@ package storetest
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/store"
 )
 
@@ -488,6 +490,439 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 		emptySum, err := repo.GetAIUsageSummary(ctx, juneEnd, juneEnd)
 		if err != nil || emptySum.CallCount != 0 || len(emptySum.Breakdown) != 0 || !emptySum.CostKnown() {
 			t.Fatalf("expected empty summary for [juneEnd, juneEnd), got (%+v, %v)", emptySum, err)
+		}
+	})
+
+	t.Run("users_lifecycle", func(t *testing.T) {
+		repo := newRepo(t)
+		now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+		// Sentinel default local user is seeded automatically with DefaultUserID = 1.
+		localUser, err := repo.GetUser(ctx, store.DefaultUserID)
+		if err != nil || localUser == nil {
+			t.Fatalf("GetUser(DefaultUserID): (%+v, %v)", localUser, err)
+		}
+		if localUser.ExternalSubject != store.DefaultUserSubject || localUser.Role != store.UserRoleAdmin || !localUser.Enabled {
+			t.Fatalf("unexpected sentinel local user: %+v", localUser)
+		}
+		bySubj, err := repo.GetUserBySubject(ctx, store.DefaultUserSubject)
+		if err != nil || bySubj == nil || bySubj.ID != store.DefaultUserID {
+			t.Fatalf("GetUserBySubject(local): (%+v, %v)", bySubj, err)
+		}
+
+		// Create a second family member.
+		bobID, err := repo.CreateUser(ctx, store.User{
+			ExternalSubject: "bob",
+			Email:           "bob@family.example",
+			DisplayName:     "Bob",
+			Role:            store.UserRoleMember,
+			Timezone:        "America/New_York",
+			Enabled:         true,
+			CreatedAt:       now,
+		})
+		if err != nil || bobID <= store.DefaultUserID {
+			t.Fatalf("CreateUser(bob): id=%d err=%v", bobID, err)
+		}
+
+		// Duplicate subject returns ErrUserConflict.
+		if _, err := repo.CreateUser(ctx, store.User{
+			ExternalSubject: "bob",
+			Enabled:         true,
+		}); !errors.Is(err, store.ErrUserConflict) {
+			t.Fatalf("expected ErrUserConflict for duplicate subject, got %v", err)
+		}
+
+		// Invalid role or timezone returns ErrInvalidUser.
+		if _, err := repo.CreateUser(ctx, store.User{
+			ExternalSubject: "bad-role",
+			Role:            "superuser",
+			Enabled:         true,
+		}); !errors.Is(err, store.ErrInvalidUser) {
+			t.Fatalf("expected ErrInvalidUser for bogus role, got %v", err)
+		}
+		if _, err := repo.CreateUser(ctx, store.User{
+			ExternalSubject: "bad-tz",
+			Timezone:        "Mars/Olympus_Mons",
+			Enabled:         true,
+		}); !errors.Is(err, store.ErrInvalidUser) {
+			t.Fatalf("expected ErrInvalidUser for bogus timezone, got %v", err)
+		}
+
+		// UpdateUser + TouchUserLastSeen + SetUserEnabled.
+		if err := repo.UpdateUser(ctx, store.User{
+			ID:          bobID,
+			Email:       "bob.updated@family.example",
+			DisplayName: "Robert",
+			Role:        store.UserRoleAdmin,
+			Timezone:    "Europe/London",
+			Enabled:     true,
+		}); err != nil {
+			t.Fatalf("UpdateUser(bob): %v", err)
+		}
+		seenAt := now.Add(2 * time.Hour)
+		if err := repo.TouchUserLastSeen(ctx, bobID, seenAt); err != nil {
+			t.Fatalf("TouchUserLastSeen: %v", err)
+		}
+		bob, err := repo.GetUser(ctx, bobID)
+		if err != nil || bob == nil {
+			t.Fatalf("GetUser(bob): (%+v, %v)", bob, err)
+		}
+		if bob.DisplayName != "Robert" || bob.Role != store.UserRoleAdmin || bob.Timezone != "Europe/London" || bob.LastSeenAt == nil || !bob.LastSeenAt.Equal(seenAt) {
+			t.Fatalf("unexpected updated bob user: %+v", bob)
+		}
+
+		// Updating profile fields with empty Role preserves existing admin role rather than demoting.
+		if err := repo.UpdateUser(ctx, store.User{
+			ID:          bobID,
+			Email:       "bob.updated@family.example",
+			DisplayName: "Robert Jr.",
+			Timezone:    "America/Chicago",
+			Enabled:     true,
+		}); err != nil {
+			t.Fatalf("UpdateUser(bob preserve role): %v", err)
+		}
+		bobPreserved, err := repo.GetUser(ctx, bobID)
+		if err != nil || bobPreserved == nil || bobPreserved.Role != store.UserRoleAdmin || bobPreserved.DisplayName != "Robert Jr." {
+			t.Fatalf("expected UpdateUser with empty Role to preserve admin, got (%+v, %v)", bobPreserved, err)
+		}
+
+		allUsers, err := repo.ListUsers(ctx, false)
+		if err != nil || len(allUsers) != 2 {
+			t.Fatalf("ListUsers(all): (%+v, %v)", allUsers, err)
+		}
+		found, err := repo.SetUserEnabled(ctx, bobID, false)
+		if err != nil || !found {
+			t.Fatalf("SetUserEnabled(false): found=%v err=%v", found, err)
+		}
+		enabledUsers, err := repo.ListUsers(ctx, true)
+		if err != nil || len(enabledUsers) != 1 || enabledUsers[0].ID != store.DefaultUserID {
+			t.Fatalf("ListUsers(onlyEnabled): (%+v, %v)", enabledUsers, err)
+		}
+	})
+
+	t.Run("multi_user_isolation", func(t *testing.T) {
+		baseRepo := newRepo(t)
+		now := time.Date(2026, 6, 20, 9, 0, 0, 0, time.UTC)
+
+		userBID, err := baseRepo.CreateUser(ctx, store.User{
+			ExternalSubject: "family-member-b",
+			DisplayName:     "User B",
+			Role:            store.UserRoleMember,
+			Timezone:        "America/Los_Angeles",
+			Enabled:         true,
+		})
+		if err != nil {
+			t.Fatalf("CreateUser(B): %v", err)
+		}
+
+		repoA := baseRepo.ForUser(store.DefaultUserID)
+		repoB := baseRepo.ForUser(userBID)
+		if repoA.UserID() != store.DefaultUserID || repoB.UserID() != userBID {
+			t.Fatalf("unexpected UserID bindings: A=%d B=%d", repoA.UserID(), repoB.UserID())
+		}
+		// Closing a derived ForUser handle must be a no-op and leave the shared DB usable.
+		if err := repoB.Close(); err != nil {
+			t.Fatalf("derived Close(): %v", err)
+		}
+
+		// 1. Sources: identical URL allowed per user; cross-user get/mutate/delete blocked.
+		srcAID, err := repoA.AddSource(ctx, store.Source{
+			Name:    "Shared Wire A",
+			URL:     "https://sharedwire.example/rss.xml",
+			Kind:    "rss",
+			Enabled: true,
+		})
+		if err != nil {
+			t.Fatalf("A AddSource: %v", err)
+		}
+		srcBID, err := repoB.AddSource(ctx, store.Source{
+			Name:    "Shared Wire B",
+			URL:     "https://sharedwire.example/rss.xml",
+			Kind:    "rss",
+			Enabled: true,
+		})
+		if err != nil {
+			t.Fatalf("B AddSource same URL: %v", err)
+		}
+		if srcAID == srcBID {
+			t.Fatalf("expected distinct source IDs for A and B, both got %d", srcAID)
+		}
+		if got, err := repoB.GetSource(ctx, srcAID); err != nil || got != nil {
+			t.Fatalf("B must not see A's source via GetSource, got (%+v, %v)", got, err)
+		}
+		if listB, err := repoB.ListSources(ctx, false); err != nil || len(listB) != 1 || listB[0].ID != srcBID {
+			t.Fatalf("B ListSources leaked A's source: (%+v, %v)", listB, err)
+		}
+		// B attempting to disable, fail, or delete A's source must leave A's source untouched.
+		_ = repoB.SetSourceEnabled(ctx, srcAID, false)
+		_, _, _ = repoB.RecordSourceFetchError(ctx, srcAID, now, "injected error")
+		_ = repoB.DeleteSource(ctx, srcAID)
+		srcA, err := repoA.GetSource(ctx, srcAID)
+		if err != nil || srcA == nil || !srcA.Enabled || srcA.ConsecutiveFailures != 0 {
+			t.Fatalf("B mutated A's source: (%+v, %v)", srcA, err)
+		}
+
+		// 2. Interests: identical path allowed per user; cross-user parent/update/toggle/delete blocked.
+		intAID, err := repoA.AddInterest(ctx, nil, "Science", []string{"quantum"}, nil, 1.5, 4)
+		if err != nil {
+			t.Fatalf("A AddInterest: %v", err)
+		}
+		if hasB, err := repoB.HasInterests(ctx); err != nil || hasB {
+			t.Fatalf("B HasInterests must be false before B adds interests, got (%v, %v)", hasB, err)
+		}
+		if _, err := repoB.AddInterest(ctx, &intAID, "CrossTenantChild", []string{"leak"}, nil, 1.0, 0); err == nil {
+			t.Fatalf("B must not be allowed to parent an interest under A's interest ID")
+		}
+		intBID, err := repoB.AddInterest(ctx, nil, "Science", []string{"astronomy"}, nil, 1.2, 2)
+		if err != nil {
+			t.Fatalf("B AddInterest same path: %v", err)
+		}
+		if err := repoB.UpdateInterest(ctx, intAID, "Hijacked", []string{"bad"}, nil, 2.0, 0); !errors.Is(err, store.ErrInterestNotFound) {
+			t.Fatalf("expected ErrInterestNotFound when B updates A's interest, got %v", err)
+		}
+		if found, err := repoB.SetInterestEnabled(ctx, intAID, false); err != nil || found {
+			t.Fatalf("expected found=false when B toggles A's interest, got (%v, %v)", found, err)
+		}
+		_ = repoB.DeleteInterest(ctx, intAID)
+		flatA, err := repoA.ListInterestsFlat(ctx, false)
+		if err != nil || len(flatA) != 1 || flatA[0].ID != intAID || !flatA[0].Enabled || flatA[0].Name != "Science" {
+			t.Fatalf("B mutated A's interest: (%+v, %v)", flatA, err)
+		}
+
+		// 3. Articles, blocked domains, and embeddings isolation.
+		if _, err := repoB.UpsertArticle(ctx, store.Article{
+			SourceID:      srcAID, // A's source!
+			CanonicalURL:  "https://sharedwire.example/cross-source",
+			OriginalURL:   "https://sharedwire.example/cross-source",
+			Title:         "Cross Source Attempt",
+			PublishedAt:   now,
+			PaywallStatus: "free",
+			ContentHash:   "cross-src",
+		}); err == nil {
+			t.Fatalf("expected error when B upserts an article referencing A's SourceID")
+		}
+
+		artAID, err := repoA.UpsertArticle(ctx, store.Article{
+			SourceID:       srcAID,
+			CanonicalURL:   "https://sharedwire.example/article-1",
+			OriginalURL:    "https://sharedwire.example/article-1",
+			Title:          "Alpha Quantum Breakthrough",
+			PublishedAt:    now,
+			Excerpt:        "Alpha exclusive details.",
+			PaywallStatus:  "free",
+			ContentHash:    "hash-shared-1",
+			MatchedTopics:  []string{"Science"},
+			RelevanceScore: 3.0,
+		})
+		if err != nil {
+			t.Fatalf("A UpsertArticle: %v", err)
+		}
+		artBID, err := repoB.UpsertArticle(ctx, store.Article{
+			SourceID:       srcBID,
+			CanonicalURL:   "https://sharedwire.example/article-1",
+			OriginalURL:    "https://sharedwire.example/article-1",
+			Title:          "Beta Astronomy Discovery",
+			PublishedAt:    now,
+			Excerpt:        "Beta exclusive details.",
+			PaywallStatus:  "free",
+			ContentHash:    "hash-shared-1",
+			MatchedTopics:  []string{"Science"},
+			RelevanceScore: 2.5,
+		})
+		if err != nil {
+			t.Fatalf("B UpsertArticle same canonical_url: %v", err)
+		}
+
+		// Embeddings isolation: A and B cannot read or overwrite each other's embeddings.
+		if err := repoA.UpsertArticleEmbedding(ctx, store.ArticleEmbedding{
+			ArticleID: artAID, Model: "test:emb", ContentHash: "hash-shared-1", Dimensions: 2, Vector: []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		}); err != nil {
+			t.Fatalf("A UpsertArticleEmbedding: %v", err)
+		}
+		if err := repoB.UpsertArticleEmbedding(ctx, store.ArticleEmbedding{
+			ArticleID: artAID, Model: "test:emb", ContentHash: "hack", Dimensions: 2, Vector: []byte{9, 9, 9, 9, 9, 9, 9, 9},
+		}); err == nil {
+			t.Fatalf("expected error when B upserts embedding for A's article")
+		}
+		if gotBEmb, err := repoB.GetArticleEmbeddings(ctx, []int64{artAID}, "test:emb"); err != nil || len(gotBEmb) != 0 {
+			t.Fatalf("B must not read A's article embeddings by ID, got (%+v, %v)", gotBEmb, err)
+		}
+		if gotBURL, err := repoB.GetArticleEmbeddingsByCanonicalURL(ctx, []string{"https://sharedwire.example/article-1"}, "test:emb"); err != nil || len(gotBURL) != 0 {
+			t.Fatalf("B must not read A's article embeddings by URL, got (%+v, %v)", gotBURL, err)
+		}
+		if err := repoA.UpsertInterestEmbedding(ctx, store.InterestEmbedding{
+			InterestID: intAID, Model: "test:emb", TextHash: "th-a", Dimensions: 2, Vector: []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		}); err != nil {
+			t.Fatalf("A UpsertInterestEmbedding: %v", err)
+		}
+		if err := repoB.UpsertInterestEmbedding(ctx, store.InterestEmbedding{
+			InterestID: intAID, Model: "test:emb", TextHash: "th-hack", Dimensions: 2, Vector: []byte{9, 9, 9, 9, 9, 9, 9, 9},
+		}); err == nil {
+			t.Fatalf("expected error when B upserts embedding for A's interest")
+		}
+		if gotBIntEmb, err := repoB.ListInterestEmbeddings(ctx, "test:emb"); err != nil || len(gotBIntEmb) != 0 {
+			t.Fatalf("B must not read A's interest embeddings, got (%+v, %v)", gotBIntEmb, err)
+		}
+		_ = intBID
+
+		// 4. Editions, stories, FTS search, read/saved state, and cross-day history isolation.
+		if err := repoA.SaveEdition(ctx, store.Edition{
+			Date: "2026-06-20", GeneratedAt: now, StoryCount: 1, ArticleCount: 1, IntroNote: "Alice Edition",
+			Stories: []store.Story{{
+				ClusterKey:      "same-cluster-key",
+				PrimaryTopic:    "Science",
+				Title:           "AlphaOnlySecretToken Quantum Report",
+				BriefSummary:    "AlphaOnlySecretToken brief.",
+				DetailedSummary: "AlphaOnlySecretToken detail.",
+				Score:           3.0,
+				Provider:        "openai:gpt-4o-mini",
+				Articles:        []store.Article{{ID: artAID}},
+			}},
+		}); err != nil {
+			t.Fatalf("A SaveEdition: %v", err)
+		}
+		if err := repoB.SaveEdition(ctx, store.Edition{
+			Date: "2026-06-20", GeneratedAt: now, StoryCount: 1, ArticleCount: 1, IntroNote: "Bob Edition",
+			Stories: []store.Story{{
+				ClusterKey:      "same-cluster-key",
+				PrimaryTopic:    "Science",
+				Title:           "BetaOnlySecretToken Telescope Report",
+				BriefSummary:    "BetaOnlySecretToken brief.",
+				DetailedSummary: "BetaOnlySecretToken detail.",
+				Score:           2.5,
+				Provider:        "gemini:gemini-2.5-flash",
+				Articles:        []store.Article{{ID: artBID}},
+			}},
+		}); err != nil {
+			t.Fatalf("B SaveEdition same date & cluster_key: %v", err)
+		}
+
+		edA, err := repoA.GetLatestEdition(ctx)
+		if err != nil || edA == nil || len(edA.Stories) != 1 || edA.IntroNote != "Alice Edition" {
+			t.Fatalf("A GetLatestEdition: (%+v, %v)", edA, err)
+		}
+		edB, err := repoB.GetLatestEdition(ctx)
+		if err != nil || edB == nil || len(edB.Stories) != 1 || edB.IntroNote != "Bob Edition" {
+			t.Fatalf("B GetLatestEdition: (%+v, %v)", edB, err)
+		}
+		storyAID := edA.Stories[0].ID
+		storyBID := edB.Stories[0].ID
+
+		// Cross-user story read/get/save must fail cleanly with not-found.
+		if st, err := repoB.GetStory(ctx, storyAID); err != nil || st != nil {
+			t.Fatalf("B must not read A's story, got (%+v, %v)", st, err)
+		}
+		if found, err := repoB.SetStoryRead(ctx, storyAID, true); err != nil || found {
+			t.Fatalf("B must not mark A's story read, got (%v, %v)", found, err)
+		}
+		if found, err := repoB.SetStorySaved(ctx, storyAID, true); err != nil || found {
+			t.Fatalf("B must not bookmark A's story, got (%v, %v)", found, err)
+		}
+		if found, err := repoA.SetStorySaved(ctx, storyAID, true); err != nil || !found {
+			t.Fatalf("A SetStorySaved: (%v, %v)", found, err)
+		}
+
+		// FTS search and saved/topic filter isolation.
+		hitsBForA, err := repoB.SearchStories(ctx, store.SearchOptions{Query: "AlphaOnlySecretToken"})
+		if err != nil || len(hitsBForA) != 0 {
+			t.Fatalf("B FTS search leaked A's story: (%+v, %v)", hitsBForA, err)
+		}
+		hitsAForB, err := repoA.SearchStories(ctx, store.SearchOptions{Query: "BetaOnlySecretToken"})
+		if err != nil || len(hitsAForB) != 0 {
+			t.Fatalf("A FTS search leaked B's story: (%+v, %v)", hitsAForB, err)
+		}
+		savedB, err := repoB.SearchStories(ctx, store.SearchOptions{SavedOnly: true})
+		if err != nil || len(savedB) != 0 {
+			t.Fatalf("B SavedOnly search leaked A's saved story: (%+v, %v)", savedB, err)
+		}
+
+		// Cross-day dedup history isolation.
+		priorIDsB, _, err := repoB.ListPriorPublishedArticleRefs(ctx, "2026-06-01", now.Add(-24*time.Hour), "2026-06-21")
+		if err != nil {
+			t.Fatalf("B ListPriorPublishedArticleRefs: %v", err)
+		}
+		if _, leaked := priorIDsB[artAID]; leaked {
+			t.Fatalf("B prior published article refs leaked A's article ID %d", artAID)
+		}
+		priorStoriesB, err := repoB.ListPriorStories(ctx, "2026-06-01", "2026-06-21")
+		if err != nil || len(priorStoriesB) != 1 || priorStoriesB[0].Title != "BetaOnlySecretToken Telescope Report" {
+			t.Fatalf("B ListPriorStories leaked A's story: (%+v, %v)", priorStoriesB, err)
+		}
+
+		// Blocked domain isolation: A blocking sharedwire.example must NOT mark B's article paywalled!
+		_, addedA, markedA, err := repoA.BlockDomainAndMarkArticlesPaywalled(ctx, "sharedwire.example")
+		if err != nil || !addedA || markedA != 1 {
+			t.Fatalf("A BlockDomainAndMarkArticlesPaywalled: added=%v marked=%d err=%v", addedA, markedA, err)
+		}
+		if hasB, err := repoB.HasBlockedDomain(ctx, "sharedwire.example"); err != nil || hasB {
+			t.Fatalf("B must not inherit A's blocked domain, got (%v, %v)", hasB, err)
+		}
+		freeB, err := repoB.ListRecentFreeArticles(ctx, now.Add(-time.Hour), 0)
+		if err != nil || len(freeB) != 1 || freeB[0].ID != artBID {
+			t.Fatalf("A's domain block must not mark B's article paywalled, got (%+v, %v)", freeB, err)
+		}
+
+		// 5. AI usage ledger isolation.
+		if _, err := repoB.RecordAIUsage(ctx, store.AIUsage{
+			CreatedAt: now, Operation: store.AIUsageOpSummarize, Provider: "openai", Model: "gpt-4o-mini",
+			StoryID: &storyAID, PromptTokens: 100, CompletionTokens: 50, CostUSD: 0.01, CostKnown: true,
+		}); err == nil {
+			t.Fatalf("expected error when B records AI usage against A's StoryID")
+		}
+		if _, err := repoA.RecordAIUsage(ctx, store.AIUsage{
+			CreatedAt: now, Operation: store.AIUsageOpSummarize, Provider: "openai", Model: "gpt-4o-mini",
+			StoryID: &storyAID, PromptTokens: 1000, CompletionTokens: 200, CostUSD: 0.12, CostKnown: true,
+		}); err != nil {
+			t.Fatalf("A RecordAIUsage: %v", err)
+		}
+		if _, err := repoB.RecordAIUsage(ctx, store.AIUsage{
+			CreatedAt: now, Operation: store.AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash",
+			StoryID: &storyBID, PromptTokens: 500, CompletionTokens: 100, CostUSD: 0.03, CostKnown: true,
+		}); err != nil {
+			t.Fatalf("B RecordAIUsage: %v", err)
+		}
+		sumA, err := repoA.GetAIUsageSummary(ctx, now.Add(-time.Hour), now.Add(time.Hour))
+		if err != nil || sumA.CallCount != 1 || sumA.CostUSD < 0.119 || sumA.CostUSD > 0.121 {
+			t.Fatalf("A GetAIUsageSummary leaked B: (%+v, %v)", sumA, err)
+		}
+		sumB, err := repoB.GetAIUsageSummary(ctx, now.Add(-time.Hour), now.Add(time.Hour))
+		if err != nil || sumB.CallCount != 1 || sumB.CostUSD < 0.029 || sumB.CostUSD > 0.031 {
+			t.Fatalf("B GetAIUsageSummary leaked A: (%+v, %v)", sumB, err)
+		}
+
+		// 6. Runtime, refresh, scheduler, onboarding, and config seeding isolation.
+		if err := repoA.SetSchedulerState(ctx, store.SchedulerState{Mode: "daily", Spec: "06:30", Timezone: "UTC", NextRunAt: now.Add(time.Hour)}); err != nil {
+			t.Fatalf("A SetSchedulerState: %v", err)
+		}
+		if err := repoA.SetLastRunStats(ctx, store.LastRunStats{CompletedAt: now, EditionDate: "2026-06-20", StoriesBuilt: 5}); err != nil {
+			t.Fatalf("A SetLastRunStats: %v", err)
+		}
+		if _, queued, err := repoA.RequestRefresh(ctx); err != nil || !queued {
+			t.Fatalf("A RequestRefresh: (%v, %v)", queued, err)
+		}
+		if err := repoA.SetOnboardingSkipped(ctx, true); err != nil {
+			t.Fatalf("A SetOnboardingSkipped: %v", err)
+		}
+
+		rtB, err := repoB.GetRuntimeStatus(ctx)
+		if err != nil || rtB.Scheduler != nil || rtB.Refresh != nil || rtB.LastRun != nil {
+			t.Fatalf("B GetRuntimeStatus leaked A's runtime state: (%+v, %v)", rtB, err)
+		}
+		if claimedB, err := repoB.ClaimRefreshRequest(ctx); err != nil || claimedB {
+			t.Fatalf("B must not claim A's refresh request, got (%v, %v)", claimedB, err)
+		}
+		if skippedB, err := repoB.GetOnboardingSkipped(ctx); err != nil || skippedB {
+			t.Fatalf("B must not inherit A's onboarding skipped state, got (%v, %v)", skippedB, err)
+		}
+		// SeedFromConfig on A must not mark B as seeded.
+		cfg := config.Default()
+		cfg.Sources = []config.SourceConfig{{Name: "Seed Feed", URL: "https://seed.example/rss.xml"}}
+		if err := repoA.SeedFromConfig(ctx, cfg); err != nil {
+			t.Fatalf("A SeedFromConfig: %v", err)
+		}
+		sourcesB, err := repoB.ListSources(ctx, false)
+		if err != nil || len(sourcesB) != 1 {
+			t.Fatalf("A SeedFromConfig leaked into B's sources: (%+v, %v)", sourcesB, err)
 		}
 	})
 }
