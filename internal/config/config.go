@@ -159,7 +159,7 @@ type ModelPricing struct {
 }
 
 type SummarizerConfig struct {
-	// Provider: "extractive", "ollama", "openai", or "gemini".
+	// Provider: "extractive", "ollama", "openai", "gemini", or "anthropic".
 	Provider        string `yaml:"provider"`
 	FallbackToLocal bool   `yaml:"fallback_to_local"`
 	// DetailLevel controls summary verbosity: "concise", "standard" (default), or "comprehensive".

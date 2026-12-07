@@ -111,6 +111,21 @@ func New(cfg config.SummarizerConfig) Summarizer {
 			Client:      client,
 			Pricing:     pricing,
 		}
+	case "anthropic", "claude":
+		if endpoint == "" {
+			endpoint = defaultAnthropicEndpoint
+		}
+		if model == "" {
+			model = defaultAnthropicModel
+		}
+		primary = &AnthropicSummarizer{
+			Endpoint:    endpoint,
+			Model:       model,
+			APIKey:      os.Getenv(cfg.APIKeyEnv),
+			DetailLevel: detailLevel,
+			Client:      client,
+			Pricing:     pricing,
+		}
 	default:
 		return fallback
 	}
@@ -838,6 +853,165 @@ func (g *GeminiSummarizer) Summarize(ctx context.Context, topic string, articles
 	if err != nil {
 		return Summary{
 			Provider:         g.Name(),
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			CostUSD:          costUSD,
+			CostKnown:        costKnown,
+		}, err
+	}
+	sum.PromptTokens = promptTokens
+	sum.CompletionTokens = completionTokens
+	sum.CostUSD = costUSD
+	sum.CostKnown = costKnown
+	return sum, nil
+}
+
+// --- Anthropic Claude Messages API ---
+
+const (
+	defaultAnthropicEndpoint = "https://api.anthropic.com"
+	defaultAnthropicModel    = "claude-haiku-4-5"
+	anthropicAPIVersion      = "2023-06-01"
+)
+
+var defaultLLMHTTPClient = &http.Client{Timeout: 45 * time.Second}
+
+type AnthropicSummarizer struct {
+	Endpoint    string
+	Model       string
+	APIKey      string
+	DetailLevel string
+	Client      *http.Client
+	Pricing     *PricingRegistry
+}
+
+func (a *AnthropicSummarizer) resolvedModel() string {
+	if model := strings.TrimSpace(a.Model); model != "" {
+		return model
+	}
+	return defaultAnthropicModel
+}
+
+func (a *AnthropicSummarizer) Name() string { return "anthropic:" + a.resolvedModel() }
+func (a *AnthropicSummarizer) SummaryDetailLevel() string {
+	return config.NormalizeDetailLevel(a.DetailLevel)
+}
+
+func anthropicMaxTokensFor(detailLevel string) int {
+	switch config.NormalizeDetailLevel(detailLevel) {
+	case config.DetailLevelConcise:
+		return 1024
+	case config.DetailLevelComprehensive:
+		return 4096
+	default:
+		return 2048
+	}
+}
+
+func anthropicMessagesURL(endpoint string) string {
+	raw := strings.TrimSpace(endpoint)
+	if raw == "" {
+		raw = defaultAnthropicEndpoint
+	}
+	if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+		p := strings.TrimRight(u.Path, "/")
+		switch {
+		case strings.HasSuffix(p, "/v1/messages"):
+			u.Path = p
+		case strings.HasSuffix(p, "/v1"):
+			u.Path = p + "/messages"
+		default:
+			u.Path = p + "/v1/messages"
+		}
+		u.RawPath = ""
+		return u.String()
+	}
+	base := strings.TrimRight(raw, "/")
+	switch {
+	case strings.HasSuffix(base, "/v1/messages"):
+		return base
+	case strings.HasSuffix(base, "/v1"):
+		return base + "/messages"
+	default:
+		return base + "/v1/messages"
+	}
+}
+
+func (a *AnthropicSummarizer) Summarize(ctx context.Context, topic string, articles []store.Article) (Summary, error) {
+	if len(articles) == 0 {
+		return Summary{}, nil
+	}
+	if a.APIKey == "" {
+		return Summary{}, fmt.Errorf("missing API key env var for anthropic provider")
+	}
+	model := a.resolvedModel()
+	reqURL := anthropicMessagesURL(a.Endpoint)
+	payload := map[string]any{
+		"model":      model,
+		"max_tokens": anthropicMaxTokensFor(a.DetailLevel),
+		"system":     systemPromptFor(a.DetailLevel),
+		"messages": []map[string]string{
+			{"role": "user", "content": buildUserPrompt(topic, articles, a.DetailLevel)},
+		},
+	}
+	headers := map[string]string{
+		"x-api-key":         a.APIKey,
+		"anthropic-version": anthropicAPIVersion,
+	}
+	client := a.Client
+	if client == nil {
+		client = defaultLLMHTTPClient
+	}
+	body, err := postJSON(ctx, client, reqURL, headers, payload)
+	if err != nil {
+		return Summary{}, err
+	}
+	var resp struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Usage *struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return Summary{}, err
+	}
+	var promptTokens, completionTokens int
+	if resp.Usage != nil {
+		if resp.Usage.InputTokens > 0 {
+			promptTokens = resp.Usage.InputTokens
+		}
+		if resp.Usage.OutputTokens > 0 {
+			completionTokens = resp.Usage.OutputTokens
+		}
+	}
+	hasUsage := resp.Usage != nil && (promptTokens > 0 || completionTokens > 0)
+	costUSD, costKnown := a.Pricing.EstimateCost("anthropic", model, promptTokens, completionTokens, hasUsage)
+
+	var textBuf strings.Builder
+	for _, block := range resp.Content {
+		if (block.Type == "text" || block.Type == "") && block.Text != "" {
+			textBuf.WriteString(block.Text)
+		}
+	}
+	rawText := strings.TrimSpace(textBuf.String())
+	if rawText == "" {
+		return Summary{
+			Provider:         a.Name(),
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			CostUSD:          costUSD,
+			CostKnown:        costKnown,
+		}, fmt.Errorf("empty anthropic response")
+	}
+
+	sum, err := parseSummaryJSON(rawText, articles[0].Title, a.Name())
+	if err != nil {
+		return Summary{
+			Provider:         a.Name(),
 			PromptTokens:     promptTokens,
 			CompletionTokens: completionTokens,
 			CostUSD:          costUSD,

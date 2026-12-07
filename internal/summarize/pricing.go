@@ -31,9 +31,25 @@ var defaultModelPricing = map[string]config.ModelPricing{
 	"gemini-2.0-flash-lite": {InputPer1M: 0.075, OutputPer1M: 0.30},
 	"gemini-1.5-flash":      {InputPer1M: 0.075, OutputPer1M: 0.30},
 	"gemini-1.5-pro":        {InputPer1M: 1.25, OutputPer1M: 5.00},
+
+	// Anthropic Claude
+	"claude-haiku-4-5":  {InputPer1M: 1.00, OutputPer1M: 5.00},
+	"claude-sonnet-4-6": {InputPer1M: 3.00, OutputPer1M: 15.00},
+	"claude-sonnet-4-5": {InputPer1M: 3.00, OutputPer1M: 15.00},
+	"claude-sonnet-4-0": {InputPer1M: 3.00, OutputPer1M: 15.00},
+	"claude-sonnet-4":   {InputPer1M: 3.00, OutputPer1M: 15.00},
+	"claude-opus-4-6":   {InputPer1M: 5.00, OutputPer1M: 25.00},
+	"claude-opus-4-5":   {InputPer1M: 5.00, OutputPer1M: 25.00},
+	"claude-opus-4-1":   {InputPer1M: 15.00, OutputPer1M: 75.00},
+	"claude-opus-4-0":   {InputPer1M: 15.00, OutputPer1M: 75.00},
+	"claude-opus-4":     {InputPer1M: 15.00, OutputPer1M: 75.00},
+	"claude-3-7-sonnet": {InputPer1M: 3.00, OutputPer1M: 15.00},
+	"claude-3-5-sonnet": {InputPer1M: 3.00, OutputPer1M: 15.00},
+	"claude-3-5-haiku":  {InputPer1M: 0.80, OutputPer1M: 4.00},
+	"claude-3-haiku":    {InputPer1M: 0.25, OutputPer1M: 1.25},
 }
 
-var reModelSnapshotSuffix = regexp.MustCompile(`(?:-(?:latest|exp)|-(?:preview-)?\d{4}-\d{2}-\d{2}|-preview-\d{2}-\d{2})$`)
+var reModelSnapshotSuffix = regexp.MustCompile(`(?:-(?:latest|exp)|-(?:preview-)?\d{4}-\d{2}-\d{2}|-preview-\d{2}-\d{2}|-\d{8})$`)
 
 // SplitProviderModel splits a summarizer provider identity such as "gemini:gemini-2.5-flash"
 // or "ollama:llama3.2:latest" into its normalized provider name and model identifier.
@@ -62,23 +78,32 @@ func DefaultPricingRegistry() *PricingRegistry {
 	return defaultPricingRegistry
 }
 
-func normalizePricingKey(raw string) string {
+func normalizeProviderAlias(provider string) string {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if prov == "claude" {
+		return "anthropic"
+	}
+	return prov
+}
+
+func normalizePricingKey(raw string) (string, bool) {
 	key := strings.ToLower(strings.TrimSpace(raw))
 	if key == "" {
-		return ""
+		return "", false
 	}
 	if prov, mod, ok := strings.Cut(key, ":"); ok {
-		prov = strings.TrimSpace(prov)
+		rawProv := strings.TrimSpace(prov)
+		prov = normalizeProviderAlias(rawProv)
 		mod = strings.TrimPrefix(strings.TrimSpace(mod), "models/")
 		if mod == "" {
-			return ""
+			return "", false
 		}
 		if prov == "" {
-			return mod
+			return mod, false
 		}
-		return prov + ":" + mod
+		return prov + ":" + mod, prov != rawProv
 	}
-	return strings.TrimPrefix(key, "models/")
+	return strings.TrimPrefix(key, "models/"), false
 }
 
 // NewPricingRegistry creates a PricingRegistry layered with optional config overrides.
@@ -89,12 +114,19 @@ func NewPricingRegistry(overrides map[string]config.ModelPricing) *PricingRegist
 		return defaultPricingRegistry
 	}
 	cleaned := make(map[string]config.ModelPricing, len(overrides))
+	canonicalSet := make(map[string]bool, len(overrides))
 	for rawKey, p := range overrides {
-		key := normalizePricingKey(rawKey)
+		key, isAlias := normalizePricingKey(rawKey)
 		if key == "" || !isValidModelPricing(p) {
 			continue
 		}
+		if isAlias && canonicalSet[key] {
+			continue
+		}
 		cleaned[key] = p
+		if !isAlias {
+			canonicalSet[key] = true
+		}
 	}
 	if len(cleaned) == 0 {
 		return defaultPricingRegistry
@@ -114,7 +146,7 @@ func isValidModelPricing(p config.ModelPricing) bool {
 
 // Lookup returns the USD-per-1M-token pricing for (provider, model) and whether a rate is known.
 func (r *PricingRegistry) Lookup(provider, model string) (config.ModelPricing, bool) {
-	prov := strings.ToLower(strings.TrimSpace(provider))
+	prov := normalizeProviderAlias(provider)
 	mod := strings.ToLower(strings.TrimSpace(model))
 	mod = strings.TrimPrefix(mod, "models/")
 
