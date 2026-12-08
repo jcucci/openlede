@@ -598,12 +598,16 @@ func collectNodeText(root *html.Node) string {
 		}
 	}
 	walk(root)
-	return ingest.CleanWhitespace(b.String())
+	return ingest.CleanWhitespace(ingest.StripEmbedBoilerplate(b.String()))
 }
 
 func isBoilerplateTag(tag string) bool {
 	switch tag {
-	case "script", "style", "noscript", "svg", "template", "nav", "footer", "aside", "form":
+	case "script", "style", "noscript", "svg", "template",
+		"nav", "footer", "aside", "form",
+		"iframe", "object", "embed", "textarea",
+		"audio", "video", "source", "track",
+		"input", "select", "option", "optgroup", "canvas":
 		return true
 	}
 	return false

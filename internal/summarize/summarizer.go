@@ -236,13 +236,14 @@ func SummaryInputHashWithDetail(topic string, articles []store.Article, detailLe
 }
 
 // bestArticleText returns the richest available body text for summarization,
-// preferring transient extracted text or persisted full text over the short RSS excerpt.
+// preferring transient extracted text or persisted full text over the short RSS excerpt,
+// with any leaked embed markup or publisher widget boilerplate stripped.
 func bestArticleText(a store.Article) string {
-	best := strings.TrimSpace(a.Excerpt)
-	if ft := strings.TrimSpace(a.FullText); len(ft) > len(best) {
+	best := ingest.StripEmbedBoilerplate(a.Excerpt)
+	if ft := ingest.StripEmbedBoilerplate(a.FullText); len(ft) > len(best) {
 		best = ft
 	}
-	if tt := strings.TrimSpace(a.TransientText); len(tt) > len(best) {
+	if tt := ingest.StripEmbedBoilerplate(a.TransientText); len(tt) > len(best) {
 		best = tt
 	}
 	return best

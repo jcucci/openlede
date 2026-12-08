@@ -574,7 +574,7 @@ func extractFallbackBlocks(root *html.Node) []ContentBlock {
 	var cur strings.Builder
 
 	flush := func() {
-		txt := ingest.CleanWhitespace(cur.String())
+		txt := ingest.CleanWhitespace(ingest.StripEmbedBoilerplate(cur.String()))
 		cur.Reset()
 		if len(txt) >= 35 && !isBoilerplateText(txt) {
 			blocks = append(blocks, ContentBlock{Kind: BlockParagraph, Text: txt})
@@ -729,7 +729,7 @@ func collectTextStats(root *html.Node) (string, int) {
 			if isHardSkipTag(tag) || isHiddenNode(n) {
 				return
 			}
-			if n != root && (tag == "nav" || tag == "footer" || tag == "aside" || isBoilerplateRole(n)) {
+			if n != root && (tag == "nav" || tag == "footer" || tag == "aside" || isBoilerplateRole(n) || isNoiseContainer(n)) {
 				return
 			}
 			if tag == "a" {
@@ -771,8 +771,8 @@ func collectTextStats(root *html.Node) (string, int) {
 		}
 	}
 	walk(root, false)
-	cleaned := ingest.CleanWhitespace(all.String())
-	cleanedLink := ingest.CleanWhitespace(link.String())
+	cleaned := ingest.CleanWhitespace(ingest.StripEmbedBoilerplate(all.String()))
+	cleanedLink := ingest.CleanWhitespace(ingest.StripEmbedBoilerplate(link.String()))
 	return cleaned, len(cleanedLink)
 }
 
@@ -891,6 +891,11 @@ var compoundNoiseExactTokens = map[string]struct{}{
 	"relatedstories":  {},
 	"relatedlinks":    {},
 	"relatedcontent":  {},
+	"embedcode":       {},
+	"embedurl":        {},
+	"audiomodule":     {},
+	"audioplayer":     {},
+	"resaudio":        {},
 }
 
 var compoundNoisePairs = map[[2]string]struct{}{
@@ -918,6 +923,12 @@ var compoundNoisePairs = map[[2]string]struct{}{
 	{"subscribe", "box"}: {}, {"signup", "box"}: {},
 	{"social", "share"}: {}, {"share", "buttons"}: {}, {"share", "bar"}: {}, {"share", "tools"}: {}, {"sharing", "tools"}: {},
 	{"comment", "section"}: {}, {"comments", "section"}: {}, {"comment", "list"}: {}, {"comment", "form"}: {},
+	{"embed", "code"}: {}, {"embed", "url"}: {}, {"embed", "box"}: {}, {"embed", "card"}: {},
+	{"embed", "widget"}: {}, {"embed", "player"}: {}, {"embed", "modal"}: {}, {"embed", "overlay"}: {},
+	{"embed", "tools"}: {}, {"embed", "label"}: {}, {"embed", "wrapper"}: {}, {"embed", "container"}: {},
+	{"audio", "module"}: {}, {"audio", "tool"}: {}, {"audio", "tools"}: {}, {"audio", "player"}: {},
+	{"audio", "controls"}: {}, {"audio", "embed"}: {},
+	{"video", "player"}: {}, {"media", "embed"}: {}, {"player", "embed"}: {}, {"share", "embed"}: {},
 }
 
 var noiseTokens = map[string]struct{}{
@@ -983,7 +994,8 @@ func isBoilerplateText(txt string) bool {
 		"share", "share this", "share this article", "share on facebook", "share on twitter",
 		"read more", "continue reading", "skip to content", "skip to main content",
 		"back to top", "print", "email", "comments", "leave a comment", "follow us",
-		"sign up", "subscribe", "loading...", "loading":
+		"sign up", "subscribe", "loading...", "loading",
+		"download", "embed", "embed code", "copy embed code", "toggle more options":
 		return true
 	}
 	return false

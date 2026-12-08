@@ -207,6 +207,16 @@ func TestDetectorAnalyzeCatchesInArticlePaywallGate(t *testing.T) {
 	if res.Status != StatusPaywalled {
 		t.Errorf("expected StatusPaywalled for in-article paywall-gate, got %q (reason=%q)", res.Status, res.Reason)
 	}
+
+	dialogPaywallHTML := `<html><body><article>
+		<h1>Exclusive Modal Report</h1>
+		<p>This opening teaser paragraph is long enough to look like a real story introduction for readers.</p>
+		<dialog open><p>Subscribe to continue reading this exclusive report.</p></dialog>
+	</article></body></html>`
+	dialogRes := d.Analyze("https://example.org/dialog-exclusive", 200, dialogPaywallHTML, "", false)
+	if dialogRes.Status != StatusPaywalled {
+		t.Errorf("expected StatusPaywalled for <dialog> paywall gate, got %q (reason=%q)", dialogRes.Status, dialogRes.Reason)
+	}
 }
 
 func TestExtractReadableArticleFallbackBRParagraphs(t *testing.T) {
@@ -271,5 +281,101 @@ func TestExtractReadableArticlePrefersInnerArticleOverOuterWrapper(t *testing.T)
 	}
 	if strings.Contains(plain, "Unrelated homepage hero") || strings.Contains(plain, "Unrelated sibling card") {
 		t.Errorf("outer wrapper sibling prose leaked into extracted article:\n%s", plain)
+	}
+}
+
+func TestExtractReadableArticleStripsNPREmbedAndAudioWidgets(t *testing.T) {
+	rawHTML := `<!doctype html>
+<html>
+<head><title>Ocean Currents Study — NPR</title></head>
+<body>
+  <main>
+    <article class="storytext">
+      <h1>Ocean Currents Shift Faster Than Projected</h1>
+
+      <div id="primaryaudio" class="bucketwrap resaudio">
+        <div class="audio-module">
+          <h2 class="audio-module-title">Listen to the story</h2>
+          <div class="audio-module-tools">
+            <button class="audio-module-tools-toggle">Toggle more options</button>
+            <ul class="audio-module-more-tools">
+              <li class="audio-tool audio-tool-download"><a href="https://ondemand.npr.org/audio.mp3">Download</a></li>
+              <li class="audio-tool audio-tool-embed">
+                <button>Embed</button>
+                <div class="audio-embed-overlay">
+                  <label class="embed-label">
+                    <span class="embed-label-text">Embed</span>
+                    <b class="embed-url">
+                      <input type="text" value='<iframe src="https://www.npr.org/player/embed/nx-s1-6068029/nx-s1-10034242" width="100%" height="290" frameborder="0" scrolling="no" title="NPR embedded audio player">' readonly>
+                    </b>
+                  </label>
+                  <code class="embed-code">&lt;iframe src="https://www.npr.org/player/embed/nx-s1-6068029/nx-s1-10034242" width="100%" height="290" frameborder="0" scrolling="no" title="NPR embedded audio player"&gt;&lt;/iframe&gt;</code>
+                </div>
+              </li>
+              <li class="audio-tool audio-tool-transcript"><a href="#transcript">Transcript</a></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <iframe src="https://www.npr.org/player/embed/nx-s1-6068029/nx-s1-10034242" width="100%" height="290">Fallback audio player text.</iframe>
+      <p>Download Embed &lt;iframe src="https://www.npr.org/player/embed/nx-s1-6068029/nx-s1-10034242" width="100%" height="290" frameborder="0" scrolling="no" title="NPR embedded audio player"&gt;</p>
+
+      <p>Oceanographers analyzing two decades of buoy measurements found accelerating shifts in North Atlantic circulation patterns this winter.</p>
+      <p>The consortium invited universities to download the raw telemetry archive and embed interactive current maps in classroom curricula.</p>
+      <p>Lead researchers noted additional sensor arrays will deploy next autumn.<span class="embed-code">&lt;iframe src="https://www.npr.org/player/embed/inline"&gt;&lt;/iframe&gt;</span></p>
+    </article>
+  </main>
+</body>
+</html>`
+
+	art := ExtractReadableArticle(rawHTML)
+	if !art.HasReadableContent() {
+		t.Fatalf("expected readable content, got %+v", art)
+	}
+	plain := art.PlainText()
+	readable := ExtractReadableText(rawHTML)
+
+	for label, text := range map[string]string{"PlainText": plain, "ExtractReadableText": readable} {
+		for _, forbidden := range []string{
+			"<iframe",
+			"&lt;iframe",
+			"npr.org/player/embed",
+			"NPR embedded audio player",
+			"Download Embed",
+			"Toggle more options",
+			"Fallback audio player text",
+			"Listen to the story",
+		} {
+			if strings.Contains(text, forbidden) {
+				t.Errorf("%s leaked embed/widget boilerplate %q:\n%s", label, forbidden, text)
+			}
+		}
+		if !strings.Contains(text, "North Atlantic circulation patterns") {
+			t.Errorf("%s missing lead paragraph:\n%s", label, text)
+		}
+		if !strings.Contains(text, "download the raw telemetry archive and embed interactive current maps") {
+			t.Errorf("%s falsely stripped legitimate prose mentioning download/embed:\n%s", label, text)
+		}
+		if !strings.Contains(text, "additional sensor arrays will deploy next autumn.") {
+			t.Errorf("%s missing paragraph adjacent to inline embed-code:\n%s", label, text)
+		}
+	}
+}
+
+func TestExtractReadableTextRawFallbackStripsEmbeds(t *testing.T) {
+	// Minimal HTML without <p> tags that triggers raw/fallback extraction.
+	rawHTML := `<html><body><main>
+		<textarea>&lt;iframe src="https://www.npr.org/player/embed/1"&gt;&lt;/iframe&gt;</textarea>
+		<iframe src="https://www.npr.org/player/embed/2">Iframe fallback</iframe>
+		<div>Download Embed &lt;iframe src="https://www.npr.org/player/embed/3" width="100%" height="290"&gt; City transit planners finalized the electric bus depot schedule for spring.</div>
+	</main></body></html>`
+
+	got := ExtractReadableText(rawHTML)
+	if strings.Contains(strings.ToLower(got), "iframe") || strings.Contains(got, "Download Embed") {
+		t.Errorf("ExtractReadableText fallback leaked embed markup: %q", got)
+	}
+	if !strings.Contains(got, "electric bus depot schedule for spring.") {
+		t.Errorf("ExtractReadableText fallback lost article prose: %q", got)
 	}
 }
