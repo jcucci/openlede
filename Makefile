@@ -1,7 +1,7 @@
 BINARY := bin/openlede
 CONFIG ?= config.yaml
 
-.PHONY: build test test-integration verify-catalog run ingest clean docker-up docker-down
+.PHONY: build test test-integration verify-catalog export-tokens run ingest clean docker-up docker-down
 
 build:
 	@mkdir -p bin
@@ -15,6 +15,9 @@ test-integration:
 
 verify-catalog:
 	go test -v -count=1 -tags=verify_catalog ./internal/catalog -run TestVerifyCatalogLive
+
+export-tokens:
+	go run ./scripts/penpot-tokens -input internal/web/static/style.css -output docs/design/tokens.json
 
 run: build
 	@test -f $(CONFIG) || cp config.example.yaml $(CONFIG)

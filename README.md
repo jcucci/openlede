@@ -125,7 +125,8 @@ Once installed, ask your agent something like: *"Use the openlede-setup skill to
 
 ## Architecture & Roadmap
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data model, pipeline stages, and planned milestones.
+- See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data model, pipeline stages, and planned milestones.
+- See [docs/DESIGN_WORKFLOW.md](docs/DESIGN_WORKFLOW.md) for the Penpot + MCP human/AI UI design iteration workflow and CSS design token sync (`make export-tokens`).
 
 ## License
 
