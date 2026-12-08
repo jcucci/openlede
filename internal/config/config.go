@@ -103,6 +103,8 @@ type ScheduleConfig struct {
 	Interval string `yaml:"interval"`
 	// RunImmediately triggers an ingestion pass right when daemon/run starts.
 	RunImmediately bool `yaml:"run_immediately"`
+	// MaxConcurrentUsers bounds concurrent per-user pipeline runs when multiple enabled users exist (default 4).
+	MaxConcurrentUsers int `yaml:"max_concurrent_users,omitempty"`
 }
 
 type IngestConfig struct {
@@ -251,8 +253,9 @@ func Default() *Config {
 			SQLitePath: "data/openlede.db",
 		},
 		Schedule: ScheduleConfig{
-			Interval:       "6h",
-			RunImmediately: true,
+			Interval:           "6h",
+			RunImmediately:     true,
+			MaxConcurrentUsers: 4,
 		},
 		Ingest: IngestConfig{
 			UserAgent:          "OpenLede/0.1 (+https://github.com/jcucci/openlede; personal news aggregator)",
@@ -368,6 +371,14 @@ func applyEnvOverrides(cfg *Config) {
 	if parsed := parseCSVList(os.Getenv("OPENLEDE_RUN_AT")); len(parsed) > 0 {
 		cfg.Schedule.RunAt = parsed
 	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_MAX_CONCURRENT_USERS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil && n > 0 {
+			cfg.Schedule.MaxConcurrentUsers = n
+		} else {
+			log.Printf("warning: invalid OPENLEDE_MAX_CONCURRENT_USERS %q (must be integer > 0); ignoring", v)
+		}
+	}
 	if v := os.Getenv("OPENLEDE_AI_PROVIDER"); v != "" {
 		cfg.Summarizer.Provider = v
 	}
@@ -477,6 +488,9 @@ func normalizeConfig(cfg *Config) {
 	}
 	if cfg.Storage.SQLitePath == "" {
 		cfg.Storage.SQLitePath = "data/openlede.db"
+	}
+	if cfg.Schedule.MaxConcurrentUsers <= 0 {
+		cfg.Schedule.MaxConcurrentUsers = 4
 	}
 	if cfg.Ingest.TimeoutSeconds <= 0 {
 		cfg.Ingest.TimeoutSeconds = 15

@@ -53,17 +53,44 @@ type Pipeline struct {
 	Summarizer summarize.Summarizer
 	Embedder   embed.Embedder   // optional; nil when embeddings are disabled
 	Ranker     rank.Ranker      // optional; nil when AI story ranking is disabled
+	Location   *time.Location   // optional user timezone for edition dates; defaults to local time
 	Now        func() time.Time // optional clock override; defaults to time.Now
 
 	mu      sync.Mutex
 	running bool
 }
 
-func (p *Pipeline) now() time.Time {
-	if p.Now != nil {
-		return p.Now()
+// SetLocation safely updates the timezone used to compute edition dates, even if a run is in progress.
+func (p *Pipeline) SetLocation(loc *time.Location) {
+	if p == nil {
+		return
 	}
-	return time.Now()
+	p.mu.Lock()
+	p.Location = loc
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) location() *time.Location {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	loc := p.Location
+	p.mu.Unlock()
+	return loc
+}
+
+func (p *Pipeline) now() time.Time {
+	var t time.Time
+	if p.Now != nil {
+		t = p.Now()
+	} else {
+		t = time.Now()
+	}
+	if loc := p.location(); loc != nil {
+		return t.In(loc)
+	}
+	return t
 }
 
 func New(cfg *config.Config, st store.Repository) *Pipeline {

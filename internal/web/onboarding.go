@@ -129,14 +129,23 @@ func setOnboardingSkippedCookie(w http.ResponseWriter, r *http.Request, skipped 
 }
 
 func (s *Server) shouldShowOnboardingBanner(r *http.Request) bool {
-	if s == nil || s.Store == nil || isOnboardingSkipped(r) {
+	repo := s.storeForRequest(r)
+	if repo == nil {
 		return false
 	}
-	hasAny, err := s.Store.HasInterests(r.Context())
-	if err != nil {
+	hasAny, err := repo.HasInterests(r.Context())
+	if err != nil || hasAny {
 		return false
 	}
-	return !hasAny
+	if skipped, err := repo.GetOnboardingSkipped(r.Context()); err == nil && skipped {
+		return false
+	}
+	// Honor legacy browser cookie only for unscoped / single-user default requests
+	// so one family member skipping onboarding on a shared browser never hides it for another user.
+	if isUnscopedOrDefaultUser(r) && isOnboardingSkipped(r) {
+		return false
+	}
+	return true
 }
 
 func formatEditionFlash(q url.Values) string {
@@ -221,7 +230,15 @@ func (s *Server) handleOnboardingSkip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
 	}
-	setOnboardingSkippedCookie(w, r, true)
+	if repo := s.storeForRequest(r); repo != nil {
+		if err := repo.SetOnboardingSkipped(r.Context(), true); err != nil {
+			s.internalError(w, "skip onboarding", err)
+			return
+		}
+	}
+	if isUnscopedOrDefaultUser(r) {
+		setOnboardingSkippedCookie(w, r, true)
+	}
 	target := safeRedirectTarget(r.PostFormValue("return_to"), "/")
 	http.Redirect(w, r, target, http.StatusSeeOther)
 }
@@ -314,7 +331,8 @@ func (s *Server) handleInterestLibrarySubmit(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	added, skipped, userErrMsg, err := s.persistInterestSelection(r.Context(), cat, sub, resolved, customVal)
+	repo := s.storeForRequest(r)
+	added, skipped, userErrMsg, err := s.persistInterestSelection(r.Context(), repo, cat, sub, resolved, customVal)
 	if userErrMsg != "" {
 		s.renderInterestLibrary(w, r, isOnboarding, http.StatusBadRequest, sub.selected, sub.fromReview, sub.custom,
 			userErrMsg, sub.kwOverrides, sub.exOverrides)
@@ -325,17 +343,18 @@ func (s *Server) handleInterestLibrarySubmit(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	s.redirectAfterInterestSave(w, r, isOnboarding, added, skipped)
+	s.redirectAfterInterestSave(w, r, repo, isOnboarding, added, skipped)
 }
 
 func (s *Server) persistInterestSelection(
 	ctx context.Context,
+	repo store.Repository,
 	cat *catalog.InterestCatalog,
 	sub interestLibrarySubmission,
 	resolved []catalog.InterestNode,
 	custom validatedCustomInterest,
 ) (added, skipped int, userErrMsg string, err error) {
-	existing, err := s.Store.ListInterestsFlat(ctx, false)
+	existing, err := repo.ListInterestsFlat(ctx, false)
 	if err != nil {
 		return 0, 0, "", err
 	}
@@ -369,10 +388,10 @@ func (s *Server) persistInterestSelection(
 			}
 			return nil
 		}
-		newID, addErr := s.Store.AddInterest(ctx, parentID, name, keywords, exclude, weight, maxStories)
+		newID, addErr := repo.AddInterest(ctx, parentID, name, keywords, exclude, weight, maxStories)
 		if addErr != nil {
 			// Handle concurrent duplicate creation idempotently via Repository.
-			refreshed, listErr := s.Store.ListInterestsFlat(ctx, false)
+			refreshed, listErr := repo.ListInterestsFlat(ctx, false)
 			if listErr == nil {
 				for _, it := range refreshed {
 					idByPath[it.Path] = it.ID
@@ -448,9 +467,14 @@ func (s *Server) persistInterestSelection(
 	return added, skipped, "", nil
 }
 
-func (s *Server) redirectAfterInterestSave(w http.ResponseWriter, r *http.Request, isOnboarding bool, added, skipped int) {
+func (s *Server) redirectAfterInterestSave(w http.ResponseWriter, r *http.Request, repo store.Repository, isOnboarding bool, added, skipped int) {
 	if isOnboarding {
-		setOnboardingSkippedCookie(w, r, false)
+		if repo != nil {
+			_ = repo.SetOnboardingSkipped(r.Context(), false)
+		}
+		if isUnscopedOrDefaultUser(r) {
+			setOnboardingSkippedCookie(w, r, false)
+		}
 		target := appendQueryParams("/onboarding/sources", map[string]string{
 			"interests_added":   strconv.Itoa(added),
 			"interests_skipped": strconv.Itoa(skipped),
@@ -479,7 +503,7 @@ func (s *Server) renderInterestLibrary(
 	kwOverrides map[string]string,
 	exOverrides map[string]string,
 ) {
-	existing, err := s.Store.ListInterestsFlat(r.Context(), false)
+	existing, err := s.storeForRequest(r).ListInterestsFlat(r.Context(), false)
 	if err != nil {
 		s.internalError(w, "list interests", err)
 		return

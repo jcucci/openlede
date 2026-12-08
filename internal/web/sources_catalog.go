@@ -191,7 +191,7 @@ func buildCuratedSourcesURL(f curatedSourceFilter) string {
 	return "/sources"
 }
 
-func (s *Server) addCatalogSources(ctx context.Context, rawIDs []string) (added, skipped int, err error) {
+func (s *Server) addCatalogSources(ctx context.Context, repo store.Repository, rawIDs []string) (added, skipped int, err error) {
 	cat := s.sourceCatalog()
 	ids := cleanSelectedPaths(rawIDs)
 	if len(ids) == 0 {
@@ -207,7 +207,7 @@ func (s *Server) addCatalogSources(ctx context.Context, rawIDs []string) (added,
 		entries = append(entries, entry)
 	}
 
-	existing, err := s.Store.ListSources(ctx, false)
+	existing, err := repo.ListSources(ctx, false)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -218,7 +218,7 @@ func (s *Server) addCatalogSources(ctx context.Context, rawIDs []string) (added,
 			skipped++
 			continue
 		}
-		_, addErr := s.Store.AddSource(ctx, store.Source{
+		_, addErr := repo.AddSource(ctx, store.Source{
 			Name:          entry.Name,
 			URL:           entry.URL,
 			Kind:          entry.Kind,
@@ -228,7 +228,7 @@ func (s *Server) addCatalogSources(ctx context.Context, rawIDs []string) (added,
 		})
 		if addErr != nil {
 			// Handle concurrent duplicate creation idempotently via Repository.
-			refreshed, listErr := s.Store.ListSources(ctx, false)
+			refreshed, listErr := repo.ListSources(ctx, false)
 			if listErr == nil {
 				existingNorm = existingNormalizedSourceURLs(refreshed)
 				if _, nowExists := existingNorm[entry.NormalizedURL]; nowExists {
@@ -258,7 +258,7 @@ func (s *Server) handleAddCatalogSource(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	added, skipped, err := s.addCatalogSources(r.Context(), selectedIDs)
+	added, skipped, err := s.addCatalogSources(r.Context(), s.storeForRequest(r), selectedIDs)
 	if err != nil {
 		if errors.Is(err, catalog.ErrUnknownSourceID) {
 			http.Error(w, "unknown curated source selected", http.StatusBadRequest)
@@ -294,7 +294,8 @@ func (s *Server) handleOnboardingSourcesSubmit(w http.ResponseWriter, r *http.Re
 	interestsSkipped := parseNonNegInt(r.PostFormValue("interests_skipped"))
 	selectedIDs := cleanSelectedPaths(r.PostForm["source_id"])
 
-	sourcesAdded, sourcesSkipped, err := s.addCatalogSources(r.Context(), selectedIDs)
+	repo := s.storeForRequest(r)
+	sourcesAdded, sourcesSkipped, err := s.addCatalogSources(r.Context(), repo, selectedIDs)
 	if err != nil {
 		if errors.Is(err, catalog.ErrUnknownSourceID) {
 			http.Error(w, "unknown curated source selected", http.StatusBadRequest)
@@ -304,7 +305,12 @@ func (s *Server) handleOnboardingSourcesSubmit(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	setOnboardingSkippedCookie(w, r, false)
+	if repo != nil {
+		_ = repo.SetOnboardingSkipped(r.Context(), false)
+	}
+	if isUnscopedOrDefaultUser(r) {
+		setOnboardingSkippedCookie(w, r, false)
+	}
 	params := map[string]string{
 		"status":          "onboarding_complete",
 		"added":           strconv.Itoa(interestsAdded),
@@ -317,12 +323,13 @@ func (s *Server) handleOnboardingSourcesSubmit(w http.ResponseWriter, r *http.Re
 
 func (s *Server) renderOnboardingSources(w http.ResponseWriter, r *http.Request, statusCode, interestsAdded, interestsSkipped int, errMsg string) {
 	ctx := r.Context()
-	interests, err := s.Store.ListInterestsFlat(ctx, false)
+	repo := s.storeForRequest(r)
+	interests, err := repo.ListInterestsFlat(ctx, false)
 	if err != nil {
 		s.internalError(w, "list interests for onboarding step 2", err)
 		return
 	}
-	existingSources, err := s.Store.ListSources(ctx, false)
+	existingSources, err := repo.ListSources(ctx, false)
 	if err != nil {
 		s.internalError(w, "list sources for onboarding step 2", err)
 		return

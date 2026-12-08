@@ -125,6 +125,7 @@ func cmdSyncConfig(args []string) error {
 func cmdIngest(args []string) error {
 	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "path to config.yaml")
+	userFlag := fs.String("user", "", "optional user ID or subject to ingest (defaults to all enabled users)")
 	_ = fs.Parse(args)
 
 	cfg, st, err := loadApp(*cfgPath, true)
@@ -133,18 +134,16 @@ func cmdIngest(args []string) error {
 	}
 	defer st.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	pipe := pipeline.New(cfg, st)
-	stats, err := pipe.RunOnce(ctx)
+	sched, err := schedule.FromConfig(cfg)
 	if err != nil {
 		return err
 	}
-	log.Printf("edition %s ready: %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped, %d fetch errors) in %s",
-		stats.EditionDate, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest,
-		stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.FetchErrorSkip, stats.Duration.Round(time.Millisecond))
-	return nil
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	coord := newDaemonScheduler(cfg, st, sched)
+	return coord.runIngestForUsers(ctx, *userFlag)
 }
 
 func cmdDaemon(args []string) error {
@@ -166,8 +165,8 @@ func cmdDaemon(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	pipe := pipeline.New(cfg, st)
-	runLoop(ctx, st, pipe, sched, cfg.Schedule.RunImmediately)
+	coord := newDaemonScheduler(cfg, st, sched)
+	coord.Run(ctx, cfg.Schedule.RunImmediately, defaultRefreshPollInterval)
 	return nil
 }
 
@@ -228,23 +227,24 @@ func cmdRun(args []string) error {
 
 	// Clear any stale "running" flag from a prior unclean exit and persist the initial schedule
 	// before starting the HTTP server so the first page load shows accurate state without racing.
-	_ = st.ClearRunningRefresh(ctx)
-	persistSchedulerState(ctx, st, sched, sched.Next(time.Now()))
+	coord := newDaemonScheduler(cfg, st, sched)
+	coord.PrepareInitialState(ctx)
 
-	pipe := pipeline.New(cfg, st)
+	defaultPipe := coord.PipelineForUser(store.DefaultUserID)
 	var bgWG sync.WaitGroup
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		runLoopWithPollInterval(ctx, st, pipe, sched, cfg.Schedule.RunImmediately, 0)
+		coord.Run(ctx, cfg.Schedule.RunImmediately, 0)
 	}()
 
-	srv, err := web.NewServer(cfg.Server.Title, st, pipe, ctx, &bgWG)
+	srv, err := web.NewServer(cfg.Server.Title, st, defaultPipe, ctx, &bgWG)
 	if err != nil {
 		stop()
 		bgWG.Wait()
 		return err
 	}
+	srv.PipelineForUser = coord.PipelineForUser
 	serveErr := serveHTTP(ctx, addr, srv.Handler())
 	stop()
 	// Wait for scheduler and any in-flight manual refresh before closing storage.
