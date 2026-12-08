@@ -8,14 +8,14 @@
   {{if .PageScript}}<script src="{{.PageScript}}" defer></script>{{end}}
 </head>
 <body>
-<div class="wrap">
+<div class="wrap{{if .LayoutClass}} {{.LayoutClass}}{{end}}">
   <header class="masthead">
     <div class="masthead-top">
       <a class="brand" href="/">{{.SiteTitle}}</a>
       <span class="tagline">Paywall-free personal daily briefing</span>
     </div>
     {{if not .HideNav}}
-    <nav class="main-nav">
+    <nav class="main-nav" aria-label="Primary">
       <a href="/" class="{{if eq .ActiveNav "edition"}}active{{end}}">Daily Edition</a>
       <a href="/search" class="{{if eq .ActiveNav "search"}}active{{end}}">Search</a>
       <a href="/sources" class="{{if eq .ActiveNav "sources"}}active{{end}}">Sources</a>
@@ -23,42 +23,41 @@
       {{if and .AuthActive .IsAdmin}}
       <a href="/admin/users" class="{{if eq .ActiveNav "admin"}}active{{end}}">Admin</a>
       {{end}}
-      <span class="nav-spacer"></span>
-      <div class="nav-actions">
-        {{if and .AuthActive .CurrentUserName}}
-        <span class="nav-user" title="Signed in as {{.CurrentUserSubject}}">{{.CurrentUserName}}</span>
-        {{if eq .AuthMode "local"}}
-        <form class="inline-form" method="post" action="/logout">
-          <button class="btn btn-sm" type="submit">Sign out</button>
-        </form>
-        {{end}}
-        {{end}}
-        <form class="theme-switcher" method="post" action="/preferences/theme">
-          <input type="hidden" name="return_to" value="{{.ReturnTo}}">
-          <div class="theme-toggle" role="group" aria-label="Color theme">
-            <button class="theme-btn{{if eq .Theme "light"}} active{{end}}" type="submit" name="theme" value="light" aria-pressed="{{if eq .Theme "light"}}true{{else}}false{{end}}">Light</button>
-            <button class="theme-btn{{if eq .Theme "dark"}} active{{end}}" type="submit" name="theme" value="dark" aria-pressed="{{if eq .Theme "dark"}}true{{else}}false{{end}}">Dark</button>
-            <button class="theme-btn{{if eq .Theme "system"}} active{{end}}" type="submit" name="theme" value="system" aria-pressed="{{if eq .Theme "system"}}true{{else}}false{{end}}">System</button>
-          </div>
-        </form>
-        {{if .CanIngest}}
-        <form class="inline-form" method="post" action="/ingest">
-          <button class="btn btn-primary" type="submit">Refresh Edition</button>
-        </form>
-        {{end}}
-      </div>
     </nav>
-    {{end}}
     {{if or .ScheduleStatus .LastRunShort .MonthlyAISpend.Label}}
     <div class="status-bar" aria-live="polite">
       <span class="status-dot{{if .RefreshStatus}} status-dot-{{.RefreshStatus}}{{end}}" aria-hidden="true"></span>
       <div class="status-items">
-        {{if .ScheduleStatus}}<span>{{.ScheduleStatus}}</span>{{end}}
+        {{if .ScheduleStatus}}<span class="status-schedule">{{.ScheduleStatus}}</span>{{end}}
         {{if and .ScheduleStatus .LastRunShort}}<span class="status-sep" aria-hidden="true">&middot;</span>{{end}}
-        {{if .LastRunShort}}<span>{{.LastRunShort}}</span>{{end}}
+        {{if .LastRunShort}}<span class="status-lastrun">{{.LastRunShort}}</span>{{end}}
         {{if and (or .ScheduleStatus .LastRunShort) .MonthlyAISpend.Label}}<span class="status-sep" aria-hidden="true">&middot;</span>{{end}}
         {{if .MonthlyAISpend.Label}}<a class="status-spend" href="/usage"{{if .MonthlyAISpend.Tooltip}} title="{{.MonthlyAISpend.Tooltip}}"{{end}}>{{.MonthlyAISpend.Label}}</a>{{end}}
       </div>
+    </div>
+    {{end}}
+    <div class="nav-actions">
+      {{if and .AuthActive .CurrentUserName}}
+      <span class="nav-user" title="Signed in as {{.CurrentUserSubject}}">{{.CurrentUserName}}</span>
+      {{if eq .AuthMode "local"}}
+      <form class="inline-form" method="post" action="/logout">
+        <button class="btn btn-sm" type="submit">Sign out</button>
+      </form>
+      {{end}}
+      {{end}}
+      <form class="theme-switcher" method="post" action="/preferences/theme">
+        <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+        <div class="theme-toggle" role="group" aria-label="Color theme">
+          <button class="theme-btn{{if eq .Theme "light"}} active{{end}}" type="submit" name="theme" value="light" aria-pressed="{{if eq .Theme "light"}}true{{else}}false{{end}}">Light</button>
+          <button class="theme-btn{{if eq .Theme "dark"}} active{{end}}" type="submit" name="theme" value="dark" aria-pressed="{{if eq .Theme "dark"}}true{{else}}false{{end}}">Dark</button>
+          <button class="theme-btn{{if eq .Theme "system"}} active{{end}}" type="submit" name="theme" value="system" aria-pressed="{{if eq .Theme "system"}}true{{else}}false{{end}}">System</button>
+        </div>
+      </form>
+      {{if .CanIngest}}
+      <form class="inline-form" method="post" action="/ingest">
+        <button class="btn btn-primary masthead-refresh-btn" type="submit">Refresh Edition</button>
+      </form>
+      {{end}}
     </div>
     {{end}}
   </header>

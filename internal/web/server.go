@@ -223,6 +223,7 @@ type baseView struct {
 	SiteTitle          string
 	PageTitle          string
 	ActiveNav          string
+	LayoutClass        string
 	Theme              string
 	PageScript         string
 	ReturnTo           string
@@ -245,6 +246,8 @@ type baseView struct {
 const (
 	scheduleInProgressGrace = 15 * time.Minute
 	healthDBTimeout         = 250 * time.Millisecond
+
+	editionPageScriptPath = "/static/edition.js"
 
 	themeCookieName   = "openlede_theme"
 	themeCookieMaxAge = 365 * 24 * 60 * 60
@@ -453,9 +456,31 @@ func formatSourcesSummary(ok, failed int) string {
 	return okPart
 }
 
+type editionStoryItem struct {
+	store.Story
+	Index     int
+	Active    bool
+	SelectURL string
+	PaneURL   string
+}
+
 type topicGroup struct {
 	Topic   string
-	Stories []store.Story
+	Stories []editionStoryItem
+}
+
+type readingPaneView struct {
+	Story            *store.Story
+	Topic            string
+	TopicURL         string
+	Index            int
+	Total            int
+	Cost             storyCostDisplay
+	Paragraphs       []string
+	Articles         []storyArticleView
+	PrimaryReaderURL string
+	StoryURL         string
+	ReturnTo         string
 }
 
 type topicPill struct {
@@ -564,10 +589,15 @@ func (s *Server) handleEditionByDate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store.Edition, basePath string) {
-	editions, _ := s.storeForRequest(r).ListEditions(r.Context(), 14)
+	repo := s.storeForRequest(r)
 
 	selectedTopic := strings.TrimSpace(r.URL.Query().Get("topic"))
 	selectedFilter := normalizeEditionFilter(r.URL.Query().Get("filter"))
+	selectedStoryParam, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("story")), 10, 64)
+	if selectedStoryParam < 0 {
+		selectedStoryParam = 0
+	}
+	paneOnly := r.URL.Query().Get("pane") == "1"
 
 	var (
 		groups          []topicGroup
@@ -576,18 +606,24 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		topicMatchCount int
 		unreadCount     int
 		savedCount      int
+		totalVisible    int
 	)
 
-	for _, item := range editions {
-		dateLinks = append(dateLinks, editionDateLink{
-			Date:   item.Date,
-			Active: ed != nil && item.Date == ed.Date,
-			URL:    buildEditionURL("/editions/"+item.Date, selectedTopic, selectedFilter),
-		})
+	if !paneOnly {
+		editions, _ := repo.ListEditions(r.Context(), 14)
+		for _, item := range editions {
+			dateLinks = append(dateLinks, editionDateLink{
+				Date:   item.Date,
+				Active: ed != nil && item.Date == ed.Date,
+				URL:    buildEditionURL("/editions/"+item.Date, selectedTopic, selectedFilter),
+			})
+		}
 	}
 
 	if ed != nil {
-		topicPills = buildTopicPills(ed.Stories, basePath, selectedTopic, selectedFilter)
+		if !paneOnly {
+			topicPills = buildTopicPills(ed.Stories, basePath, selectedTopic, selectedFilter)
+		}
 		idxByTopic := make(map[string]int)
 		for _, st := range ed.Stories {
 			topic := normalizeTopic(st.PrimaryTopic)
@@ -613,8 +649,81 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 				idxByTopic[topic] = idx
 				groups = append(groups, topicGroup{Topic: topic})
 			}
-			groups[idx].Stories = append(groups[idx].Stories, st)
+			groups[idx].Stories = append(groups[idx].Stories, editionStoryItem{
+				Story:     st,
+				SelectURL: buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, false),
+				PaneURL:   buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, true),
+			})
 		}
+
+		// Assign sequential 1-based story indices in rendered order and determine the active story.
+		matchedRequested := false
+		for gi := range groups {
+			for si := range groups[gi].Stories {
+				totalVisible++
+				groups[gi].Stories[si].Index = totalVisible
+				if selectedStoryParam > 0 && groups[gi].Stories[si].ID == selectedStoryParam {
+					matchedRequested = true
+				}
+			}
+		}
+		if !matchedRequested {
+			selectedStoryParam = 0
+		}
+	}
+
+	var (
+		activeStory *store.Story
+		activeIndex int
+	)
+	for gi := range groups {
+		for si := range groups[gi].Stories {
+			isActive := false
+			if selectedStoryParam > 0 {
+				isActive = groups[gi].Stories[si].ID == selectedStoryParam
+			} else if activeStory == nil {
+				isActive = true
+			}
+			if isActive {
+				groups[gi].Stories[si].Active = true
+				stCopy := groups[gi].Stories[si].Story
+				activeStory = &stCopy
+				activeIndex = groups[gi].Stories[si].Index
+			}
+		}
+	}
+
+	currentURL := buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, selectedStoryParam, false)
+
+	var selectedPane *readingPaneView
+	if activeStory != nil {
+		detector, _, _, err := s.effectivePaywallState(r.Context(), repo)
+		if err != nil {
+			s.internalError(w, "load blocked domains", err)
+			return
+		}
+		articles := buildStoryArticleViews(activeStory, detector)
+		paneReturnTo := buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, activeStory.ID, false)
+		topic := normalizeTopic(activeStory.PrimaryTopic)
+		selectedPane = &readingPaneView{
+			Story:            activeStory,
+			Topic:            topic,
+			TopicURL:         buildEditionURL("/editions/"+activeStory.EditionDate, topic, ""),
+			Index:            activeIndex,
+			Total:            totalVisible,
+			Cost:             formatStoryCost(activeStory),
+			Paragraphs:       splitStoryParagraphs(activeStory),
+			Articles:         articles,
+			PrimaryReaderURL: firstReaderURL(articles),
+			StoryURL:         fmt.Sprintf("/stories/%d", activeStory.ID),
+			ReturnTo:         paneReturnTo,
+		}
+	}
+
+	if paneOnly {
+		w.Header().Set("Cache-Control", "no-store")
+		s.renderFragment(w, http.StatusOK, "edition.html", "reading_pane", selectedPane)
+		return
 	}
 
 	title := "Today's Edition"
@@ -622,7 +731,12 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		title = "Edition " + ed.Date
 	}
 
-	currentURL := buildEditionURL(basePath, selectedTopic, selectedFilter)
+	base := s.buildBaseView(r, title, "edition", currentURL, formatEditionFlash(r.URL.Query()))
+	base.LayoutClass = "wrap-edition"
+	if ed != nil {
+		base.PageScript = editionPageScriptPath
+	}
+
 	data := struct {
 		baseView
 		ShowOnboardingBanner bool
@@ -632,6 +746,8 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		TopicPills           []topicPill
 		SelectedTopic        string
 		SelectedFilter       string
+		SelectedPane         *readingPaneView
+		BasePath             string
 		TopicMatchCount      int
 		UnreadCount          int
 		SavedCount           int
@@ -641,7 +757,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		ClearFilterURL       string
 		CurrentURL           string
 	}{
-		baseView:             s.buildBaseView(r, title, "edition", currentURL, formatEditionFlash(r.URL.Query())),
+		baseView:             base,
 		ShowOnboardingBanner: s.shouldShowOnboardingBanner(r),
 		Edition:              ed,
 		EditionDates:         dateLinks,
@@ -649,6 +765,8 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		TopicPills:           topicPills,
 		SelectedTopic:        selectedTopic,
 		SelectedFilter:       selectedFilter,
+		SelectedPane:         selectedPane,
+		BasePath:             basePath,
 		TopicMatchCount:      topicMatchCount,
 		UnreadCount:          unreadCount,
 		SavedCount:           savedCount,
@@ -969,6 +1087,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 	monthHeading := selectedStart.Format("January 2006")
 	bv.PageTitle = "AI Usage — " + monthHeading
+	bv.LayoutClass = "wrap-wide"
 
 	data := struct {
 		baseView
@@ -1061,6 +1180,59 @@ type readerNotice struct {
 
 const readerFetchTimeout = 15 * time.Second
 
+func splitStoryParagraphs(st *store.Story) []string {
+	if st == nil {
+		return nil
+	}
+	var paras []string
+	for _, p := range strings.Split(st.DetailedSummary, "\n\n") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			paras = append(paras, p)
+		}
+	}
+	if len(paras) == 0 && strings.TrimSpace(st.BriefSummary) != "" {
+		paras = []string{st.BriefSummary}
+	}
+	return paras
+}
+
+func buildStoryArticleViews(st *store.Story, detector *paywall.Detector) []storyArticleView {
+	if st == nil {
+		return nil
+	}
+	articles := make([]storyArticleView, 0, len(st.Articles))
+	for _, art := range st.Articles {
+		outURL := sanitizeArticleOutboundURL(art)
+		domain := extractArticleDomain(art, outURL)
+		isPaywalled := art.PaywallStatus == paywall.StatusPaywalled
+		domainBlocked := detector != nil && ((outURL != "" && detector.IsBlockedURL(outURL)) ||
+			(art.CanonicalURL != "" && detector.IsBlockedURL(art.CanonicalURL)))
+		var readerURL string
+		if !isPaywalled && !domainBlocked && outURL != "" && art.ID > 0 {
+			readerURL = fmt.Sprintf("/stories/%d/reader/%d", st.ID, art.ID)
+		}
+		articles = append(articles, storyArticleView{
+			Article:       art,
+			OutboundURL:   outURL,
+			ReaderURL:     readerURL,
+			Domain:        domain,
+			IsPaywalled:   isPaywalled,
+			DomainBlocked: domainBlocked,
+		})
+	}
+	return articles
+}
+
+func firstReaderURL(articles []storyArticleView) string {
+	for _, art := range articles {
+		if art.ReaderURL != "" {
+			return art.ReaderURL
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -1085,40 +1257,13 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	}
 	knownBlocked := makeBlockedDomainSet(customBlocked, configBlocked)
 
-	var paras []string
-	for _, p := range strings.Split(st.DetailedSummary, "\n\n") {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			paras = append(paras, p)
-		}
-	}
-	if len(paras) == 0 {
-		paras = []string{st.BriefSummary}
-	}
-
-	articles := make([]storyArticleView, 0, len(st.Articles))
-	for _, art := range st.Articles {
-		outURL := sanitizeArticleOutboundURL(art)
-		domain := extractArticleDomain(art, outURL)
-		isPaywalled := art.PaywallStatus == paywall.StatusPaywalled
-		domainBlocked := (outURL != "" && detector.IsBlockedURL(outURL)) ||
-			(art.CanonicalURL != "" && detector.IsBlockedURL(art.CanonicalURL))
-		var readerURL string
-		if !isPaywalled && !domainBlocked && outURL != "" && art.ID > 0 {
-			readerURL = fmt.Sprintf("/stories/%d/reader/%d", st.ID, art.ID)
-		}
-		articles = append(articles, storyArticleView{
-			Article:       art,
-			OutboundURL:   outURL,
-			ReaderURL:     readerURL,
-			Domain:        domain,
-			IsPaywalled:   isPaywalled,
-			DomainBlocked: domainBlocked,
-		})
-	}
+	paras := splitStoryParagraphs(st)
+	articles := buildStoryArticleViews(st, detector)
 
 	storyURL := fmt.Sprintf("/stories/%d", st.ID)
 	flash := formatDomainBlockFlash(r.URL.Query(), knownBlocked)
+	base := s.buildBaseView(r, st.Title, "edition", storyURL, flash)
+	base.LayoutClass = "wrap-reading"
 	data := struct {
 		baseView
 		Story      *store.Story
@@ -1128,7 +1273,7 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		CurrentURL string
 		TopicURL   string
 	}{
-		baseView:   s.buildBaseView(r, st.Title, "edition", storyURL, flash),
+		baseView:   base,
 		Story:      st,
 		Cost:       formatStoryCost(st),
 		Articles:   articles,
@@ -1393,8 +1538,10 @@ func (s *Server) renderReaderPage(w http.ResponseWriter, r *http.Request, meta r
 	if title != "" {
 		pageTitle = title + " — Reader View"
 	}
+	base := s.buildBaseView(r, pageTitle, "edition", meta.readerURL, "")
+	base.LayoutClass = "wrap-reading"
 	data := readerViewData{
-		baseView:     s.buildBaseView(r, pageTitle, "edition", meta.readerURL, ""),
+		baseView:     base,
 		Story:        meta.story,
 		Article:      meta.article,
 		StoryURL:     meta.storyURL,
@@ -1608,6 +1755,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	currentURL := buildSearchURL(query, topic, savedOnly)
+	base := s.buildBaseView(r, pageTitle, "search", currentURL, "")
+	base.LayoutClass = "wrap-wide"
 	data := struct {
 		baseView
 		Query        string
@@ -1618,7 +1767,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		TopicOptions []string
 		CurrentURL   string
 	}{
-		baseView:     s.buildBaseView(r, pageTitle, "search", currentURL, ""),
+		baseView:     base,
 		Query:        query,
 		Topic:        topic,
 		SavedOnly:    savedOnly,
@@ -1738,6 +1887,7 @@ func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
 	curatedReturnTo := buildCuratedSourcesURL(curatedFilter)
 
 	base, displayLoc := s.buildBaseViewWithLoc(r, "Sources", "sources", curatedReturnTo, formatSourcesFlash(r.URL.Query(), knownBlocked))
+	base.LayoutClass = "wrap-wide"
 	base.PageScript = sourcesPageScriptPath
 	now := s.now()
 
@@ -2289,11 +2439,13 @@ func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
 			AncestorPaused: ancestorPaused,
 		})
 	}
+	base := s.buildBaseView(r, "Interests", "interests", "/interests", formatInterestsFlash(r.URL.Query()))
+	base.LayoutClass = "wrap-wide"
 	data := struct {
 		baseView
 		Interests []interestRowView
 	}{
-		baseView:  s.buildBaseView(r, "Interests", "interests", "/interests", formatInterestsFlash(r.URL.Query())),
+		baseView:  base,
 		Interests: rows,
 	}
 	s.render(w, "interests.html", data)
@@ -2569,9 +2721,13 @@ func (s *Server) render(w http.ResponseWriter, name string, data any) {
 }
 
 func (s *Server) renderStatus(w http.ResponseWriter, statusCode int, name string, data any) {
+	s.renderFragment(w, statusCode, name, name, data)
+}
+
+func (s *Server) renderFragment(w http.ResponseWriter, statusCode int, pageName, blockName string, data any) {
 	var buf bytes.Buffer
-	if err := s.templates[name].ExecuteTemplate(&buf, name, data); err != nil {
-		s.internalError(w, "render "+name, err)
+	if err := s.templates[pageName].ExecuteTemplate(&buf, blockName, data); err != nil {
+		s.internalError(w, "render "+pageName+":"+blockName, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -2678,12 +2834,22 @@ func buildTopicPills(stories []store.Story, basePath, selectedTopic, selectedFil
 }
 
 func buildEditionURL(basePath, topic, filter string) string {
+	return buildEditionURLWithStory(basePath, topic, filter, 0, false)
+}
+
+func buildEditionURLWithStory(basePath, topic, filter string, storyID int64, pane bool) string {
 	q := url.Values{}
 	if topic != "" {
 		q.Set("topic", topic)
 	}
 	if filter != "" {
 		q.Set("filter", filter)
+	}
+	if storyID > 0 {
+		q.Set("story", strconv.FormatInt(storyID, 10))
+	}
+	if pane {
+		q.Set("pane", "1")
 	}
 	if encoded := q.Encode(); encoded != "" {
 		return basePath + "?" + encoded
