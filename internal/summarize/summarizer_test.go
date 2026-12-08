@@ -1235,3 +1235,84 @@ func TestJSONCompleterDefaultsEmptyModelForOllamaAndOpenAI(t *testing.T) {
 		t.Errorf("expected defaulted models [%q %q] sent over wire, got %v", defaultOllamaModel, defaultOpenAIModel, seenModels)
 	}
 }
+
+func TestSummarizersStripNPREmbedBoilerplateFromInputs(t *testing.T) {
+	const rawEmbed = `Download Embed <iframe src="https://www.npr.org/player/embed/nx-s1-6068029/nx-s1-10034242" width="100%" height="290" frameborder="0" scrolling="no" title="NPR embedded audio player">`
+	const escapedEmbed = `Download Embed &lt;iframe src=&quot;https://www.npr.org/player/embed/nx-s1-6068029/nx-s1-10034242&quot; width=&quot;100%&quot; height=&quot;290&quot; frameborder=&quot;0&quot; scrolling=&quot;no&quot; title=&quot;NPR embedded audio player&quot;&gt;&lt;/iframe&gt;`
+
+	t.Run("extractive_strips_raw_and_escaped_embed_markup", func(t *testing.T) {
+		e := &ExtractiveSummarizer{DetailLevel: config.DetailLevelStandard}
+		res, err := e.Summarize(context.Background(), "Science", []store.Article{{
+			SourceName:   "NPR",
+			CanonicalURL: "https://npr.org/story/wetlands",
+			Title:        "Wetlands restoration expands coastal flood buffer",
+			Excerpt:      rawEmbed + " Scientists reported stronger coastal flood buffers after five years of wetland restoration.",
+			TransientText: escapedEmbed + "\n\nScientists reported stronger coastal flood buffers after five years of wetland restoration. " +
+				"Engineers invited municipalities to download the modeling toolkit and embed risk maps in public dashboards.",
+		}})
+		if err != nil {
+			t.Fatalf("Extractive Summarize failed: %v", err)
+		}
+		for label, text := range map[string]string{"Brief": res.Brief, "Detailed": res.Detailed} {
+			lower := strings.ToLower(text)
+			if strings.Contains(lower, "<iframe") || strings.Contains(lower, "&lt;iframe") || strings.Contains(lower, "npr.org/player/embed") || strings.Contains(lower, "download embed") {
+				t.Errorf("Extractive %s leaked embed markup: %q", label, text)
+			}
+		}
+		if !strings.Contains(res.Brief, "coastal flood buffers") {
+			t.Errorf("Extractive Brief missing real prose: %q", res.Brief)
+		}
+		if !strings.Contains(res.Detailed, "download the modeling toolkit and embed risk maps") {
+			t.Errorf("Extractive Detailed dropped legitimate prose mentioning download/embed: %q", res.Detailed)
+		}
+	})
+
+	t.Run("extractive_embed_only_excerpt_prefers_clean_transient_or_title", func(t *testing.T) {
+		e := &ExtractiveSummarizer{}
+		// Polluted excerpt is longer than clean TransientText before sanitization;
+		// sanitizing before length comparison ensures clean prose wins.
+		res, err := e.Summarize(context.Background(), "Science", []store.Article{{
+			Title:         "Grid battery storage reaches new record",
+			Excerpt:       rawEmbed,
+			TransientText: "Utilities added record grid battery capacity across western states this quarter.",
+		}})
+		if err != nil {
+			t.Fatalf("Extractive Summarize failed: %v", err)
+		}
+		if strings.Contains(strings.ToLower(res.Brief), "iframe") || !strings.Contains(res.Brief, "record grid battery capacity") {
+			t.Errorf("unexpected brief when excerpt was embed-only: %q", res.Brief)
+		}
+
+		// When all body fields are embed-only, fallback cleanly to the headline.
+		onlyEmbedRes, err := e.Summarize(context.Background(), "Science", []store.Article{{
+			Title:   "Clean Fallback Headline",
+			Excerpt: rawEmbed,
+		}})
+		if err != nil {
+			t.Fatalf("Extractive Summarize (embed-only) failed: %v", err)
+		}
+		if onlyEmbedRes.Brief != "Clean Fallback Headline" || onlyEmbedRes.Detailed != "Clean Fallback Headline" {
+			t.Errorf("expected headline fallback for embed-only article, got brief=%q detailed=%q", onlyEmbedRes.Brief, onlyEmbedRes.Detailed)
+		}
+	})
+
+	t.Run("llm_prompt_strips_embed_markup_and_preserves_prose", func(t *testing.T) {
+		prompt := buildUserPrompt("Science", []store.Article{{
+			SourceName:    "NPR",
+			CanonicalURL:  "https://npr.org/story/1",
+			Title:         "Ocean buoys track deep currents",
+			Excerpt:       rawEmbed,
+			TransientText: escapedEmbed + "\n\nResearchers invited schools to download the buoy data and embed live charts.",
+		}}, config.DetailLevelStandard)
+
+		lower := strings.ToLower(prompt)
+		for _, forbidden := range []string{"<iframe", "&lt;iframe", "npr.org/player/embed", "download embed"} {
+			if strings.Contains(lower, forbidden) {
+				t.Errorf("LLM prompt leaked %q:\n%s", forbidden, prompt)
+			}
+		}
+		if !strings.Contains(prompt, "download the buoy data and embed live charts") {
+			t.Errorf("LLM prompt dropped legitimate prose:\n%s", prompt)
+		}
+	})
+}

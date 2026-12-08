@@ -411,8 +411,10 @@ func parseJSONFeedWithMeta(data []byte, base *url.URL) (parsedFeed, error) {
 		content := strings.TrimSpace(it.ContentText)
 		if content == "" {
 			content = StripHTML(it.ContentHTML)
+		} else {
+			content = CleanWhitespace(StripEmbedBoilerplate(content))
 		}
-		excerpt := Truncate(strings.TrimSpace(it.Summary), 400)
+		excerpt := Truncate(StripEmbedBoilerplate(strings.TrimSpace(it.Summary)), 400)
 		if excerpt == "" {
 			excerpt = Truncate(content, 400)
 		}
@@ -840,40 +842,126 @@ func resolveHTTPURL(base *url.URL, raw string) string {
 
 // --- HTML & Text Utilities ---
 
-var reMultiSpace = regexp.MustCompile(`\s+`)
+const (
+	maxEmbedTagLen       = 2048
+	maxEmbedPrefixWindow = 160
+)
+
+var (
+	reMultiSpace     = regexp.MustCompile(`\s+`)
+	reHorizSpace     = regexp.MustCompile(`[ \t\f\v]+`)
+	reMultiNewline   = regexp.MustCompile(`\n{3,}`)
+	reTrimLineSpaces = regexp.MustCompile(`[ \t]+\n|\n[ \t]+`)
+
+	// Matches unambiguous multi-word publisher media-widget labels immediately preceding
+	// an embed/form element (e.g., NPR's "Download Embed <iframe ...>", "Copy embed code: <iframe ...>").
+	reTrailingMultiWordEmbedLabel = regexp.MustCompile(
+		`(?i)(^|[\s.!?;:|•·—–)\]])((?:toggle\s+more\s+options\s+)?(?:download|share|listen)(?:\s*[|/•·-]\s*|\s+)embed(?:\s+code)?|copy\s+embed(?:\s+(?:code|url|snippet|html|player))?|toggle\s+more\s+options(?:\s+download)?(?:\s+embed)?)(?:\s*[:|•·-])?$`,
+	)
+	// Matches standalone "Embed" / "Embed code:" / "Embed this audio:" labels directly before
+	// an embed tag only when preceded by start-of-string or a hard boundary so mid-sentence
+	// prose ("a live embed ...", "view the embed code ...") stays intact.
+	reTrailingBoundaryEmbedLabel = regexp.MustCompile(
+		`(?i)(^|[\n.!?;:|•·—–)\]]\s*)(embed(?:\s+(?:code|url|snippet|html|player|this\s+(?:audio|video|player|clip|episode|story)))?(?:\s*[:|•·-])?)$`,
+	)
+	// Fallback for NPR-style "Download Embed" chrome left behind when the embed tag itself was already dropped.
+	// Optional trailing "Transcript" is only stripped when followed by a separator or end-of-string
+	// so sentences beginning with "Transcript of..." remain intact.
+	reStandaloneDownloadEmbed = regexp.MustCompile(
+		`(?i)(^|[\n.!?;:|•·—–)\]]\s*)((?:toggle\s+more\s+options\s+)?download(?:\s*[|/•·]\s*|\s+)embed(?:\s+code)?\b(?:\s*[:|•·-])?(?:\s+transcript(?:\s*[|•·—–-]|$))?)`,
+	)
+)
 
 // StripHTML converts an HTML snippet into normalized plain text using golang.org/x/net/html.
+// It skips non-prose embedded/form tags and strips literal or HTML-escaped embed boilerplate.
 func StripHTML(s string) string {
+	return CleanWhitespace(StripEmbedBoilerplate(stripHTMLRaw(s, 0)))
+}
+
+func stripHTMLRaw(s string, depth int) string {
 	if strings.TrimSpace(s) == "" {
 		return ""
 	}
 	z := xhtml.NewTokenizer(strings.NewReader(s))
-	var b strings.Builder
-	skipDepth := 0
+	var (
+		b              strings.Builder
+		skipStack      []string
+		unclosedRawTag string
+		unclosedRawBuf strings.Builder
+	)
 	for {
 		tt := z.Next()
 		switch tt {
 		case xhtml.ErrorToken:
-			return CleanWhitespace(b.String())
+			if unclosedRawTag != "" && unclosedRawBuf.Len() > 0 && depth < 4 {
+				// Unclosed rawtext tag (<iframe> / <textarea>) reached EOF without its
+				// closing tag; recover any following prose/HTML so it is not swallowed.
+				b.WriteByte(' ')
+				b.WriteString(stripHTMLRaw(unclosedRawBuf.String(), depth+1))
+			}
+			return b.String()
+
 		case xhtml.StartTagToken:
 			tn, _ := z.TagName()
 			tag := strings.ToLower(string(tn))
+			// <option> only holds plain text in HTML, so any nested/following start tag
+			// implicitly closes a top-of-stack <option> (prevents stray <option> from
+			// swallowing subsequent prose).
+			if len(skipStack) > 0 && skipStack[len(skipStack)-1] == "option" {
+				skipStack = skipStack[:len(skipStack)-1]
+			}
 			if isIgnoredHTMLTag(tag) {
-				skipDepth++
-			} else if skipDepth == 0 {
+				if len(skipStack) == 0 && isEmbedWidgetTriggerTag(tag) {
+					trimBuilderTrailingEmbedPrefix(&b)
+				}
+				if !isVoidHTMLTag(tag) {
+					skipStack = append(skipStack, tag)
+					if len(skipStack) == 1 && (tag == "iframe" || tag == "textarea") {
+						unclosedRawTag = tag
+						unclosedRawBuf.Reset()
+					}
+				}
+			} else if len(skipStack) == 0 {
 				b.WriteByte(' ')
 			}
+
+		case xhtml.SelfClosingTagToken:
+			tn, _ := z.TagName()
+			tag := strings.ToLower(string(tn))
+			if len(skipStack) > 0 && skipStack[len(skipStack)-1] == "option" {
+				skipStack = skipStack[:len(skipStack)-1]
+			}
+			if isIgnoredHTMLTag(tag) {
+				if len(skipStack) == 0 && isEmbedWidgetTriggerTag(tag) {
+					trimBuilderTrailingEmbedPrefix(&b)
+				}
+			} else if len(skipStack) == 0 {
+				b.WriteByte(' ')
+			}
+
 		case xhtml.EndTagToken:
 			tn, _ := z.TagName()
 			tag := strings.ToLower(string(tn))
-			if isIgnoredHTMLTag(tag) && skipDepth > 0 {
-				skipDepth--
-			} else if skipDepth == 0 {
+			if isIgnoredHTMLTag(tag) && len(skipStack) > 0 {
+				for i := len(skipStack) - 1; i >= 0; i-- {
+					if skipStack[i] == tag {
+						if i == 0 && tag == unclosedRawTag {
+							unclosedRawTag = ""
+							unclosedRawBuf.Reset()
+						}
+						skipStack = skipStack[:i]
+						break
+					}
+				}
+			} else if len(skipStack) == 0 {
 				b.WriteByte(' ')
 			}
+
 		case xhtml.TextToken:
-			if skipDepth == 0 {
+			if len(skipStack) == 0 {
 				b.Write(z.Text())
+			} else if unclosedRawTag != "" && len(skipStack) == 1 && skipStack[0] == unclosedRawTag {
+				unclosedRawBuf.Write(z.Raw())
 			}
 		}
 	}
@@ -881,7 +969,493 @@ func StripHTML(s string) string {
 
 func isIgnoredHTMLTag(tag string) bool {
 	switch tag {
-	case "script", "style", "noscript", "svg", "template":
+	case "script", "style", "noscript", "svg", "template",
+		"iframe", "object", "embed", "textarea",
+		"audio", "video", "form", "input", "button", "select", "option":
+		return true
+	}
+	return false
+}
+
+func isVoidHTMLTag(tag string) bool {
+	switch tag {
+	case "embed", "input", "source", "track", "img", "br", "hr", "meta", "link", "param", "wbr", "area", "base", "col":
+		return true
+	}
+	return false
+}
+
+func isEmbedWidgetTriggerTag(tag string) bool {
+	switch tag {
+	case "iframe", "object", "embed", "textarea", "input", "audio", "video", "form":
+		return true
+	}
+	return false
+}
+
+// StripEmbedBoilerplate removes literal or HTML-escaped embed markup
+// (<iframe ...>...</iframe>, unclosed/truncated <iframe ...>, <embed ...>, <object ...>)
+// and adjacent publisher media-widget chrome (such as NPR's "Download Embed <iframe ...>")
+// from plain text while preserving paragraph breaks and legitimate prose.
+func StripEmbedBoilerplate(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	// Quick ASCII/case-insensitive gate before scanning; avoids allocations on normal prose.
+	hasCandidate := containsFoldASCII(s, "iframe") ||
+		containsFoldASCII(s, "embed") ||
+		containsFoldASCII(s, "object")
+	if !hasCandidate {
+		return trimmed
+	}
+
+	cleaned := s
+	changed := false
+	if strings.ContainsRune(cleaned, '&') {
+		if next, ok := unescapeEmbedTags(cleaned); ok {
+			cleaned = next
+			changed = true
+		}
+	}
+	if strings.ContainsRune(cleaned, '<') {
+		if next, ok := stripLiteralEmbedTags(cleaned); ok {
+			cleaned = next
+			changed = true
+		}
+	}
+	if next, ok := stripStandaloneDownloadEmbed(cleaned); ok {
+		cleaned = next
+		changed = true
+	}
+	if !changed {
+		return trimmed
+	}
+	return normalizePreservingParagraphs(cleaned)
+}
+
+func containsFoldASCII(s, needle string) bool {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	firstLower := needle[0]
+	firstUpper := firstLower - ('a' - 'A')
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c != firstLower && c != firstUpper {
+			continue
+		}
+		if strings.EqualFold(s[i:i+n], needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func unescapeEmbedTags(s string) (string, bool) {
+	var (
+		b       strings.Builder
+		changed bool
+		last    int
+	)
+	i := 0
+	for i < len(s) {
+		if s[i] == '&' {
+			if ltLen := matchEscapedLT(s, i); ltLen > 0 {
+				if tagEnd, body, ok := scanEscapedEmbedTag(s, i+ltLen); ok {
+					if !changed {
+						b.Grow(len(s))
+						changed = true
+					}
+					b.WriteString(s[last:i])
+					b.WriteByte('<')
+					b.WriteString(body)
+					last = tagEnd
+					i = tagEnd
+					continue
+				}
+			}
+		}
+		i++
+	}
+	if !changed {
+		return s, false
+	}
+	b.WriteString(s[last:])
+	return b.String(), true
+}
+
+func matchEscapedLT(s string, i int) int {
+	rest := s[i:]
+	for _, pat := range []string{"&amp;lt;", "&lt;", "&#60;", "&#060;", "&#x3c;", "&#x03c;"} {
+		if len(rest) >= len(pat) && strings.EqualFold(rest[:len(pat)], pat) {
+			return len(pat)
+		}
+	}
+	return 0
+}
+
+func matchEscapedGT(s string, i int) int {
+	rest := s[i:]
+	for _, pat := range []string{"&amp;gt;", "&gt;", "&#62;", "&#062;", "&#x3e;", "&#x03e;"} {
+		if len(rest) >= len(pat) && strings.EqualFold(rest[:len(pat)], pat) {
+			return len(pat)
+		}
+	}
+	return 0
+}
+
+func scanEscapedEmbedTag(s string, start int) (end int, decoded string, ok bool) {
+	j := start
+	for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		j++
+	}
+	closing := false
+	if j < len(s) && s[j] == '/' {
+		closing = true
+		j++
+	}
+	tagName, afterName := matchEmbedTagName(s, j)
+	if tagName == "" {
+		return 0, "", false
+	}
+	// Verify tag boundary after tagName.
+	if afterName < len(s) {
+		ch := s[afterName]
+		if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '/' && ch != '>' && matchEscapedGT(s, afterName) == 0 {
+			return 0, "", false
+		}
+	}
+
+	limit := len(s)
+	if closing {
+		if start+64 < limit {
+			limit = start + 64
+		}
+	} else if start+maxEmbedTagLen < limit {
+		limit = start + maxEmbedTagLen
+	}
+
+	k := afterName
+	for k < limit {
+		if gtLen := matchEscapedGT(s, k); gtLen > 0 {
+			inner := unescapeTagBody(s[start:k])
+			return k + gtLen, inner + ">", true
+		}
+		if s[k] == '>' {
+			inner := unescapeTagBody(s[start:k])
+			return k + 1, inner + ">", true
+		}
+		if closing {
+			if s[k] != ' ' && s[k] != '\t' {
+				return 0, "", false
+			}
+			k++
+			continue
+		}
+		if s[k] == '<' || (s[k] == '&' && matchEscapedLT(s, k) > 0) {
+			// Another tag started before this escaped tag closed (truncated tag).
+			inner := unescapeTagBody(s[start:k])
+			return k, inner, true
+		}
+		if s[k] == '\n' && k+1 < limit && s[k+1] == '\n' {
+			// Stop truncated escaped tag before a paragraph break so subsequent paragraphs are untouched.
+			inner := unescapeTagBody(s[start:k])
+			return k, inner, true
+		}
+		k++
+	}
+	if closing {
+		return 0, "", false
+	}
+	// Truncated escaped embed opening tag reaching limit/EOF without closing '>'.
+	return limit, unescapeTagBody(s[start:limit]), true
+}
+
+func unescapeTagBody(raw string) string {
+	// Unescape up to twice to cover double-escaped XML/HTML attributes (&amp;quot; -> &quot; -> ").
+	out := html.UnescapeString(raw)
+	if strings.ContainsRune(out, '&') {
+		out = html.UnescapeString(out)
+	}
+	return out
+}
+
+func matchEmbedTagName(s string, i int) (name string, next int) {
+	rest := s[i:]
+	for _, candidate := range []string{"iframe", "object", "embed"} {
+		if len(rest) >= len(candidate) && strings.EqualFold(rest[:len(candidate)], candidate) {
+			return candidate, i + len(candidate)
+		}
+	}
+	return "", i
+}
+
+type embedTagToken struct {
+	start         int
+	end           int
+	name          string
+	isClose       bool
+	selfClosing   bool
+	closedBracket bool
+}
+
+func parseEmbedTagAt(s string, i int) (embedTagToken, bool) {
+	if i >= len(s) || s[i] != '<' {
+		return embedTagToken{}, false
+	}
+	j := i + 1
+	for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		j++
+	}
+	isClose := false
+	if j < len(s) && s[j] == '/' {
+		isClose = true
+		j++
+	}
+	name, afterName := matchEmbedTagName(s, j)
+	if name == "" {
+		return embedTagToken{}, false
+	}
+	if afterName < len(s) {
+		ch := s[afterName]
+		if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '/' && ch != '>' {
+			return embedTagToken{}, false
+		}
+	}
+	if isClose {
+		k := afterName
+		for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
+			k++
+		}
+		if k < len(s) && s[k] == '>' {
+			return embedTagToken{
+				start:         i,
+				end:           k + 1,
+				name:          name,
+				isClose:       true,
+				closedBracket: true,
+			}, true
+		}
+		return embedTagToken{}, false
+	}
+	tagEnd, selfClosing, closedBracket := findTagEnd(s, afterName)
+	return embedTagToken{
+		start:         i,
+		end:           tagEnd,
+		name:          name,
+		selfClosing:   selfClosing,
+		closedBracket: closedBracket,
+	}, true
+}
+
+func findTagEnd(s string, start int) (end int, selfClosing bool, found bool) {
+	limit := len(s)
+	if start+maxEmbedTagLen < limit {
+		limit = start + maxEmbedTagLen
+	}
+	var quote byte
+	firstGTInQuote := -1
+	scanEnd := limit
+	for i := start; i < limit; i++ {
+		c := s[i]
+		if c == '\n' && i+1 < limit && s[i+1] == '\n' {
+			scanEnd = i
+			break
+		}
+		if quote != 0 {
+			if c == quote && (i+1 == limit || isSpaceByte(s[i+1]) || s[i+1] == '>' || s[i+1] == '/') {
+				quote = 0
+			} else if c == '>' && firstGTInQuote < 0 {
+				firstGTInQuote = i
+			}
+			continue
+		}
+		if (c == '"' || c == '\'') && isAttrQuoteStart(s, start, i) {
+			quote = c
+			continue
+		}
+		if c == '>' {
+			return i + 1, isSelfClosingBefore(s, start, i), true
+		}
+	}
+	// Fallback if an attribute had an unmatched quote: stop at the first '>' seen inside
+	// the unclosed quote so following prose is never swallowed.
+	if firstGTInQuote >= 0 {
+		return firstGTInQuote + 1, isSelfClosingBefore(s, start, firstGTInQuote), true
+	}
+	// Truncated embed tag with no closing '>': stop at paragraph break, maxEmbedTagLen, or EOF.
+	return scanEnd, false, false
+}
+
+func isAttrQuoteStart(s string, start, idx int) bool {
+	for i := idx - 1; i >= start; i-- {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' {
+			continue
+		}
+		return s[i] == '='
+	}
+	return false
+}
+
+func isSelfClosingBefore(s string, start, gtIdx int) bool {
+	for i := gtIdx - 1; i >= start; i-- {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' {
+			continue
+		}
+		return s[i] == '/'
+	}
+	return false
+}
+
+func stripLiteralEmbedTags(s string) (string, bool) {
+	// Pass 1 (O(N)): collect all literal embed tags in a single scan.
+	var tags []embedTagToken
+	for i := 0; i < len(s); i++ {
+		if s[i] != '<' {
+			continue
+		}
+		tok, ok := parseEmbedTagAt(s, i)
+		if !ok {
+			continue
+		}
+		tags = append(tags, tok)
+		if tok.end > i {
+			i = tok.end - 1
+		}
+	}
+	if len(tags) == 0 {
+		return s, false
+	}
+
+	// Pass 2 (O(len(tags))): match balanced open/close pairs for iframe and object via stacks.
+	matchEnd := make([]int, len(tags))
+	var iframeStack, objectStack []int
+	for idx, tok := range tags {
+		if tok.name != "iframe" && tok.name != "object" {
+			continue
+		}
+		var stack *[]int
+		if tok.name == "iframe" {
+			stack = &iframeStack
+		} else {
+			stack = &objectStack
+		}
+		if tok.isClose {
+			if n := len(*stack); n > 0 {
+				openIdx := (*stack)[n-1]
+				*stack = (*stack)[:n-1]
+				matchEnd[openIdx] = tok.end
+			}
+		} else if !tok.selfClosing && tok.closedBracket {
+			*stack = append(*stack, idx)
+		}
+	}
+
+	// Pass 3 (O(N)): emit text outside matched embed spans and unmatched/void embed tags.
+	var out strings.Builder
+	out.Grow(len(s))
+	pos := 0
+	for idx, tok := range tags {
+		if tok.start < pos {
+			continue
+		}
+		out.WriteString(s[pos:tok.start])
+		trimBuilderTrailingEmbedPrefix(&out)
+
+		nextPos := tok.end
+		if matchEnd[idx] > nextPos {
+			nextPos = matchEnd[idx]
+		}
+		// Avoid gluing words on either side of a removed embed tag.
+		if out.Len() > 0 && nextPos < len(s) {
+			prev := out.String()[out.Len()-1]
+			next := s[nextPos]
+			if !isSpaceByte(prev) && !isSpaceByte(next) && !isPunctJoinByte(next) {
+				out.WriteByte(' ')
+			}
+		}
+		pos = nextPos
+	}
+	out.WriteString(s[pos:])
+	return out.String(), true
+}
+
+func trimBuilderTrailingEmbedPrefix(b *strings.Builder) {
+	if b.Len() == 0 {
+		return
+	}
+	cur := b.String()
+	start := 0
+	if len(cur) > maxEmbedPrefixWindow {
+		start = len(cur) - maxEmbedPrefixWindow
+		for start < len(cur) && (cur[start]&0xC0) == 0x80 {
+			start++
+		}
+	}
+	tail := cur[start:]
+	trimmedTail := trimTrailingEmbedPrefix(tail, start > 0)
+	if len(trimmedTail) != len(tail) {
+		keep := cur[:start+len(trimmedTail)]
+		b.Reset()
+		b.WriteString(keep)
+	}
+}
+
+func trimTrailingEmbedPrefix(s string, hasLeadingContext bool) string {
+	cur := s
+	for iter := 0; iter < 3; iter++ {
+		noTrailWS := strings.TrimRight(cur, " \t\n\r\f\v")
+		if noTrailWS == "" {
+			return cur
+		}
+		if idx := reTrailingMultiWordEmbedLabel.FindStringSubmatchIndex(noTrailWS); idx != nil {
+			if !(hasLeadingContext && idx[2] == 0 && idx[3] == 0) {
+				cur = noTrailWS[:idx[4]]
+				continue
+			}
+		}
+		if idx := reTrailingBoundaryEmbedLabel.FindStringSubmatchIndex(noTrailWS); idx != nil {
+			if !(hasLeadingContext && idx[2] == 0 && idx[3] == 0) {
+				cur = noTrailWS[:idx[4]]
+				continue
+			}
+		}
+		break
+	}
+	return cur
+}
+
+func stripStandaloneDownloadEmbed(s string) (string, bool) {
+	if !containsFoldASCII(s, "download") {
+		return s, false
+	}
+	if !reStandaloneDownloadEmbed.MatchString(s) {
+		return s, false
+	}
+	return reStandaloneDownloadEmbed.ReplaceAllString(s, "${1}"), true
+}
+
+func normalizePreservingParagraphs(s string) string {
+	if !strings.ContainsRune(s, '\n') {
+		return CleanWhitespace(s)
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = reHorizSpace.ReplaceAllString(s, " ")
+	s = reTrimLineSpaces.ReplaceAllString(s, "\n")
+	s = reMultiNewline.ReplaceAllString(s, "\n\n")
+	return strings.TrimSpace(s)
+}
+
+func isSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+}
+
+func isPunctJoinByte(b byte) bool {
+	switch b {
+	case '.', ',', ';', ':', '!', '?', ')', ']', '"', '\'':
 		return true
 	}
 	return false
