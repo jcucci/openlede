@@ -47,6 +47,8 @@ func main() {
 		err = cmdSyncConfig(args)
 	case "source":
 		err = cmdSource(args)
+	case "user":
+		err = cmdUser(args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -74,6 +76,7 @@ Commands:
   serve        Serve the daily edition web UI only (for Docker web container)
   sync-config  Upsert sources & interests from config.yaml into SQLite
   source       Manage news sources via CLI (openlede source list | add | import | export)
+  user         Manage family user accounts via CLI (openlede user list | add | passwd | disable | enable)
 
 Flags (for run, ingest, daemon, serve, sync-config):
   -config <path>   Path to YAML config file (default: config.yaml if present)`)
@@ -195,6 +198,12 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := srv.ConfigureAuth(cfg.Auth); err != nil {
+		return err
+	}
+	if cfg.Auth.Mode != "" && cfg.Auth.Mode != config.AuthModeNone {
+		log.Printf("authentication enabled (mode=%s)", cfg.Auth.Mode)
+	}
 	srv.Fetcher = ingest.NewFetcher(cfg.Ingest.UserAgent, time.Duration(cfg.Ingest.TimeoutSeconds)*time.Second)
 	srv.ConfigBlockedDomains = cfg.Paywall.EffectiveBlockedDomains()
 	return serveHTTP(ctx, addr, srv.Handler())
@@ -243,6 +252,14 @@ func cmdRun(args []string) error {
 		stop()
 		bgWG.Wait()
 		return err
+	}
+	if err := srv.ConfigureAuth(cfg.Auth); err != nil {
+		stop()
+		bgWG.Wait()
+		return err
+	}
+	if cfg.Auth.Mode != "" && cfg.Auth.Mode != config.AuthModeNone {
+		log.Printf("authentication enabled (mode=%s)", cfg.Auth.Mode)
 	}
 	srv.PipelineForUser = coord.PipelineForUser
 	serveErr := serveHTTP(ctx, addr, srv.Handler())

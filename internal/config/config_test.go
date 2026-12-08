@@ -634,3 +634,104 @@ edition:
 		t.Errorf("expected invalid env vars ignored, got %+v", badCfg.Edition.AIRanking)
 	}
 }
+
+func TestAuthConfigDefaultsEnvAndValidation(t *testing.T) {
+	// Default config uses auth.mode: local and 720h session TTL.
+	defCfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if defCfg.Auth.Mode != AuthModeLocal {
+		t.Fatalf("expected default auth.mode=local, got %q", defCfg.Auth.Mode)
+	}
+	if defCfg.Auth.SessionDuration() != 720*time.Hour {
+		t.Fatalf("expected default session_ttl=720h, got %s", defCfg.Auth.SessionDuration())
+	}
+
+	// Explicit opt-out via auth.mode: none is supported.
+	dir := t.TempDir()
+	nonePath := filepath.Join(dir, "none.yaml")
+	if err := os.WriteFile(nonePath, []byte("auth:\n  mode: none\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noneCfg, err := Load(nonePath)
+	if err != nil {
+		t.Fatalf("Load none.yaml: %v", err)
+	}
+	if noneCfg.Auth.Mode != AuthModeNone {
+		t.Fatalf("expected explicit auth.mode=none, got %q", noneCfg.Auth.Mode)
+	}
+
+	// YAML local auth config.
+	localPath := filepath.Join(dir, "local.yaml")
+	if err := os.WriteFile(localPath, []byte(`
+auth:
+  mode: LOCAL
+  session_ttl: 168h
+  trusted_proxies:
+    - 127.0.0.1/32
+    - 172.16.0.0/12
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	localCfg, err := Load(localPath)
+	if err != nil {
+		t.Fatalf("Load local.yaml: %v", err)
+	}
+	if localCfg.Auth.Mode != AuthModeLocal || localCfg.Auth.SessionDuration() != 168*time.Hour || len(localCfg.Auth.TrustedProxies) != 2 {
+		t.Fatalf("unexpected local auth config: %+v", localCfg.Auth)
+	}
+
+	// Proxy mode without trusted_proxies must fail closed.
+	proxyNoCIDR := filepath.Join(dir, "proxy-bad.yaml")
+	if err := os.WriteFile(proxyNoCIDR, []byte("auth:\n  mode: proxy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(proxyNoCIDR); err == nil {
+		t.Fatalf("expected error for proxy mode without trusted_proxies")
+	}
+
+	// Invalid CIDR must fail closed.
+	badCIDR := filepath.Join(dir, "bad-cidr.yaml")
+	if err := os.WriteFile(badCIDR, []byte("auth:\n  mode: proxy\n  trusted_proxies: [\"127.0.0.1\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badCIDR); err == nil {
+		t.Fatalf("expected error for bare IP without CIDR mask in trusted_proxies")
+	}
+
+	// Unknown auth mode and invalid session_ttl must fail closed.
+	badMode := filepath.Join(dir, "bad-mode.yaml")
+	if err := os.WriteFile(badMode, []byte("auth:\n  mode: magic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badMode); err == nil {
+		t.Fatalf("expected error for unknown auth.mode")
+	}
+	badTTL := filepath.Join(dir, "bad-ttl.yaml")
+	if err := os.WriteFile(badTTL, []byte("auth:\n  mode: local\n  session_ttl: -5h\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badTTL); err == nil {
+		t.Fatalf("expected error for non-positive session_ttl")
+	}
+
+	// Env overrides for proxy mode + custom headers.
+	t.Setenv("OPENLEDE_AUTH_MODE", "proxy")
+	t.Setenv("OPENLEDE_AUTH_SESSION_TTL", "24h")
+	t.Setenv("OPENLEDE_AUTH_TRUSTED_PROXIES", "127.0.0.1/32, ::1/128")
+	t.Setenv("OPENLEDE_AUTH_PROXY_USER_HEADER", "Tailscale-User-Login")
+	t.Setenv("OPENLEDE_AUTH_PROXY_EMAIL_HEADER", "X-Email")
+	t.Setenv("OPENLEDE_AUTH_PROXY_NAME_HEADER", "Tailscale-User-Name")
+	envCfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load proxy env overrides: %v", err)
+	}
+	if envCfg.Auth.Mode != AuthModeProxy || envCfg.Auth.SessionDuration() != 24*time.Hour ||
+		len(envCfg.Auth.TrustedProxies) != 2 || envCfg.Auth.TrustedProxies[1] != "::1/128" ||
+		envCfg.Auth.ProxyHeaders.User != "Tailscale-User-Login" ||
+		envCfg.Auth.ProxyHeaders.Email != "X-Email" ||
+		envCfg.Auth.ProxyHeaders.Name != "Tailscale-User-Name" {
+		t.Fatalf("unexpected env override auth config: %+v", envCfg.Auth)
+	}
+}

@@ -10,6 +10,29 @@ server:
 storage:
   sqlite_path: "data/openlede.db"
 
+# Authentication settings ("local" is enabled by default for secure-by-default deployments).
+# Modes:
+#   "local" (default) - built-in family accounts (Argon2id passwords, DB sessions, first-run /setup, /login, /admin/users)
+#   "proxy"           - trusted reverse-proxy identity headers (Authelia, Authentik, Caddy, Traefik, Tailscale)
+#   "none"            - explicit opt-out: no login screen, binds all requests to the single local user
+# Can also be configured via OPENLEDE_AUTH_MODE, OPENLEDE_AUTH_SESSION_TTL, OPENLEDE_AUTH_TRUSTED_PROXIES,
+# OPENLEDE_AUTH_PROXY_USER_HEADER, OPENLEDE_AUTH_PROXY_EMAIL_HEADER, and OPENLEDE_AUTH_PROXY_NAME_HEADER.
+auth:
+  mode: "local"
+  session_ttl: "720h" # 30 days (used in local mode)
+  # Required CIDR list when mode is "proxy" (startup fails closed if unset or invalid).
+  # Also enables trusting X-Forwarded-Proto: https and X-Forwarded-For in local mode behind a reverse proxy.
+  # trusted_proxies:
+  #   - "127.0.0.1/32"
+  #   - "::1/128"
+  #   - "172.16.0.0/12"
+  # Proxy header names (defaults strictly to Remote-User, Remote-Email, Remote-Name with no cross-family fallback).
+  # For Tailscale Serve, explicitly set user: "Tailscale-User-Login" and name: "Tailscale-User-Name":
+  # proxy_headers:
+  #   user: "Remote-User"
+  #   email: "Remote-Email"
+  #   name: "Remote-Name"
+
 schedule:
   # Optional wall-clock daily schedule in 24-hour HH:MM local time (honors TZ env var).
   # Accepts either a list (["06:30", "18:00"]) or a comma-separated string ("06:30,18:00"),

@@ -12,6 +12,9 @@ import (
 const (
 	migrationMultiUserVersion = 1
 	migrationMultiUserName    = "multi_user_isolation"
+
+	migrationAuthVersion = 2
+	migrationAuthName    = "auth_credentials_and_sessions"
 )
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -21,9 +24,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	defer conn.Close()
 
-	// Fast path: once migration version 1 is recorded, skip write locking entirely so
+	// Fast path: once the latest migration version is recorded, skip write locking entirely so
 	// read-only / concurrent container startups incur zero SQLite write contention.
-	if applied, err := isMigrationApplied(ctx, conn, migrationMultiUserVersion); err == nil && applied {
+	if applied, err := isMigrationApplied(ctx, conn, migrationAuthVersion); err == nil && applied {
 		return nil
 	}
 
@@ -49,7 +52,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	}()
 
 	// Double-check after acquiring the IMMEDIATE write lock.
-	if applied, err := isMigrationApplied(ctx, conn, migrationMultiUserVersion); err == nil && applied {
+	if applied, err := isMigrationApplied(ctx, conn, migrationAuthVersion); err == nil && applied {
 		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 			return fmt.Errorf("commit no-op migration tx: %w", err)
 		}
@@ -57,20 +60,41 @@ func (s *Store) migrate(ctx context.Context) error {
 		return nil
 	}
 
-	hasLegacy, err := hasExistingDataTablesTx(ctx, conn)
-	if err != nil {
-		return err
-	}
-
 	nowStr := s.now().UTC().Format(time.RFC3339)
 
-	if !hasLegacy {
-		if err := applyFreshMultiUserSchemaTx(ctx, conn, nowStr); err != nil {
+	v1Applied, _ := isMigrationApplied(ctx, conn, migrationMultiUserVersion)
+	if !v1Applied {
+		hasLegacy, err := hasExistingDataTablesTx(ctx, conn)
+		if err != nil {
 			return err
 		}
-	} else {
-		if err := upgradeLegacyToMultiUserTx(ctx, conn, nowStr); err != nil {
+		if !hasLegacy {
+			if err := applyFreshMultiUserSchemaTx(ctx, conn, nowStr); err != nil {
+				return err
+			}
+		} else {
+			if err := upgradeLegacyToMultiUserTx(ctx, conn, nowStr); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+			migrationMultiUserVersion, migrationMultiUserName, nowStr,
+		); err != nil {
+			return fmt.Errorf("record schema migration %d: %w", migrationMultiUserVersion, err)
+		}
+	}
+
+	v2Applied, _ := isMigrationApplied(ctx, conn, migrationAuthVersion)
+	if !v2Applied {
+		if err := applyAuthCredentialsAndSessionsTx(ctx, conn); err != nil {
 			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+			migrationAuthVersion, migrationAuthName, nowStr,
+		); err != nil {
+			return fmt.Errorf("record schema migration %d: %w", migrationAuthVersion, err)
 		}
 	}
 
@@ -78,18 +102,62 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 
-	if _, err := conn.ExecContext(ctx,
-		`INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
-		migrationMultiUserVersion, migrationMultiUserName, nowStr,
-	); err != nil {
-		return fmt.Errorf("record schema migration %d: %w", migrationMultiUserVersion, err)
-	}
-
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return fmt.Errorf("commit migration transaction: %w", err)
 	}
 	committed = true
 	return nil
+}
+
+func applyAuthCredentialsAndSessionsTx(ctx context.Context, conn *sql.Conn) error {
+	hasPasswordHash, err := tableHasColumnTx(ctx, conn, "users", "password_hash")
+	if err != nil {
+		return err
+	}
+	if !hasPasswordHash {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add users.password_hash: %w", err)
+		}
+	}
+
+	const sessionsDDL = `
+CREATE TABLE IF NOT EXISTS sessions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	token_hash TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+`
+	if _, err := conn.ExecContext(ctx, sessionsDDL); err != nil {
+		return fmt.Errorf("create sessions table: %w", err)
+	}
+	return nil
+}
+
+func tableHasColumnTx(ctx context.Context, conn *sql.Conn, table, column string) (bool, error) {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return false, fmt.Errorf("inspect %s table: %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, fmt.Errorf("scan %s table_info: %w", table, err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func isMigrationApplied(ctx context.Context, conn *sql.Conn, version int) (bool, error) {

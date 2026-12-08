@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jcucci/openlede/internal/auth"
 	"github.com/jcucci/openlede/internal/catalog"
 	"github.com/jcucci/openlede/internal/config"
 	"github.com/jcucci/openlede/internal/ingest"
@@ -44,6 +45,13 @@ type Server struct {
 	PipelineForUser      func(userID int64) *pipeline.Pipeline    // optional per-user pipeline resolver for multi-user `openlede run`
 	Fetcher              *ingest.Fetcher                          // SSRF-safe fetcher used for feed auto-discovery
 	ConfigBlockedDomains []string                                 // configured paywall domains merged with persisted blocklist at runtime
+	Auth                 config.AuthConfig                        // optional multi-user authentication settings (default mode "none")
+
+	trustedProxies *auth.TrustedProxies
+	loginLimiter   *auth.LoginRateLimiter
+	hashSem        chan struct{}
+	passwordHasher func(string) (string, error)
+	dummyVerifier  func(string)
 
 	baseCtx   context.Context
 	bgWG      *sync.WaitGroup
@@ -72,7 +80,7 @@ func NewServer(siteTitle string, st store.Repository, pipe *pipeline.Pipeline, l
 			return ingest.SanitizeOutboundURL(a.CanonicalURL)
 		},
 	}
-	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html", "onboarding.html", "onboarding_sources.html", "usage.html"}
+	pages := []string{"edition.html", "story.html", "reader.html", "search.html", "sources.html", "interests.html", "onboarding.html", "onboarding_sources.html", "usage.html", "login.html", "setup.html", "admin_users.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		t, err := template.New(p).Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+p)
@@ -128,6 +136,16 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.HandleFunc("POST /login", s.handleLoginSubmit)
+	mux.HandleFunc("POST /logout", s.handleLogout)
+	mux.HandleFunc("GET /setup", s.handleSetupPage)
+	mux.HandleFunc("POST /setup", s.handleSetupSubmit)
+	mux.HandleFunc("GET /admin/users", s.handleAdminUsersPage)
+	mux.HandleFunc("POST /admin/users", s.handleAdminCreateUser)
+	mux.HandleFunc("POST /admin/users/{id}/update", s.handleAdminUpdateUser)
+	mux.HandleFunc("POST /admin/users/{id}/password", s.handleAdminResetPassword)
+	mux.HandleFunc("POST /admin/users/{id}/toggle", s.handleAdminToggleUser)
 	mux.HandleFunc("GET /{$}", s.handleLatestEdition)
 	mux.HandleFunc("GET /editions/{date}", s.handleEditionByDate)
 	mux.HandleFunc("GET /stories/{id}", s.handleStory)
@@ -166,9 +184,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /ingest", s.handleRunIngest)
 	mux.HandleFunc("POST /preferences/theme", s.handleSetTheme)
 
-	// Protect all state-changing endpoints against cross-origin CSRF via Fetch Metadata / Origin checks.
+	// Protect all state-changing endpoints against cross-origin CSRF via Fetch Metadata / Origin checks,
+	// then enforce opt-in authentication middleware (pass-through when auth.mode == "none").
 	csrf := http.NewCrossOriginProtection()
-	return withSecurityHeaders(csrf.Handler(mux))
+	return withSecurityHeaders(csrf.Handler(s.withAuth(mux)))
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -201,20 +220,26 @@ type monthlyAISpendDisplay struct {
 }
 
 type baseView struct {
-	SiteTitle      string
-	PageTitle      string
-	ActiveNav      string
-	Theme          string
-	PageScript     string
-	ReturnTo       string
-	CanIngest      bool
-	Flash          string
-	ScheduleStatus string
-	RefreshStatus  string
-	LastRunShort   string
-	LastRunDetail  string
-	NextRunFooter  string
-	MonthlyAISpend monthlyAISpendDisplay
+	SiteTitle          string
+	PageTitle          string
+	ActiveNav          string
+	Theme              string
+	PageScript         string
+	ReturnTo           string
+	CanIngest          bool
+	Flash              string
+	ScheduleStatus     string
+	RefreshStatus      string
+	LastRunShort       string
+	LastRunDetail      string
+	NextRunFooter      string
+	MonthlyAISpend     monthlyAISpendDisplay
+	AuthActive         bool
+	AuthMode           string
+	CurrentUserName    string
+	CurrentUserSubject string
+	IsAdmin            bool
+	HideNav            bool
 }
 
 const (
@@ -315,21 +340,41 @@ func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, retur
 		}
 	}
 
+	authActive := s.authActive()
+	authMode := s.authMode()
+	var currentUserName, currentUserSubject string
+	var isAdmin bool
+	if authActive {
+		if u, ok := UserFromContext(ctx); ok {
+			currentUserSubject = u.ExternalSubject
+			currentUserName = strings.TrimSpace(u.DisplayName)
+			if currentUserName == "" {
+				currentUserName = u.ExternalSubject
+			}
+			isAdmin = u.Role == store.UserRoleAdmin
+		}
+	}
+
 	return baseViewState{
 		view: baseView{
-			SiteTitle:      s.SiteTitle,
-			PageTitle:      pageTitle,
-			ActiveNav:      activeNav,
-			Theme:          readThemePreference(r),
-			ReturnTo:       safeRedirectTarget(returnTo, "/"),
-			CanIngest:      s.Pipeline != nil || s.PipelineForUser != nil || repo != nil,
-			Flash:          flash,
-			ScheduleStatus: schedStatus,
-			RefreshStatus:  refreshStatus,
-			LastRunShort:   lastRunShort,
-			LastRunDetail:  lastRunDetail,
-			NextRunFooter:  nextRunFooter,
-			MonthlyAISpend: monthlySpend,
+			SiteTitle:          s.SiteTitle,
+			PageTitle:          pageTitle,
+			ActiveNav:          activeNav,
+			Theme:              readThemePreference(r),
+			ReturnTo:           safeRedirectTarget(returnTo, "/"),
+			CanIngest:          s.Pipeline != nil || s.PipelineForUser != nil || repo != nil,
+			Flash:              flash,
+			ScheduleStatus:     schedStatus,
+			RefreshStatus:      refreshStatus,
+			LastRunShort:       lastRunShort,
+			LastRunDetail:      lastRunDetail,
+			NextRunFooter:      nextRunFooter,
+			MonthlyAISpend:     monthlySpend,
+			AuthActive:         authActive,
+			AuthMode:           authMode,
+			CurrentUserName:    currentUserName,
+			CurrentUserSubject: currentUserSubject,
+			IsAdmin:            isAdmin,
 		},
 		displayLoc:        displayLoc,
 		now:               now,
@@ -457,6 +502,10 @@ type healthLastRun struct {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	payload := map[string]any{"status": "ok"}
+	if s.authActive() {
+		_ = json.NewEncoder(w).Encode(payload)
+		return
+	}
 	healthCtx, cancel := context.WithTimeout(r.Context(), healthDBTimeout)
 	defer cancel()
 	if repo := s.storeForRequest(r); repo != nil {

@@ -18,6 +18,7 @@ No inbox spam, no algorithmic outrage feeds, no paywall dead-ends — just one c
   - `anthropic`: Anthropic Claude Messages API (header auth).
   - Automatic fallback to local `extractive` mode if your LLM is offline.
 - **Add Sources Over Time**: Manage RSS, Atom, and JSON Feed sources via `config.yaml`, the Web UI (`/sources`), or CLI (`openlede source add ...`).
+- **Built-In Family Authentication**: Enabled by default (`auth.mode: local`) with first-run `/setup` admin bootstrap, salted Argon2id passwords, SHA-256 hashed sessions, `/admin/users`, and `openlede user` CLI. Also supports trusted reverse-proxy SSO (`auth.mode: proxy` for Authelia, Authentik, Caddy, Traefik, or Tailscale) or explicit single-user opt-out (`auth.mode: none`).
 - **Docker / Homelab & Local Linux Ready**: Single CGO-free binary with SQLite (WAL mode). First-class support for homelab Docker VMs (Portainer / Docker Compose with split `aggregator` + `web` containers) as well as running natively on Linux.
 
 ---
@@ -77,6 +78,12 @@ openlede sync-config -config config.yaml
 # Add a new feed from the command line
 openlede source add -name "RNZ News" -url "https://www.rnz.co.nz/rss/national.xml"
 openlede source list
+
+# Manage family accounts when auth.mode is "local" or "proxy"
+openlede user list
+openlede user add -username sam -name "Sam" -role member
+openlede user passwd sam
+openlede user disable sam
 ```
 
 *(Optional Linux `systemd --user` units are also included under `deploy/systemd/` if you prefer host-native scheduling.)*

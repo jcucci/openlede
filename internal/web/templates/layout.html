@@ -14,13 +14,25 @@
       <a class="brand" href="/">{{.SiteTitle}}</a>
       <span class="tagline">Paywall-free personal daily briefing</span>
     </div>
+    {{if not .HideNav}}
     <nav class="main-nav">
       <a href="/" class="{{if eq .ActiveNav "edition"}}active{{end}}">Daily Edition</a>
       <a href="/search" class="{{if eq .ActiveNav "search"}}active{{end}}">Search</a>
       <a href="/sources" class="{{if eq .ActiveNav "sources"}}active{{end}}">Sources</a>
       <a href="/interests" class="{{if eq .ActiveNav "interests"}}active{{end}}">Interests</a>
+      {{if and .AuthActive .IsAdmin}}
+      <a href="/admin/users" class="{{if eq .ActiveNav "admin"}}active{{end}}">Admin</a>
+      {{end}}
       <span class="nav-spacer"></span>
       <div class="nav-actions">
+        {{if and .AuthActive .CurrentUserName}}
+        <span class="nav-user" title="Signed in as {{.CurrentUserSubject}}">{{.CurrentUserName}}</span>
+        {{if eq .AuthMode "local"}}
+        <form class="inline-form" method="post" action="/logout">
+          <button class="btn btn-sm" type="submit">Sign out</button>
+        </form>
+        {{end}}
+        {{end}}
         <form class="theme-switcher" method="post" action="/preferences/theme">
           <input type="hidden" name="return_to" value="{{.ReturnTo}}">
           <div class="theme-toggle" role="group" aria-label="Color theme">
@@ -36,6 +48,7 @@
         {{end}}
       </div>
     </nav>
+    {{end}}
     {{if or .ScheduleStatus .LastRunShort .MonthlyAISpend.Label}}
     <div class="status-bar" aria-live="polite">
       <span class="status-dot{{if .RefreshStatus}} status-dot-{{.RefreshStatus}}{{end}}" aria-hidden="true"></span>

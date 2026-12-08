@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 type Config struct {
 	Server     ServerConfig     `yaml:"server"`
 	Storage    StorageConfig    `yaml:"storage"`
+	Auth       AuthConfig       `yaml:"auth"`
 	Schedule   ScheduleConfig   `yaml:"schedule"`
 	Ingest     IngestConfig     `yaml:"ingest"`
 	Paywall    PaywallConfig    `yaml:"paywall"`
@@ -25,6 +27,87 @@ type Config struct {
 	Edition    EditionConfig    `yaml:"edition"`
 	Sources    []SourceConfig   `yaml:"sources"`
 	Interests  []InterestConfig `yaml:"interests"`
+}
+
+const (
+	// AuthModeLocal enables built-in family authentication with Argon2id passwords and DB sessions (default).
+	AuthModeLocal = "local"
+	// AuthModeProxy trusts identity headers from explicit auth.trusted_proxies CIDRs.
+	AuthModeProxy = "proxy"
+	// AuthModeNone disables authentication and binds all requests to DefaultUserID = 1 (explicit opt-out).
+	AuthModeNone = "none"
+
+	// DefaultSessionTTL is the default lifetime for local login sessions (30 days).
+	DefaultSessionTTL = "720h"
+)
+
+// AuthConfig controls authentication. Mode defaults to "local" (built-in family accounts with
+// first-run /setup), or can be set to "proxy" (trusted reverse-proxy SSO) or "none" (explicit opt-out).
+type AuthConfig struct {
+	// Mode selects authentication mode: "local" (default), "proxy", or "none".
+	Mode string `yaml:"mode"`
+	// SessionTTL controls session lifetime for local auth (default "720h" / 30 days).
+	SessionTTL string `yaml:"session_ttl,omitempty"`
+	// TrustedProxies lists proxy CIDR ranges (e.g. "127.0.0.1/32", "172.16.0.0/12") trusted for
+	// proxy auth headers and X-Forwarded-Proto / X-Forwarded-For. Required when Mode == "proxy".
+	TrustedProxies StringList `yaml:"trusted_proxies,omitempty"`
+	// ProxyHeaders configures the identity header names read in proxy mode.
+	ProxyHeaders ProxyHeadersConfig `yaml:"proxy_headers,omitempty"`
+}
+
+// ProxyHeadersConfig customizes identity HTTP headers read when auth.mode == "proxy".
+// Defaults strictly to Remote-User, Remote-Email, and Remote-Name (no cross-family fallback).
+// For Tailscale Serve, explicitly set user: "Tailscale-User-Login" and name: "Tailscale-User-Name".
+type ProxyHeadersConfig struct {
+	User  string `yaml:"user,omitempty"`
+	Email string `yaml:"email,omitempty"`
+	Name  string `yaml:"name,omitempty"`
+}
+
+// Validate checks auth configuration and fails closed on unknown modes, malformed session TTLs,
+// invalid proxy CIDRs, or proxy mode without trusted_proxies.
+func (a AuthConfig) Validate() error {
+	mode := strings.ToLower(strings.TrimSpace(a.Mode))
+	switch mode {
+	case "", AuthModeNone, AuthModeLocal, AuthModeProxy:
+	default:
+		return fmt.Errorf("invalid auth.mode %q (supported: %q, %q, %q)", a.Mode, AuthModeNone, AuthModeLocal, AuthModeProxy)
+	}
+
+	if ttl := strings.TrimSpace(a.SessionTTL); ttl != "" {
+		d, err := time.ParseDuration(ttl)
+		if err != nil {
+			return fmt.Errorf("invalid auth.session_ttl %q: %w", a.SessionTTL, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("invalid auth.session_ttl %q: must be positive", a.SessionTTL)
+		}
+	}
+
+	for _, raw := range a.TrustedProxies {
+		cidr := strings.TrimSpace(raw)
+		if cidr == "" {
+			return fmt.Errorf("invalid auth.trusted_proxies: empty CIDR entry")
+		}
+		if _, err := netip.ParsePrefix(cidr); err != nil {
+			return fmt.Errorf("invalid auth.trusted_proxies CIDR %q (use CIDR notation like \"127.0.0.1/32\"): %w", cidr, err)
+		}
+	}
+
+	if mode == AuthModeProxy && len(a.TrustedProxies) == 0 {
+		return fmt.Errorf("auth.trusted_proxies is required when auth.mode is %q (fail closed)", AuthModeProxy)
+	}
+	return nil
+}
+
+// SessionDuration returns the configured session lifetime, defaulting to 720h (30 days).
+func (a AuthConfig) SessionDuration() time.Duration {
+	if ttl := strings.TrimSpace(a.SessionTTL); ttl != "" {
+		if d, err := time.ParseDuration(ttl); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 720 * time.Hour
 }
 
 type ServerConfig struct {
@@ -252,6 +335,10 @@ func Default() *Config {
 			Driver:     "sqlite",
 			SQLitePath: "data/openlede.db",
 		},
+		Auth: AuthConfig{
+			Mode:       AuthModeLocal,
+			SessionTTL: DefaultSessionTTL,
+		},
 		Schedule: ScheduleConfig{
 			Interval:           "6h",
 			RunImmediately:     true,
@@ -341,6 +428,9 @@ func Load(path string) (*Config, error) {
 
 	applyEnvOverrides(cfg)
 	normalizeConfig(cfg)
+	if err := cfg.Auth.Validate(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -364,6 +454,24 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("OPENLEDE_DB"); v != "" {
 		cfg.Storage.SQLitePath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AUTH_MODE")); v != "" {
+		cfg.Auth.Mode = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AUTH_SESSION_TTL")); v != "" {
+		cfg.Auth.SessionTTL = v
+	}
+	if parsed := parseCSVList(os.Getenv("OPENLEDE_AUTH_TRUSTED_PROXIES")); len(parsed) > 0 {
+		cfg.Auth.TrustedProxies = parsed
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AUTH_PROXY_USER_HEADER")); v != "" {
+		cfg.Auth.ProxyHeaders.User = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AUTH_PROXY_EMAIL_HEADER")); v != "" {
+		cfg.Auth.ProxyHeaders.Email = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_AUTH_PROXY_NAME_HEADER")); v != "" {
+		cfg.Auth.ProxyHeaders.Name = v
 	}
 	if v := strings.TrimSpace(os.Getenv("OPENLEDE_INTERVAL")); v != "" {
 		cfg.Schedule.Interval = v
@@ -489,6 +597,19 @@ func normalizeConfig(cfg *Config) {
 	if cfg.Storage.SQLitePath == "" {
 		cfg.Storage.SQLitePath = "data/openlede.db"
 	}
+	if strings.TrimSpace(cfg.Auth.Mode) == "" {
+		cfg.Auth.Mode = AuthModeLocal
+	} else {
+		cfg.Auth.Mode = strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
+	}
+	if strings.TrimSpace(cfg.Auth.SessionTTL) == "" {
+		cfg.Auth.SessionTTL = DefaultSessionTTL
+	} else {
+		cfg.Auth.SessionTTL = strings.TrimSpace(cfg.Auth.SessionTTL)
+	}
+	cfg.Auth.ProxyHeaders.User = strings.TrimSpace(cfg.Auth.ProxyHeaders.User)
+	cfg.Auth.ProxyHeaders.Email = strings.TrimSpace(cfg.Auth.ProxyHeaders.Email)
+	cfg.Auth.ProxyHeaders.Name = strings.TrimSpace(cfg.Auth.ProxyHeaders.Name)
 	if cfg.Schedule.MaxConcurrentUsers <= 0 {
 		cfg.Schedule.MaxConcurrentUsers = 4
 	}

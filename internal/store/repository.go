@@ -31,15 +31,30 @@ const (
 // that is not supported or not yet enabled in this build.
 var ErrUnsupportedDriver = errors.New("unsupported storage driver")
 
-// UserRepository manages user accounts and account lifecycle metadata across tenants.
+// UserRepository manages user accounts, local credentials, and account lifecycle metadata across tenants.
 type UserRepository interface {
 	GetUser(ctx context.Context, id int64) (*User, error)
 	GetUserBySubject(ctx context.Context, externalSubject string) (*User, error)
+	GetUserAuthBySubject(ctx context.Context, externalSubject string) (*User, string, error)
 	ListUsers(ctx context.Context, onlyEnabled bool) ([]User, error)
 	CreateUser(ctx context.Context, user User) (int64, error)
+	CreateUserWithPassword(ctx context.Context, user User, passwordHash string) (int64, error)
 	UpdateUser(ctx context.Context, user User) error
 	SetUserEnabled(ctx context.Context, id int64, enabled bool) (bool, error)
+	SetUserPasswordHash(ctx context.Context, id int64, passwordHash string) error
+	CountPasswordUsers(ctx context.Context) (int, error)
+	BootstrapLocalAdmin(ctx context.Context, user User, passwordHash string) (int64, error)
 	TouchUserLastSeen(ctx context.Context, id int64, when time.Time) error
+}
+
+// SessionRepository manages opaque authenticated sessions stored strictly as SHA-256 token hashes.
+type SessionRepository interface {
+	CreateSession(ctx context.Context, session Session) (int64, error)
+	GetSessionByTokenHash(ctx context.Context, tokenHash string) (*Session, error)
+	TouchSession(ctx context.Context, tokenHash string, lastSeenAt time.Time) error
+	DeleteSession(ctx context.Context, tokenHash string) error
+	DeleteUserSessions(ctx context.Context, userID int64) error
+	DeleteExpiredSessions(ctx context.Context, now time.Time) (int64, error)
 }
 
 // SourceRepository manages configured news feeds and their fetch health/backoff metadata.
@@ -147,6 +162,7 @@ type Repository interface {
 	// UserID returns the tenant user ID bound to this repository handle.
 	UserID() int64
 	UserRepository
+	SessionRepository
 	SourceRepository
 	InterestRepository
 	ArticleRepository

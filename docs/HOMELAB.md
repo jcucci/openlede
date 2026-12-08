@@ -35,6 +35,10 @@ The Portainer stack in [`deploy/portainer/stack.yml`](../deploy/portainer/stack.
 | `OPENLEDE_AI_ENDPOINT` | *(provider default)* | Custom LLM endpoint (e.g. `http://host.docker.internal:11434` for Ollama on the Docker host, or a LAN IP). |
 | `OPENLEDE_AI_MODEL` | *(provider default)* | Model name (e.g. `llama3.2`, `qwen2.5`, `gpt-4o-mini`, `gemini-2.5-flash`, `claude-haiku-4-5`). |
 | `OPENLEDE_AI_API_KEY` | *(empty)* | API key for `openai`, `gemini`, or `anthropic` providers. |
+| `OPENLEDE_AUTH_MODE` | `local` | Authentication mode: `local` (default built-in family accounts with `/setup`), `proxy` (reverse-proxy SSO headers), or `none` (explicit single-user opt-out). |
+| `OPENLEDE_AUTH_SESSION_TTL` | `720h` | Session lifetime for `local` auth mode (default 30 days). |
+| `OPENLEDE_AUTH_TRUSTED_PROXIES` | *(empty)* | Comma-separated proxy CIDRs (e.g. `127.0.0.1/32,172.16.0.0/12`). Required when `OPENLEDE_AUTH_MODE=proxy` (fails closed if unset); also trusts `X-Forwarded-Proto: https` and `X-Forwarded-For` in `local` mode. |
+| `OPENLEDE_AUTH_PROXY_USER_HEADER` | `Remote-User` | Identity header name in `proxy` mode (e.g. set to `Tailscale-User-Login` for Tailscale Serve). |
 
 5. Click **Deploy the stack**.
 6. Wait a few seconds for the initial ingestion pass to complete, then open `http://<docker-host>:8080`.
@@ -45,7 +49,7 @@ The Portainer stack in [`deploy/portainer/stack.yml`](../deploy/portainer/stack.
 - Click **Refresh Edition** in the Web UI header at any time to trigger an immediate ingestion pass in `aggregator` via SQLite coordination.
 - The header status bar displays live state (**Refresh queued**, **Refresh in progress**, or **Next edition** schedule) alongside the last-run summary.
 - The footer colophon displays the last ingestion timestamp, stories built, sources succeeded/failed, and the next scheduled run.
-- `GET /healthz` returns JSON health and run telemetry (`status`, `next_run_at`, `schedule_mode`, `schedule_spec`, `refresh_state`, `last_run`) suitable for Portainer healthchecks and homelab monitors (e.g. Uptime Kuma).
+- `GET /healthz` stays accessible without login for Portainer healthchecks and homelab monitors (e.g. Uptime Kuma), returning `{"status":"ok"}` when auth is active (`local` or `proxy`) or full run telemetry (`status`, `next_run_at`, `schedule_mode`, `schedule_spec`, `refresh_state`, `last_run`) when `auth.mode: none`.
 
 ---
 
@@ -53,7 +57,50 @@ The Portainer stack in [`deploy/portainer/stack.yml`](../deploy/portainer/stack.
 
 - **Direct LAN access (default)**: With `OPENLEDE_BIND=0.0.0.0` and `OPENLEDE_PORT=8080`, OpenLede is reachable from any device on your home network at `http://<docker-host-ip>:8080` (or `http://<hostname>.local:8080` if mDNS is enabled).
 - **Local-only behind a reverse proxy**: If Caddy or Nginx runs directly on the same host, set `OPENLEDE_BIND=127.0.0.1` so port `8080` is not exposed directly on the LAN.
-- **Remote access**: OpenLede is a single-user personal application with no built-in login screen. For access outside your home LAN, prefer a private mesh VPN (Tailscale / WireGuard) or put authentication in front of it at your reverse proxy (e.g. Authelia, Authentik, or HTTP Basic Auth).
+- **Remote access & family accounts**: Built-in authentication (`auth.mode: local`) is enabled by default so every family member gets isolated feeds, interests, and daily briefings with zero external SSO stack. Set `auth.mode: proxy` behind Authelia, Authentik, Caddy, Traefik, or Tailscale, or set `auth.mode: none` (`OPENLEDE_AUTH_MODE=none`) to explicitly opt out on a single-user local/private network.
+
+### Built-In Family Authentication (`auth.mode: local`, Default)
+
+Enabled out of the box without deploying an external SSO stack:
+
+```yaml
+auth:
+  mode: "local"
+  session_ttl: "720h" # 30 days
+  # Set trusted_proxies if fronted by an HTTPS reverse proxy so Secure cookies
+  # and per-IP rate limiting honor X-Forwarded-Proto / X-Forwarded-For:
+  # trusted_proxies: ["127.0.0.1/32", "172.16.0.0/12"]
+```
+
+1. Start OpenLede and open the Web UI — when zero local-password accounts exist, you are guided to `/setup` to create the first family administrator (preserving any existing single-user feeds, interests, and editions).
+2. Sign in and visit **Admin** (`/admin/users`) to add family members, set per-member timezones and roles (`admin` / `member`), reset passwords, or disable accounts.
+3. You can also manage users from the CLI inside a container or on the host:
+   ```bash
+   openlede user list
+   openlede user add -username sam -name "Sam" -timezone "America/New_York"
+   openlede user passwd sam
+   openlede user disable sam
+   ```
+4. Passwords are always hashed with Argon2id (unique 16-byte random salt per hash, bounded concurrent hashing), session tokens are stored strictly as SHA-256 hashes at rest, `POST /login` is rate-limited per IP and username, and `/healthz` stays accessible for Docker/Uptime Kuma healthchecks.
+
+### Trusted Reverse-Proxy SSO (`auth.mode: proxy`)
+
+If you already run Authelia, Authentik, Caddy/Traefik forward auth, or Tailscale Serve, set `auth.mode: proxy` with an explicit CIDR allowlist:
+
+```yaml
+auth:
+  mode: "proxy"
+  trusted_proxies:
+    - "127.0.0.1/32"
+    - "172.16.0.0/12"
+  # Defaults strictly to Remote-User / Remote-Email / Remote-Name (no cross-family fallback).
+  # For Tailscale Serve, explicitly configure:
+  # proxy_headers:
+  #   user: "Tailscale-User-Login"
+  #   name: "Tailscale-User-Name"
+```
+
+OpenLede fails closed at startup if `auth.trusted_proxies` is empty or invalid, and rejects requests from untrusted remote IPs with `403 Forbidden` so spoofed identity headers are never accepted. New users are auto-provisioned as `member` on first visit; pre-create or promote an admin with `openlede user add -username <subject> -role admin -no-password`.
 
 ---
 
