@@ -25,10 +25,10 @@
 {{end}}
 
 {{if .Edition}}
-<div class="edition-bar">
+<div class="edition-bar edition-bar-compact-hide">
   <div>
     <strong>Edition {{.Edition.Date}}</strong>
-    <span class="muted"> · {{.Edition.IntroNote}}</span>
+    <span class="muted"> &middot; {{.Edition.IntroNote}}</span>
   </div>
   {{if .EditionDates}}
   <div class="edition-dates">
@@ -40,7 +40,7 @@
 </div>
 
 {{if .TopicPills}}
-<div class="filter-bar" aria-label="Filter edition">
+<div class="filter-bar edition-bar-compact-hide" aria-label="Filter edition">
   <div class="filter-row">
     <span class="filter-label">Topics</span>
     <div class="pill-group">
@@ -60,59 +60,135 @@
 </div>
 {{end}}
 
-{{if .Groups}}
-  {{range .Groups}}
-  <section class="topic-section">
-    <h2 class="topic-heading">{{.Topic}}</h2>
-    {{range .Stories}}
-    <article class="story-card{{if .ReadAt}} is-read{{end}}">
-      <h3 class="story-title">
-        {{- if .IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
-        {{- if .Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
-        {{- if .ReadAt}}<span class="pill read-badge">Read</span> {{end -}}
-        <a href="/stories/{{.ID}}">{{.Title}}</a>
-      </h3>
-      <p class="story-brief">{{.BriefSummary}}</p>
-      <div class="story-meta">
-        <a href="/stories/{{.ID}}"><strong>Detailed summary &amp; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>
-        {{range .Articles}}
-          <span>·</span>
-          <a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.SourceName}}</a>
-          {{if .AllowCopy}}
-            <span class="pill open-copy">Open copy{{if .License}} ({{.License}}){{end}}</span>
+<div class="edition-workspace{{if not .Groups}} is-empty{{end}}" data-edition-workspace>
+  <div class="edition-queue-col">
+    <section class="queue-filter-card" aria-label="Edition filters">
+      <div class="queue-filter-controls">
+        <div class="queue-filter-field">
+          <label class="queue-filter-label" for="queue-edition-select">Edition</label>
+          {{if gt (len .EditionDates) 1}}
+          <select id="queue-edition-select" class="queue-select" data-edition-select hidden>
+            {{range .EditionDates}}
+              <option value="{{.URL}}"{{if .Active}} selected{{end}}>{{.Date}}</option>
+            {{end}}
+          </select>
+          <noscript>
+            <div class="edition-dates queue-dates-noscript">
+              {{range .EditionDates}}
+                <a class="pill{{if .Active}} active{{end}}" href="{{.URL}}">{{.Date}}</a>
+              {{end}}
+            </div>
+          </noscript>
+          {{else}}
+          <div class="queue-edition-static">{{.Edition.Date}}</div>
           {{end}}
+        </div>
+        {{if .TopicPills}}
+        <form class="queue-filter-field queue-topic-form" method="get" action="{{.BasePath}}" data-topic-form>
+          {{if .SelectedFilter}}<input type="hidden" name="filter" value="{{.SelectedFilter}}">{{end}}
+          <label class="queue-filter-label" for="queue-topic-select">Topic</label>
+          <div class="queue-topic-row">
+            <select id="queue-topic-select" class="queue-select" name="topic" data-topic-select>
+              {{range .TopicPills}}
+                <option value="{{.Path}}"{{if .Active}} selected{{end}}>{{if eq .Path ""}}All Topics{{else}}{{.Label}}{{end}} ({{.Count}})</option>
+              {{end}}
+            </select>
+            <button class="btn btn-sm queue-topic-submit" type="submit" data-topic-submit>Go</button>
+          </div>
+        </form>
         {{end}}
-        <span class="story-actions">
-          <form class="inline-form" method="post" action="/stories/{{.ID}}/read">
-            <input type="hidden" name="read" value="{{if .ReadAt}}0{{else}}1{{end}}">
-            <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
-            <button class="btn btn-sm" type="submit">{{if .ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
-          </form>
-          <form class="inline-form" method="post" action="/stories/{{.ID}}/save">
-            <input type="hidden" name="saved" value="{{if .Saved}}0{{else}}1{{end}}">
-            <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
-            <button class="btn btn-sm{{if .Saved}} btn-saved{{end}}" type="submit">{{if .Saved}}Unsave{{else}}Save{{end}}</button>
-          </form>
-        </span>
       </div>
-    </article>
+      {{if .Edition.IntroNote}}
+      <p class="queue-filter-note">{{.Edition.IntroNote}}</p>
+      {{end}}
+      {{if .TopicPills}}
+      <div class="queue-status-row">
+        <div class="pill-group" role="group" aria-label="Story status filter">
+          <a class="pill{{if eq .SelectedFilter ""}} active{{end}}" href="{{.AllFilterURL}}">All <span class="pill-count">{{.TopicMatchCount}}</span></a>
+          <a class="pill{{if eq .SelectedFilter "unread"}} active{{end}}" href="{{.UnreadFilterURL}}">Unread <span class="pill-count">{{.UnreadCount}}</span></a>
+          <a class="pill{{if eq .SelectedFilter "saved"}} active{{end}}" href="{{.SavedFilterURL}}">Saved <span class="pill-count">{{.SavedCount}}</span></a>
+        </div>
+      </div>
+      {{end}}
+    </section>
+
+    {{if .Groups}}
+    <div class="edition-queue-list" data-story-queue>
+      {{range .Groups}}
+      <section class="topic-section">
+        <h2 class="topic-heading">{{.Topic}}</h2>
+        {{range .Stories}}
+        <article class="story-card{{if .ReadAt}} is-read{{end}}{{if .Active}} is-active{{end}}"
+          data-story-card
+          data-story-id="{{.ID}}"
+          data-select-url="{{.SelectURL}}"
+          data-pane-url="{{.PaneURL}}"
+          data-canonical-url="/stories/{{.ID}}">
+          <h3 class="story-title">
+            {{- if .IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
+            {{- if .Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
+            {{- if .ReadAt}}<span class="pill read-badge">Read</span> {{end -}}
+            <a class="story-card-link" href="/stories/{{.ID}}" data-story-select="{{.ID}}"{{if .Active}} aria-current="true"{{end}}>{{.Title}}</a>
+          </h3>
+          <p class="story-brief">{{.BriefSummary}}</p>
+          <div class="story-queue-meta">
+            <span class="story-queue-sources">
+              {{- if .Articles}}{{(index .Articles 0).SourceName}} &middot; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}}{{else}}0 sources{{end -}}
+            </span>
+            {{if .ReadAt}}<span class="story-read-indicator">&#10003; Read</span>{{end}}
+          </div>
+          <div class="story-meta">
+            <a href="/stories/{{.ID}}"><strong>Detailed summary &amp; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>
+            {{range .Articles}}
+              <span>&middot;</span>
+              <a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.SourceName}}</a>
+              {{if .AllowCopy}}
+                <span class="pill open-copy">Open copy{{if .License}} ({{.License}}){{end}}</span>
+              {{end}}
+            {{end}}
+            <span class="story-actions">
+              <form class="inline-form" method="post" action="/stories/{{.ID}}/read">
+                <input type="hidden" name="read" value="{{if .ReadAt}}0{{else}}1{{end}}">
+                <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+                <button class="btn btn-sm" type="submit">{{if .ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
+              </form>
+              <form class="inline-form" method="post" action="/stories/{{.ID}}/save">
+                <input type="hidden" name="saved" value="{{if .Saved}}0{{else}}1{{end}}">
+                <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+                <button class="btn btn-sm{{if .Saved}} btn-saved{{end}}" type="submit">{{if .Saved}}Unsave{{else}}Save{{end}}</button>
+              </form>
+            </span>
+          </div>
+        </article>
+        {{end}}
+      </section>
+      {{end}}
+    </div>
+    <div class="queue-shortcuts-hint" data-shortcuts-hint hidden>
+      <kbd>j</kbd>/<kbd>k</kbd> next &middot; <kbd>m</kbd> mark read &middot; <kbd>s</kbd> save &middot; <kbd>r</kbd> reader
+    </div>
+    {{else if or .SelectedTopic .SelectedFilter}}
+      <div class="empty">
+        <p>
+          No{{if eq .SelectedFilter "unread"}} unread{{else if eq .SelectedFilter "saved"}} saved{{end}} stories
+          {{if .SelectedTopic}}in <strong>{{.SelectedTopic}}</strong> {{end}}for {{.Edition.Date}}.
+        </p>
+        <p><a class="btn" href="{{.ClearFilterURL}}">Show all stories</a></p>
+      </div>
+    {{else}}
+      <div class="empty">
+        <p>No stories matched your interests for {{.Edition.Date}}.</p>
+        <p>Try adding more <a href="/sources">sources</a> or broadening your <a href="/interests">interests</a>.</p>
+      </div>
     {{end}}
-  </section>
+  </div>
+
+  {{if .SelectedPane}}
+  <aside class="reading-pane" id="reading-pane" aria-label="Selected story reading pane" data-reading-pane>
+    {{template "reading_pane" .SelectedPane}}
+  </aside>
   {{end}}
-{{else if or .SelectedTopic .SelectedFilter}}
-  <div class="empty">
-    <p>
-      No{{if eq .SelectedFilter "unread"}} unread{{else if eq .SelectedFilter "saved"}} saved{{end}} stories
-      {{if .SelectedTopic}}in <strong>{{.SelectedTopic}}</strong> {{end}}for {{.Edition.Date}}.
-    </p>
-    <p><a class="btn" href="{{.ClearFilterURL}}">Show all stories</a></p>
-  </div>
-{{else}}
-  <div class="empty">
-    <p>No stories matched your interests for {{.Edition.Date}}.</p>
-    <p>Try adding more <a href="/sources">sources</a> or broadening your <a href="/interests">interests</a>.</p>
-  </div>
-{{end}}
+</div>
 
 {{else}}
 <div class="empty">
@@ -122,3 +198,92 @@
 {{end}}
 
 {{template "footer" .}}
+
+{{define "reading_pane"}}
+{{if .}}
+<div class="reading-pane-inner" data-reading-pane-story="{{.Story.ID}}">
+  <div class="reading-pane-eyebrow">
+    <a class="topic-link" href="{{.TopicURL}}">{{.Topic}}</a>
+    <span class="reading-pane-counter">Story {{.Index}} of {{.Total}}</span>
+  </div>
+
+  <h2 class="story-title reading-pane-title">
+    {{- if .Story.IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
+    {{- if .Story.Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
+    {{- if .Story.ReadAt}}<span class="pill read-badge">Read</span> {{end -}}
+    <a href="{{.StoryURL}}">{{.Story.Title}}</a>
+  </h2>
+
+  <div class="story-detail-bar reading-pane-bar">
+    <p class="story-detail-meta">
+      Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} &middot; Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} &middot; Summarized via <code>{{.Story.Provider}}</code>{{if .Cost.Label}} &middot; <span class="story-cost"{{if .Cost.Tooltip}} title="{{.Cost.Tooltip}}"{{end}}>{{.Cost.Label}}</span>{{end}} &middot; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}}{{if .Story.ReadAt}} &middot; Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}
+    </p>
+    <div class="story-actions">
+      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read" data-pane-action-form data-pane-action="read">
+        <input type="hidden" name="read" value="{{if .Story.ReadAt}}0{{else}}1{{end}}">
+        <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+        <button class="btn btn-sm" type="submit">{{if .Story.ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
+      </form>
+      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/save" data-pane-action-form data-pane-action="save">
+        <input type="hidden" name="saved" value="{{if .Story.Saved}}0{{else}}1{{end}}">
+        <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+        <button class="btn btn-sm{{if .Story.Saved}} btn-saved{{end}}" type="submit">{{if .Story.Saved}}Unsave{{else}}Save{{end}}</button>
+      </form>
+      {{if .PrimaryReaderURL}}
+      <a class="btn btn-sm btn-primary" href="{{.PrimaryReaderURL}}" data-pane-reader-link>Reader View</a>
+      {{else}}
+      <a class="btn btn-sm btn-primary" href="{{.StoryURL}}" data-pane-reader-link>Open Story</a>
+      {{end}}
+    </div>
+  </div>
+
+  <div class="detail-body reading-pane-body">
+    {{range .Paragraphs}}
+      <p>{{.}}</p>
+    {{end}}
+  </div>
+
+  <section class="reading-pane-sources" aria-label="Non-paywalled sources">
+    <div class="reading-pane-sources-header">
+      <h3 class="topic-heading">Non-Paywalled Sources ({{len .Articles}})</h3>
+      <a class="reading-pane-full-link" href="{{.StoryURL}}">Full story page &rarr;</a>
+    </div>
+    <ul class="source-list">
+      {{range .Articles}}
+      <li class="source-item{{if or .IsPaywalled .DomainBlocked}} is-paywalled{{end}}">
+        <div class="source-item-header">
+          <div class="source-item-title">
+            <strong>{{if .OutboundURL}}<a href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a>{{else}}{{.Title}}{{end}}</strong>
+            {{if .IsPaywalled}}<span class="pill paywalled-badge">Paywalled</span>{{else if .DomainBlocked}}<span class="pill paywalled-badge">Domain blocked</span>{{end}}
+            {{if .AllowCopy}}<span class="pill open-copy">Open copy{{if .License}} ({{.License}}){{end}}</span>{{end}}
+          </div>
+          <div class="source-item-actions">
+            {{if .ReaderURL}}
+            <a class="btn btn-sm" href="{{.ReaderURL}}">Reader View</a>
+            {{end}}
+            {{if .OutboundURL}}
+            <a class="btn btn-sm" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open &nearr;</a>
+            {{end}}
+          </div>
+        </div>
+        <div class="source-item-meta">
+          {{.SourceName}}{{if .Domain}} &middot; <code>{{.Domain}}</code>{{end}}{{if .Author}} &middot; {{.Author}}{{end}} &middot; {{.PublishedAt.Format "2006-01-02 15:04 UTC"}}
+          {{if .License}} &middot; License: <code>{{.License}}</code>{{end}}
+        </div>
+        {{if and .AllowCopy .FullText}}
+        <details class="source-copy-details">
+          <summary>Read cached open-licensed copy ({{if .License}}{{.License}}{{else}}Permitted source{{end}})</summary>
+          <div class="copy-box">{{.FullText}}</div>
+        </details>
+        {{end}}
+      </li>
+      {{end}}
+    </ul>
+  </section>
+</div>
+{{else}}
+<div class="empty">
+  <p>Select a story from the queue to read its summary and sources.</p>
+</div>
+{{end}}
+{{end}}

@@ -62,6 +62,7 @@ func (s *Server) renderAdminUsers(w http.ResponseWriter, r *http.Request, status
 		return
 	}
 	bv, loc := s.buildBaseViewWithLoc(r, "Family Accounts", "admin", "/admin/users", flash)
+	bv.LayoutClass = "wrap-wide"
 
 	rows := make([]adminUserRow, 0, len(users))
 	enabledCount := 0

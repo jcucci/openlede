@@ -578,6 +578,7 @@ func (s *Server) renderInterestLibrary(
 	}
 
 	base := s.buildBaseView(r, pageTitle, activeNav, returnTo, "")
+	base.LayoutClass = "wrap-wide"
 	base.PageScript = onboardingPageScriptPath
 
 	data := onboardingPageData{

@@ -382,6 +382,7 @@ func (s *Server) renderOnboardingSources(w http.ResponseWriter, r *http.Request,
 	}
 
 	base := s.buildBaseView(r, "Welcome — Choose News Sources", "", "/onboarding/sources", flash)
+	base.LayoutClass = "wrap-wide"
 	base.PageScript = sourcesPageScriptPath
 
 	data := onboardingSourcesPageData{

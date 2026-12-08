@@ -2197,11 +2197,20 @@ func TestWebThemePreferenceSwitcher(t *testing.T) {
 	if !strings.Contains(body, `class="theme-btn active" type="submit" name="theme" value="system" aria-pressed="true"`) {
 		t.Errorf("expected System button active by default")
 	}
-	if strings.Contains(body, "<script") {
-		t.Errorf("theme switcher must not emit inline or external <script> tags")
+	if strings.Contains(body, "<script>") || strings.Contains(body, "onclick=") {
+		t.Errorf("GET / must not emit inline <script> tags or inline event handlers")
 	}
 	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
 		t.Errorf("expected strict CSP default-src 'self', got %q", csp)
+	}
+	// Verify the theme switcher itself requires zero JS by checking a script-free page (/interests).
+	noScriptRec := httptest.NewRecorder()
+	h.ServeHTTP(noScriptRec, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	if noScriptRec.Code != http.StatusOK {
+		t.Fatalf("GET /interests returned %d", noScriptRec.Code)
+	}
+	if strings.Contains(noScriptRec.Body.String(), "<script") {
+		t.Errorf("theme switcher on /interests must not emit inline or external <script> tags")
 	}
 
 	// 2. Invalid or tampered cookie values safely fall back to data-theme="system".
@@ -3111,5 +3120,295 @@ func TestWebInterestsMaxStoriesAddEditAndPill(t *testing.T) {
 	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/interests", nil))
 	if strings.Contains(getRec.Body.String(), "/day<") {
 		t.Errorf("expected no Max N/day pill after clearing Finance cap")
+	}
+}
+
+func TestWebResponsiveLayoutClassesAndCSSRules(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, store.Source{Name: "Open Wire", URL: "https://openwire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)
+	artID, err := st.UpsertArticle(ctx, store.Article{
+		SourceID: srcID, CanonicalURL: "https://openwire.example/a1", OriginalURL: "https://openwire.example/a1",
+		Title: "Responsive Desktop Launch", PublishedAt: now, PaywallStatus: "free", ContentHash: "h:resp1", RelevanceScore: 4.5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date: "2026-12-08", GeneratedAt: now, StoryCount: 1, ArticleCount: 1, IntroNote: "1 story · 1 source",
+		Stories: []store.Story{{
+			PrimaryTopic:    "Technology",
+			Title:           "Responsive Desktop Launch",
+			BriefSummary:    "Progressive desktop layout lands.",
+			DetailedSummary: "Paragraph one of the detailed summary.\n\nParagraph two of the detailed summary.",
+			Score:           5.0,
+			Provider:        "extractive",
+			Articles:        []store.Article{{ID: artID, CanonicalURL: "https://openwire.example/a1"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ed, err := st.GetEdition(ctx, "2026-12-08")
+	if err != nil || ed == nil || len(ed.Stories) != 1 {
+		t.Fatalf("GetEdition failed: %+v err=%v", ed, err)
+	}
+	storyID := ed.Stories[0].ID
+
+	srv, err := NewServer("OpenLede", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Verify container layout classes across edition, management, and reading views.
+	cases := []struct {
+		path      string
+		wantClass string
+	}{
+		{"/", `<div class="wrap wrap-edition">`},
+		{"/editions/2026-12-08", `<div class="wrap wrap-edition">`},
+		{"/sources", `<div class="wrap wrap-wide">`},
+		{"/interests", `<div class="wrap wrap-wide">`},
+		{"/search", `<div class="wrap wrap-wide">`},
+		{"/usage", `<div class="wrap wrap-wide">`},
+		{"/onboarding", `<div class="wrap wrap-wide">`},
+		{"/onboarding/sources", `<div class="wrap wrap-wide">`},
+		{fmt.Sprintf("/stories/%d", storyID), `<div class="wrap wrap-reading">`},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d", tc.path, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), tc.wantClass) {
+			t.Errorf("GET %s missing layout container %s", tc.path, tc.wantClass)
+		}
+	}
+
+	// 2. Verify style.css defines progressive responsive breakpoints, split master-detail grid,
+	//    and reading measure constraints using semantic tokens.
+	cssRec := httptest.NewRecorder()
+	h.ServeHTTP(cssRec, httptest.NewRequest(http.MethodGet, "/static/style.css", nil))
+	if cssRec.Code != http.StatusOK {
+		t.Fatalf("GET /static/style.css returned %d", cssRec.Code)
+	}
+	css := cssRec.Body.String()
+	for _, want := range []string{
+		"@media (min-width: 1024px)",
+		".wrap.wrap-wide",
+		"max-width: 1120px;",
+		"@media (min-width: 1080px)",
+		".wrap.wrap-edition",
+		"max-width: 1340px;",
+		"grid-template-columns: 420px minmax(0, 1fr);",
+		"gap: 24px;",
+		".queue-filter-card",
+		".reading-pane",
+		".reading-pane-body",
+		"max-width: 680px;",
+		".detail-body {\n  max-width: 68ch;",
+		".reader-body {\n  max-width: 66ch;",
+		"@media (min-width: 1360px)",
+		"max-width: 1240px;",
+		"@media (max-width: 640px)",
+		"background: var(--accent-soft);",
+		"border-left: 3px solid var(--accent);",
+		"background: var(--surface-subtle);",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("style.css missing expected responsive rule %q", want)
+		}
+	}
+}
+
+func TestWebDesktopEditionSplitMasterDetailAndPaneEndpoint(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcFree, err := st.AddSource(ctx, store.Source{Name: "Open Desk", URL: "https://opendesk.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcPaid, err := st.AddSource(ctx, store.Source{Name: "Paid Wire", URL: "https://paidwire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	day := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	insertArt := func(srcID int64, u, title, status string) store.Article {
+		t.Helper()
+		id, err := st.UpsertArticle(ctx, store.Article{
+			SourceID: srcID, CanonicalURL: u, OriginalURL: u, Title: title,
+			PublishedAt: day, PaywallStatus: status, ContentHash: "h:" + u, RelevanceScore: 4.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.Article{ID: id, CanonicalURL: u}
+	}
+
+	art1 := insertArt(srcFree, "https://opendesk.example/story-1", "Grid Storage Reaches Scale", "free")
+	art2Free := insertArt(srcFree, "https://opendesk.example/story-2", "Open Kernel Release Notes", "free")
+	art2Paid := insertArt(srcPaid, "https://paidwire.example/story-2-paid", "Subscriber Kernel Column", "paywalled")
+
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date: "2026-12-08", GeneratedAt: day, StoryCount: 2, ArticleCount: 3, IntroNote: "2 stories · 3 sources",
+		Stories: []store.Story{
+			{
+				PrimaryTopic:    "Energy",
+				Title:           "Grid Storage Reaches Scale",
+				BriefSummary:    "Utility battery deployments hit record highs.",
+				DetailedSummary: "First paragraph on utility batteries.\n\nSecond paragraph on grid stability.",
+				Score:           6.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{art1},
+			},
+			{
+				PrimaryTopic:    "Technology > Linux",
+				Title:           "Open Kernel Release Notes",
+				BriefSummary:    "New kernel brings scheduler and filesystem improvements.",
+				DetailedSummary: "Detailed kernel paragraph with <script>alert(1)</script> literal text.\n\nSecond kernel paragraph.",
+				Score:           4.5,
+				Provider:        "extractive",
+				Articles:        []store.Article{art2Free, art2Paid},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-08")
+	if err != nil || ed == nil || len(ed.Stories) != 2 {
+		t.Fatalf("GetEdition failed: %+v err=%v", ed, err)
+	}
+	story1ID := ed.Stories[0].ID
+	story2ID := ed.Stories[1].ID
+
+	// Mark story 2 as read so we verify both unread and read queue card states.
+	if _, err := st.SetStoryRead(ctx, story2ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Default GET / renders split workspace, external progressive JS under strict CSP,
+	//    Story 1 of 2 active in the live reading pane, canonical /stories/{id} links, and read indicator on story 2.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", rec.Code)
+	}
+	body := rec.Body.String()
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || strings.Contains(csp, "script-src") {
+		t.Errorf("expected strict default-src 'self' CSP without relaxed script-src, got %q", csp)
+	}
+	for _, want := range []string{
+		`<script src="/static/edition.js" defer></script>`,
+		`data-edition-workspace`,
+		`class="queue-filter-card"`,
+		`data-topic-select`,
+		`data-reading-pane`,
+		`Story 1 of 2`,
+		`First paragraph on utility batteries.`,
+		`Second paragraph on grid stability.`,
+		fmt.Sprintf(`href="/stories/%d"`, story1ID),
+		fmt.Sprintf(`href="/stories/%d"`, story2ID),
+		fmt.Sprintf(`href="/stories/%d/reader/%d"`, story1ID, art1.ID),
+		`Non-Paywalled Sources (1)`,
+		`story-card is-read`,
+		`&#10003; Read`,
+		`data-shortcuts-hint`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<script>") || strings.Contains(body, "onclick=") {
+		t.Error("GET / must not contain inline scripts or inline event handlers")
+	}
+
+	// Verify /static/edition.js is served cleanly.
+	jsRec := httptest.NewRecorder()
+	h.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/static/edition.js", nil))
+	if jsRec.Code != http.StatusOK || !strings.Contains(jsRec.Body.String(), "data-edition-workspace") {
+		t.Fatalf("GET /static/edition.js failed: code=%d", jsRec.Code)
+	}
+
+	// 2. Selecting story 2 via ?story={id} renders Story 2 of 2 in the reading pane,
+	//    escapes HTML safely, preserves story param in pane return_to, and omits Reader View for paywalled article.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/?story=%d", story2ID), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /?story=%d returned %d", story2ID, rec.Code)
+	}
+	body = rec.Body.String()
+	for _, want := range []string{
+		`Story 2 of 2`,
+		`&lt;script&gt;alert(1)&lt;/script&gt;`,
+		`Second kernel paragraph.`,
+		fmt.Sprintf(`value="/?story=%d"`, story2ID),
+		fmt.Sprintf(`href="/stories/%d/reader/%d"`, story2ID, art2Free.ID),
+		`Non-Paywalled Sources (2)`,
+		`Paywalled</span>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /?story=%d missing %q", story2ID, want)
+		}
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Error("unescaped script tag appeared in reading pane")
+	}
+	if strings.Contains(body, fmt.Sprintf(`/stories/%d/reader/%d`, story2ID, art2Paid.ID)) {
+		t.Error("paywalled source must not emit Reader View link in reading pane")
+	}
+
+	// 3. Partial fragment endpoint (?story={id}&pane=1) returns only the reading pane HTML with Cache-Control: no-store.
+	paneRec := httptest.NewRecorder()
+	h.ServeHTTP(paneRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/?story=%d&pane=1", story2ID), nil))
+	if paneRec.Code != http.StatusOK {
+		t.Fatalf("GET /?story=%d&pane=1 returned %d", story2ID, paneRec.Code)
+	}
+	if got := paneRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("pane endpoint Cache-Control = %q, want no-store", got)
+	}
+	paneBody := paneRec.Body.String()
+	if strings.Contains(paneBody, "<!doctype html>") || strings.Contains(paneBody, `<header class="masthead">`) {
+		t.Error("pane fragment must not include full document chrome")
+	}
+	if !strings.Contains(paneBody, `Story 2 of 2`) || !strings.Contains(paneBody, `Second kernel paragraph.`) {
+		t.Errorf("pane fragment missing expected story 2 content: %s", paneBody)
+	}
+
+	// 4. Requesting a filtered-out story ID under ?filter=unread must NOT leak the read story into the reading pane.
+	unreadRec := httptest.NewRecorder()
+	h.ServeHTTP(unreadRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/?filter=unread&story=%d", story2ID), nil))
+	if unreadRec.Code != http.StatusOK {
+		t.Fatalf("GET /?filter=unread&story=%d returned %d", story2ID, unreadRec.Code)
+	}
+	unreadBody := unreadRec.Body.String()
+	if strings.Contains(unreadBody, "Open Kernel Release Notes") || strings.Contains(unreadBody, "Second kernel paragraph.") {
+		t.Error("filtered-out read story must not render in reading pane under ?filter=unread")
+	}
+	if !strings.Contains(unreadBody, "Story 1 of 1") || !strings.Contains(unreadBody, "Grid Storage Reaches Scale") {
+		t.Error("expected ?filter=unread with filtered-out story param to fall back to first visible unread story")
 	}
 }
