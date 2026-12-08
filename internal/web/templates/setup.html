@@ -1,0 +1,45 @@
+{{template "header" .}}
+
+<section class="card auth-card">
+  <h1 class="auth-heading">Create Family Admin Account</h1>
+  <p class="form-intro">
+    Welcome to {{.SiteTitle}}. Create the first administrator account to finish setting up built-in family authentication. Any existing local feeds, interests, and editions will belong to this account.
+  </p>
+
+  {{if .Error}}
+  <div class="auth-error" role="alert">{{.Error}}</div>
+  {{end}}
+
+  <form method="post" action="/setup" class="auth-form">
+    <div class="auth-field">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" value="{{.Username}}" placeholder="e.g. alex" autocomplete="username" autofocus required>
+      <span class="form-hint">Lowercase letters, numbers, and <code>. _ - @</code>.</span>
+    </div>
+    <div class="auth-field">
+      <label for="display_name">Display Name</label>
+      <input id="display_name" name="display_name" type="text" value="{{.DisplayName}}" placeholder="e.g. Alex">
+    </div>
+    <div class="auth-field">
+      <label for="email">Email (optional)</label>
+      <input id="email" name="email" type="email" value="{{.Email}}" placeholder="alex@home.arpa">
+    </div>
+    <div class="auth-field">
+      <label for="timezone">Timezone (optional IANA name)</label>
+      <input id="timezone" name="timezone" type="text" value="{{.Timezone}}" placeholder="e.g. America/New_York (blank inherits server TZ)">
+    </div>
+    <div class="auth-field">
+      <label for="password">Password (minimum {{.MinPWLen}} characters)</label>
+      <input id="password" name="password" type="password" minlength="{{.MinPWLen}}" autocomplete="new-password" required>
+    </div>
+    <div class="auth-field">
+      <label for="password_confirm">Confirm Password</label>
+      <input id="password_confirm" name="password_confirm" type="password" minlength="{{.MinPWLen}}" autocomplete="new-password" required>
+    </div>
+    <p class="form-actions">
+      <button class="btn btn-primary" type="submit">Create Admin Account</button>
+    </p>
+  </form>
+</section>
+
+{{template "footer" .}}

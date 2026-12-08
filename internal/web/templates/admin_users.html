@@ -1,0 +1,119 @@
+{{template "header" .}}
+
+{{if .Flash}}
+<div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
+{{end}}
+{{if .Error}}
+<div class="auth-error" role="alert">{{.Error}}</div>
+{{end}}
+
+<section class="card">
+  <h2 class="topic-heading">Add Family Member</h2>
+  <p class="form-intro">
+    Each family member gets their own isolated sources, interest tree, saved stories, and daily editions.
+  </p>
+  <form method="post" action="/admin/users">
+    <div class="form-grid">
+      <div>
+        <label for="new-username">Username</label>
+        <input id="new-username" name="username" type="text" placeholder="e.g. sam" required>
+      </div>
+      <div>
+        <label for="new-display-name">Display Name</label>
+        <input id="new-display-name" name="display_name" type="text" placeholder="e.g. Sam">
+      </div>
+      <div>
+        <label for="new-email">Email (optional)</label>
+        <input id="new-email" name="email" type="email" placeholder="sam@home.arpa">
+      </div>
+      <div>
+        <label for="new-timezone">Timezone (optional)</label>
+        <input id="new-timezone" name="timezone" type="text" placeholder="e.g. America/New_York">
+      </div>
+      <div>
+        <label for="new-role">Role</label>
+        <select id="new-role" name="role">
+          <option value="member" selected>Member</option>
+          <option value="admin">Admin</option>
+        </select>
+      </div>
+      <div>
+        <label for="new-password">Password{{if .LocalAuth}} (min {{.MinPWLen}} chars){{else}} (optional in proxy mode){{end}}</label>
+        <input id="new-password" name="password" type="password" autocomplete="new-password"{{if .LocalAuth}} minlength="{{.MinPWLen}}" required{{end}}>
+      </div>
+    </div>
+    <p class="form-actions">
+      <button class="btn btn-primary" type="submit">Create Account</button>
+    </p>
+  </form>
+</section>
+
+<section class="card">
+  <h2 class="topic-heading">Family Accounts ({{len .Users}})</h2>
+  <p class="form-intro muted">
+    {{.EnabledCount}} enabled &middot; {{.AdminCount}} enabled admin{{if ne .AdminCount 1}}s{{end}}. Disabling or demoting the last enabled admin is prevented automatically.
+  </p>
+
+  <div class="admin-users-list">
+    {{range .Users}}
+    <article class="admin-user-card{{if not .Enabled}} is-paused{{end}}">
+      <div class="admin-user-header">
+        <div>
+          <strong>{{.DisplayName}}</strong>
+          <code>{{.ExternalSubject}}</code>
+          <span class="pill{{if eq .Role "admin"}} open-copy{{else}} read-badge{{end}}">{{.Role}}</span>
+          {{if not .Enabled}}<span class="pill health-failing">Disabled</span>{{end}}
+          {{if .IsCurrentUser}}<span class="pill">You</span>{{end}}
+          {{if .HasPassword}}<span class="pill read-badge">Password set</span>{{else}}<span class="pill read-badge">No password</span>{{end}}
+        </div>
+        <div class="muted admin-user-meta">
+          {{if .CreatedAtStr}}Created {{.CreatedAtStr}}{{end}}
+          {{if .LastSeenStr}} &middot; Last seen {{.LastSeenStr}}{{end}}
+        </div>
+      </div>
+
+      <form method="post" action="/admin/users/{{.ID}}/update" class="admin-user-edit-form">
+        <div class="form-grid">
+          <div>
+            <label for="name-{{.ID}}">Display Name</label>
+            <input id="name-{{.ID}}" name="display_name" type="text" value="{{.DisplayName}}" required>
+          </div>
+          <div>
+            <label for="email-{{.ID}}">Email</label>
+            <input id="email-{{.ID}}" name="email" type="email" value="{{.Email}}">
+          </div>
+          <div>
+            <label for="tz-{{.ID}}">Timezone</label>
+            <input id="tz-{{.ID}}" name="timezone" type="text" value="{{.Timezone}}" placeholder="Server default">
+          </div>
+          <div>
+            <label for="role-{{.ID}}">Role</label>
+            <select id="role-{{.ID}}" name="role">
+              <option value="member"{{if eq .Role "member"}} selected{{end}}>Member</option>
+              <option value="admin"{{if eq .Role "admin"}} selected{{end}}>Admin</option>
+            </select>
+          </div>
+        </div>
+        <div class="admin-user-actions">
+          <button class="btn btn-sm btn-primary" type="submit">Save Profile</button>
+        </div>
+      </form>
+
+      <div class="admin-user-secondary">
+        <form method="post" action="/admin/users/{{.ID}}/password" class="admin-password-form">
+          <label for="pw-{{.ID}}" class="sr-only">New password for {{.ExternalSubject}}</label>
+          <input id="pw-{{.ID}}" name="password" type="password" minlength="{{$.MinPWLen}}" placeholder="New password (min {{$.MinPWLen}} chars)" autocomplete="new-password" required>
+          <button class="btn btn-sm" type="submit">Reset Password</button>
+        </form>
+
+        <form method="post" action="/admin/users/{{.ID}}/toggle" class="inline-form">
+          <input type="hidden" name="enabled" value="{{if .Enabled}}0{{else}}1{{end}}">
+          <button class="btn btn-sm{{if .Enabled}} btn-danger{{end}}" type="submit">{{if .Enabled}}Disable Account{{else}}Enable Account{{end}}</button>
+        </form>
+      </div>
+    </article>
+    {{end}}
+  </div>
+</section>
+
+{{template "footer" .}}

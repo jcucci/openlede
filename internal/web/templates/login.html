@@ -1,0 +1,30 @@
+{{template "header" .}}
+
+<section class="card auth-card">
+  <h1 class="auth-heading">Sign in to {{.SiteTitle}}</h1>
+  <p class="form-intro">Enter your family account username and password to view your personal daily edition.</p>
+
+  {{if .Flash}}
+  <div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
+  {{end}}
+  {{if .Error}}
+  <div class="auth-error" role="alert">{{.Error}}</div>
+  {{end}}
+
+  <form method="post" action="/login" class="auth-form">
+    {{if .Next}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
+    <div class="auth-field">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" autofocus required>
+    </div>
+    <div class="auth-field">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+    </div>
+    <p class="form-actions">
+      <button class="btn btn-primary" type="submit">Sign In</button>
+    </p>
+  </form>
+</section>
+
+{{template "footer" .}}

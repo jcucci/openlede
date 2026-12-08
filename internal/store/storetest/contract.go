@@ -925,4 +925,214 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 			t.Fatalf("A SeedFromConfig leaked into B's sources: (%+v, %v)", sourcesB, err)
 		}
 	})
+
+	t.Run("auth_credentials_bootstrap_and_last_admin", func(t *testing.T) {
+		repo := newRepo(t)
+
+		// Initially zero password users exist (sentinel local user has empty password_hash).
+		pwCount, err := repo.CountPasswordUsers(ctx)
+		if err != nil || pwCount != 0 {
+			t.Fatalf("expected 0 password users initially, got (%d, %v)", pwCount, err)
+		}
+		localU, err := repo.GetUser(ctx, store.DefaultUserID)
+		if err != nil || localU == nil || localU.HasPassword {
+			t.Fatalf("expected sentinel user without password, got (%+v, %v)", localU, err)
+		}
+
+		// Cannot disable or demote the last enabled admin.
+		if _, err := repo.SetUserEnabled(ctx, store.DefaultUserID, false); !errors.Is(err, store.ErrLastAdmin) {
+			t.Fatalf("expected ErrLastAdmin disabling sole admin, got %v", err)
+		}
+		if err := repo.UpdateUser(ctx, store.User{
+			ID:          store.DefaultUserID,
+			DisplayName: "Local Reader",
+			Role:        store.UserRoleMember,
+			Enabled:     true,
+		}); !errors.Is(err, store.ErrLastAdmin) {
+			t.Fatalf("expected ErrLastAdmin demoting sole admin, got %v", err)
+		}
+
+		// Seed a source under DefaultUserID before bootstrap to verify single-user data is preserved.
+		srcID, err := repo.AddSource(ctx, store.Source{
+			Name:    "Pre-Auth Feed",
+			URL:     "https://preauth.example/rss.xml",
+			Enabled: true,
+		})
+		if err != nil || srcID <= 0 {
+			t.Fatalf("AddSource before bootstrap: id=%d err=%v", srcID, err)
+		}
+
+		// First-run BootstrapLocalAdmin upgrades sentinel user 1 in place.
+		const fakePHC1 = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdDEyMzQ1Njc4OTA$aGFzaDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNA"
+		adminID, err := repo.BootstrapLocalAdmin(ctx, store.User{
+			ExternalSubject: "alice",
+			DisplayName:     "Alice Admin",
+			Email:           "alice@family.example",
+			Timezone:        "America/New_York",
+		}, fakePHC1)
+		if err != nil || adminID != store.DefaultUserID {
+			t.Fatalf("BootstrapLocalAdmin: id=%d err=%v (want id=%d)", adminID, err, store.DefaultUserID)
+		}
+
+		// Existing data on user 1 belongs to alice seamlessly.
+		aliceSources, err := repo.ForUser(adminID).ListSources(ctx, false)
+		if err != nil || len(aliceSources) != 1 || aliceSources[0].ID != srcID {
+			t.Fatalf("expected pre-auth source preserved for bootstrapped admin, got (%+v, %v)", aliceSources, err)
+		}
+
+		// Second bootstrap must fail closed with ErrSetupAlreadyComplete.
+		if _, err := repo.BootstrapLocalAdmin(ctx, store.User{
+			ExternalSubject: "mallory",
+			DisplayName:     "Mallory",
+		}, fakePHC1); !errors.Is(err, store.ErrSetupAlreadyComplete) {
+			t.Fatalf("expected ErrSetupAlreadyComplete on second bootstrap, got %v", err)
+		}
+
+		// GetUserAuthBySubject returns user + password hash.
+		gotUser, gotHash, err := repo.GetUserAuthBySubject(ctx, "alice")
+		if err != nil || gotUser == nil || !gotUser.HasPassword || gotHash != fakePHC1 {
+			t.Fatalf("GetUserAuthBySubject(alice): user=%+v hash=%q err=%v", gotUser, gotHash, err)
+		}
+		if pwCount, err := repo.CountPasswordUsers(ctx); err != nil || pwCount != 1 {
+			t.Fatalf("expected 1 password user, got (%d, %v)", pwCount, err)
+		}
+
+		// Update password hash.
+		const fakePHC2 = "$argon2id$v=19$m=65536,t=3,p=1$bmV3c2FsdDEyMzQ1Njc$bmV3aGFzaDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI"
+		if err := repo.SetUserPasswordHash(ctx, adminID, fakePHC2); err != nil {
+			t.Fatalf("SetUserPasswordHash: %v", err)
+		}
+		_, updatedHash, err := repo.GetUserAuthBySubject(ctx, "alice")
+		if err != nil || updatedHash != fakePHC2 {
+			t.Fatalf("expected updated password hash, got (%q, %v)", updatedHash, err)
+		}
+
+		// Creating a second admin without a password still protects alice (last enabled password admin).
+		bobID, err := repo.CreateUser(ctx, store.User{
+			ExternalSubject: "bob",
+			DisplayName:     "Bob",
+			Role:            store.UserRoleAdmin,
+			Enabled:         true,
+		})
+		if err != nil {
+			t.Fatalf("CreateUser(bob): %v", err)
+		}
+		if _, err := repo.SetUserEnabled(ctx, adminID, false); !errors.Is(err, store.ErrLastAdmin) {
+			t.Fatalf("expected ErrLastAdmin disabling sole local-password admin, got %v", err)
+		}
+
+		// Once bob also has a password, alice can be demoted or disabled cleanly.
+		if err := repo.SetUserPasswordHash(ctx, bobID, fakePHC1); err != nil {
+			t.Fatalf("SetUserPasswordHash(bob): %v", err)
+		}
+		// CreateUserWithPassword inserts user + password atomically.
+		carolID, err := repo.CreateUserWithPassword(ctx, store.User{
+			ExternalSubject: "carol",
+			DisplayName:     "Carol",
+			Role:            store.UserRoleMember,
+			Enabled:         true,
+		}, fakePHC2)
+		if err != nil || carolID <= bobID {
+			t.Fatalf("CreateUserWithPassword(carol): id=%d err=%v", carolID, err)
+		}
+		carol, carolHash, err := repo.GetUserAuthBySubject(ctx, "carol")
+		if err != nil || carol == nil || !carol.HasPassword || carolHash != fakePHC2 {
+			t.Fatalf("expected atomic password hash for carol, got user=%+v hash=%q err=%v", carol, carolHash, err)
+		}
+		if err := repo.UpdateUser(ctx, store.User{
+			ID:          adminID,
+			DisplayName: "Alice Member",
+			Role:        store.UserRoleMember,
+			Enabled:     true,
+		}); err != nil {
+			t.Fatalf("expected demoting alice allowed when bob is enabled password admin: %v", err)
+		}
+	})
+
+	t.Run("sessions_lifecycle", func(t *testing.T) {
+		repo := newRepo(t)
+		now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+		bobID, err := repo.CreateUser(ctx, store.User{
+			ExternalSubject: "session-bob",
+			DisplayName:     "Session Bob",
+			Role:            store.UserRoleMember,
+			Enabled:         true,
+		})
+		if err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+
+		// Create active and expired sessions.
+		if _, err := repo.CreateSession(ctx, store.Session{
+			UserID:     store.DefaultUserID,
+			TokenHash:  "hash-active-1",
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(24 * time.Hour),
+			LastSeenAt: now,
+		}); err != nil {
+			t.Fatalf("CreateSession active-1: %v", err)
+		}
+		if _, err := repo.CreateSession(ctx, store.Session{
+			UserID:     store.DefaultUserID,
+			TokenHash:  "hash-expired-1",
+			CreatedAt:  now.Add(-48 * time.Hour),
+			ExpiresAt:  now.Add(-1 * time.Hour),
+			LastSeenAt: now.Add(-48 * time.Hour),
+		}); err != nil {
+			t.Fatalf("CreateSession expired-1: %v", err)
+		}
+		if _, err := repo.CreateSession(ctx, store.Session{
+			UserID:     bobID,
+			TokenHash:  "hash-bob-1",
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(24 * time.Hour),
+			LastSeenAt: now,
+		}); err != nil {
+			t.Fatalf("CreateSession bob-1: %v", err)
+		}
+
+		sess, err := repo.GetSessionByTokenHash(ctx, "hash-active-1")
+		if err != nil || sess == nil || sess.UserID != store.DefaultUserID || !sess.ExpiresAt.Equal(now.Add(24*time.Hour)) {
+			t.Fatalf("GetSessionByTokenHash: (%+v, %v)", sess, err)
+		}
+
+		// TouchSession updates last_seen_at.
+		later := now.Add(2 * time.Hour)
+		if err := repo.TouchSession(ctx, "hash-active-1", later); err != nil {
+			t.Fatalf("TouchSession: %v", err)
+		}
+		sess, err = repo.GetSessionByTokenHash(ctx, "hash-active-1")
+		if err != nil || sess == nil || !sess.LastSeenAt.Equal(later) {
+			t.Fatalf("expected TouchSession last_seen_at=%v, got (%+v, %v)", later, sess, err)
+		}
+
+		// DeleteExpiredSessions deletes only expired rows.
+		pruned, err := repo.DeleteExpiredSessions(ctx, now)
+		if err != nil || pruned != 1 {
+			t.Fatalf("DeleteExpiredSessions: pruned=%d err=%v", pruned, err)
+		}
+		if got, err := repo.GetSessionByTokenHash(ctx, "hash-expired-1"); err != nil || got != nil {
+			t.Fatalf("expected expired session removed, got (%+v, %v)", got, err)
+		}
+
+		// DeleteSession revokes a single token without affecting others.
+		if err := repo.DeleteSession(ctx, "hash-active-1"); err != nil {
+			t.Fatalf("DeleteSession: %v", err)
+		}
+		if got, err := repo.GetSessionByTokenHash(ctx, "hash-active-1"); err != nil || got != nil {
+			t.Fatalf("expected revoked session gone, got (%+v, %v)", got, err)
+		}
+		if got, err := repo.GetSessionByTokenHash(ctx, "hash-bob-1"); err != nil || got == nil {
+			t.Fatalf("expected bob's session still present, got (%+v, %v)", got, err)
+		}
+
+		// DeleteUserSessions revokes all sessions for a user.
+		if err := repo.DeleteUserSessions(ctx, bobID); err != nil {
+			t.Fatalf("DeleteUserSessions: %v", err)
+		}
+		if got, err := repo.GetSessionByTokenHash(ctx, "hash-bob-1"); err != nil || got != nil {
+			t.Fatalf("expected bob's session deleted, got (%+v, %v)", got, err)
+		}
+	})
 }

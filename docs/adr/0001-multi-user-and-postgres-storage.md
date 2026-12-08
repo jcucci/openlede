@@ -1,6 +1,6 @@
 # ADR-0001: Multi-User Isolation and Optional Postgres Storage Readiness
 
-- **Status:** Accepted (Phase 3A implemented; Phases 3B–3D planned)
+- **Status:** Accepted (Phases 3A–3B implemented; Phases 3C–3D planned)
 - **Date:** 2026-12-05
 - **Issue:** [#14 — Multi-user and Postgres storage readiness (Phase 3 / product path)](https://github.com/jcucci/openlede/issues/14)
 
@@ -17,8 +17,8 @@ If OpenLede expands into a family/team deployment or a hosted multi-user product
 
 ### Non-Negotiable Design Constraints
 
-- **Zero-ops single-user SQLite remains the default forever.** Running `openlede run` or the homelab Portainer stack must require **no** database server, **no** login screen, **no** extra config keys, and **no** additional environment variables.
-- **No accidental complexity in single-user mode.** Multi-user auth and Postgres must be strictly opt-in behind configuration (`storage.driver`, `auth.mode`).
+- **Zero-ops SQLite remains the default forever.** Running `openlede run` or the homelab Portainer stack requires **no** external database server, **no** external IdP/SSO stack, and **no** mandatory environment variables.
+- **Secure-by-default built-in auth with zero-friction opt-out.** As of Phase 3B, `auth.mode` defaults to `"local"` (built-in family accounts bootstrapped via `/setup`), with explicit opt-out to `auth.mode: "none"` for single-user local/private-network deployments and `storage.driver` remaining `"sqlite"` by default.
 - **Preserve the pure-Go binary story.** Any future Postgres driver should remain pure Go (no CGO) so cross-compilation and minimal scratch/distroless container images continue to work.
 
 ---
@@ -166,15 +166,16 @@ Existing single-user SQLite databases upgrade automatically inside a single `BEG
 
 ## 5. Decision 4: Lightweight Authentication Evaluation
 
-Authentication must never burden single-user local or LAN homelab deployments. Auth is controlled by an opt-in `auth.mode` setting that defaults to `"none"`.
+Authentication is controlled by `auth.mode`, which defaults to `"local"` (secure-by-default built-in family accounts with first-run `/setup`) and can be set to `"proxy"` (trusted reverse-proxy SSO) or explicitly opted out with `"none"` for single-user local/private-network deployments.
 
 ### 5.1 Evaluated Modes
 
 | Mode | Target Deployment | How It Works | Ops Complexity | Pros | Risks / Guardrails |
 |---|---|---|---|---|---|
-| **`none`** *(default)* | Local desktop, personal LAN / Tailscale homelab | No login, no sessions; binds all requests to `DefaultUserID = 1` | **Zero** | Zero friction; identical to OpenLede today | Rely on LAN/VPN or external reverse proxy if exposed |
-| **`proxy`** *(Phase 3B)* | Multi-user homelab / family behind Authelia, Authentik, Caddy, Traefik, or Tailscale | Reads identity headers (e.g. `Remote-User`, `Remote-Email`, `Remote-Name` or `Tailscale-User-Login`), auto-provisions/looks up row in `users`, scopes request via `ForUser(user.ID)` | **Very Low** | Reuses existing homelab SSO; zero password/session storage in OpenLede; zero extra UI screens | **Critical:** Must require explicit `auth.trusted_proxies` CIDRs (e.g. `127.0.0.1/32`, `172.16.0.0/12`) and reject/ignore identity headers from untrusted remote IPs to prevent header spoofing |
-| **`oidc`** *(Phase 3D)* | Hosted product / team / SaaS | Authorization Code + PKCE flow against any OIDC IdP (Pocket ID, Keycloak, Authentik, Google, GitHub via Dex); stores opaque random session tokens (SHA-256 hashed at rest) in a `sessions` table with `HttpOnly; Secure; SameSite=Lax` cookies | **Medium** | Industry standard; supports orgs/SSO; no passwords stored in OpenLede | Needs `auth.public_url`, state/nonce validation, cookie secret/session expiry, and optional invite-only allowlist (`auth.allowed_domains` / `auth.allow_signup`) |
+| **`local`** *(default, Phase 3B implemented)* | Family / household or personal self-hosted deployment without external SSO | Built-in `/setup` (first-run admin bootstrap when 0 password users exist), `/login`, `/logout`, `/admin/users` (admin-only family management), and `openlede user` CLI. Passwords hashed with Argon2id (`m=64 MiB, t=3, p=1`, unique 16-byte `crypto/rand` salt, PHC format, verified via `subtle.ConstantTimeCompare`). Opaque 32-byte `crypto/rand` session tokens stored strictly as SHA-256 hashes at rest in `sessions` table with `HttpOnly; SameSite=Lax` cookies (`Secure` auto-enabled on HTTPS / trusted `X-Forwarded-Proto: https`) | **Very Low** | Secure out of the box; zero external IdP required; works on plain LAN HTTP or HTTPS; preserves existing single-user data on upgrade | Brute-force protection via per-IP and per-username sliding-window rate limiting + bounded Argon2id concurrency on `POST /login`; last-enabled-admin disable/demotion guard; session revocation on logout, re-login, disable, and password reset |
+| **`proxy`** *(Phase 3B, implemented)* | Multi-user homelab / family behind Authelia, Authentik, Caddy, Traefik, or Tailscale | Reads a single configured identity header set (defaults strictly to `Remote-User`, `Remote-Email`, `Remote-Name` with no cross-family fallback; configure `proxy_headers.user: "Tailscale-User-Login"` explicitly for Tailscale Serve), auto-provisions/looks up row in `users`, scopes request via `ForUser(user.ID)` | **Very Low** | Reuses existing homelab SSO; zero password/session storage in OpenLede; zero extra UI screens | **Critical:** Requires explicit `auth.trusted_proxies` CIDRs (e.g. `127.0.0.1/32`, `172.16.0.0/12`), fails closed at startup if unset/invalid, and rejects identity headers from untrusted remote IPs with `403` |
+| **`none`** *(explicit opt-out)* | Local desktop, personal LAN / Tailscale homelab | No login, no sessions; binds all requests to `DefaultUserID = 1` | **Zero** | Zero login friction when explicitly opted out | Rely on LAN/VPN or external reverse proxy if exposed |
+| **`oidc`** *(Phase 3D)* | Hosted product / team / SaaS | Authorization Code + PKCE flow against any OIDC IdP (Pocket ID, Keycloak, Authentik, Google, GitHub via Dex); stores opaque random session tokens (SHA-256 hashed at rest) in the `sessions` table with `HttpOnly; Secure; SameSite=Lax` cookies | **Medium** | Industry standard; supports orgs/SSO; no passwords stored in OpenLede | Needs `auth.public_url`, state/nonce validation, cookie secret/session expiry, and optional invite-only allowlist (`auth.allowed_domains` / `auth.allow_signup`) |
 | **`passkeys`** *(Phase 3D, optional)* | Self-hosted family or small standalone hosted instance without external IdP | WebAuthn (`go-webauthn/webauthn`) credential registration + assertion ceremonies backed by `webauthn_credentials` table + sessions | **Medium–High** | Passwordless, phishing-resistant, no external IdP needed | Requires HTTPS/valid RP ID (`localhost` or real domain), invite/bootstrap flow for first admin, and recovery codes for lost authenticators |
 
 ### 5.2 Security & CSRF Compatibility
@@ -185,10 +186,10 @@ Authentication must never burden single-user local or LAN homelab deployments. A
 
 ### 5.3 Recommended Auth Rollout Order
 
-1. **Today (`none`)** — Default; zero auth UI or config.
-2. **First multi-user mode (`proxy`)** — Lowest implementation surface and best fit for homelab/family users already running Authelia, Authentik, Cloudflare Access, or Tailscale.
-3. **Second multi-user mode (`oidc`)** — Standard path for hosted/team deployments.
-4. **Optional (`passkeys`)** — Add only if standalone self-hosted multi-user demand warrants maintaining WebAuthn ceremonies and account recovery.
+1. **Default (`local`, implemented in Phase 3B)** — Secure-by-default built-in salted Argon2id local login + `/setup` + `/admin/users` for personal and family homelabs without an external IdP.
+2. **Reverse-proxy SSO (`proxy`, implemented in Phase 3B) & explicit opt-out (`none`)** — Fail-closed reverse-proxy header auth for homelabs running Authelia, Authentik, Caddy, Traefik, or Tailscale, plus explicit `auth.mode: "none"` for trusted single-user local setups.
+3. **Hosted / team (`oidc`, Phase 3D)** — Standard path for hosted/team deployments.
+4. **Optional (`passkeys`, Phase 3D)** — Add only if standalone self-hosted multi-user demand warrants maintaining WebAuthn ceremonies and account recovery.
 
 ---
 
@@ -207,7 +208,7 @@ Today `openlede daemon` runs a single `pipeline.Pipeline` against the single glo
 | Phase | Scope | Status |
 |---|---|---|
 | **Phase 3A** | Extract `store.Repository` + domain sub-interfaces, add `store.OpenFromConfig` (SQLite default), decouple `pipeline`, `web`, and `cmd/openlede`, add repository contract & interface tests, publish ADR-0001 | **Completed** |
-| **Phase 3B** | Add `users` table + `user_id` scoping + `Repository.ForUser(userID)` + `auth.mode: "proxy"` (with `trusted_proxies` allowlist) while keeping `auth.mode: "none"` default | Planned |
+| **Phase 3B** | Add `users` table + `user_id` scoping + `Repository.ForUser(userID)` + multi-user scheduler + built-in `auth.mode: "local"` default (Argon2id passwords, SHA-256 sessions, `/setup`, `/login`, `/logout`, `/admin/users`, `openlede user` CLI), `auth.mode: "proxy"` (fail-closed `trusted_proxies` allowlist), and explicit `auth.mode: "none"` opt-out | **Completed** |
 | **Phase 3C** | Add `internal/store/postgres` (`pgxpool`), versioned `schema_migrations`, Postgres `tsvector` search, `SKIP LOCKED` refresh queue, RLS policies, and `openlede db migrate` | Planned |
 | **Phase 3D** | Multi-user scheduler fan-out, per-user quotas, `auth.mode: "oidc"` (and optional passkeys), and Stage 2 shared feed/article fetch cache if hosted scale requires it | Planned |
 
