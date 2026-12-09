@@ -201,6 +201,16 @@ type Story struct {
 	CreatedAt           time.Time
 }
 
+// StoryState holds lightweight per-story state for edition filter counts without
+// loading story summaries or attached articles.
+type StoryState struct {
+	ID           int64
+	EditionDate  string
+	PrimaryTopic string
+	ReadAt       *time.Time
+	Saved        bool
+}
+
 const (
 	// AIUsageOpSummarize identifies LLM calls made to synthesize a news story summary.
 	AIUsageOpSummarize = "summarize"
@@ -3206,6 +3216,39 @@ WHERE user_id = ? AND edition_date = ? AND cluster_key != ''`, s.effectiveUserID
 		out[clusterKey] = id
 	}
 	return out, rows.Err()
+}
+
+// ListEditionStoryStates returns lightweight topic/read/saved metadata for every story in an
+// edition without loading summaries or attached articles.
+func (s *Store) ListEditionStoryStates(ctx context.Context, date string) ([]StoryState, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, edition_date, primary_topic, read_at, saved
+FROM stories
+WHERE user_id = ? AND edition_date = ?`, s.effectiveUserID(), date)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var states []StoryState
+	for rows.Next() {
+		var (
+			st      StoryState
+			readRaw sql.NullString
+			saved   int
+		)
+		if err := rows.Scan(&st.ID, &st.EditionDate, &st.PrimaryTopic, &readRaw, &saved); err != nil {
+			return nil, err
+		}
+		if readRaw.Valid && strings.TrimSpace(readRaw.String) != "" {
+			if parsed, err := time.Parse(time.RFC3339, readRaw.String); err == nil {
+				st.ReadAt = &parsed
+			}
+		}
+		st.Saved = saved != 0
+		states = append(states, st)
+	}
+	return states, rows.Err()
 }
 
 func (s *Store) GetLatestEdition(ctx context.Context) (*Edition, error) {

@@ -681,7 +681,21 @@ a.pill.active:hover {
   box-shadow: var(--shadow-card);
   padding: 1.25rem 1.35rem;
   margin-bottom: 1.05rem;
+  scroll-margin-top: 1rem;
   transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.story-card.is-removing {
+  opacity: 0;
+  transform: translateY(-4px);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .story-card.is-removing {
+    transition: none;
+  }
 }
 
 .story-card.is-read {

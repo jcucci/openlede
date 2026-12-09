@@ -1853,6 +1853,22 @@ func (m *memoryWebRepo) GetEdition(_ context.Context, date string) (*store.Editi
 	}
 	return nil, nil
 }
+func (m *memoryWebRepo) ListEditionStoryStates(_ context.Context, date string) ([]store.StoryState, error) {
+	if m.edition == nil || m.edition.Date != date {
+		return nil, nil
+	}
+	states := make([]store.StoryState, 0, len(m.edition.Stories))
+	for _, st := range m.edition.Stories {
+		states = append(states, store.StoryState{
+			ID:           st.ID,
+			EditionDate:  st.EditionDate,
+			PrimaryTopic: st.PrimaryTopic,
+			ReadAt:       st.ReadAt,
+			Saved:        st.Saved,
+		})
+	}
+	return states, nil
+}
 func (m *memoryWebRepo) ListEditions(context.Context, int) ([]store.Edition, error) {
 	if m.edition == nil {
 		return nil, nil
@@ -3410,5 +3426,347 @@ func TestWebDesktopEditionSplitMasterDetailAndPaneEndpoint(t *testing.T) {
 	}
 	if !strings.Contains(unreadBody, "Story 1 of 1") || !strings.Contains(unreadBody, "Grid Storage Reaches Scale") {
 		t.Error("expected ?filter=unread with filtered-out story param to fall back to first visible unread story")
+	}
+}
+
+func TestWebStoryToggleJSONAndScrollPreservationAnchors(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, store.Source{Name: "Open Wire", URL: "https://openwire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	insertArt := func(u, title string) store.Article {
+		t.Helper()
+		id, err := st.UpsertArticle(ctx, store.Article{
+			SourceID: srcID, CanonicalURL: u, OriginalURL: u, Title: title,
+			PublishedAt: day, PaywallStatus: "free", ContentHash: "h:" + u, RelevanceScore: 4.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.Article{ID: id, CanonicalURL: u}
+	}
+
+	art1 := insertArt("https://openwire.example/rugby", "Rugby Test Lineup")
+	art2 := insertArt("https://openwire.example/football", "Football Cup Schedule")
+	art3 := insertArt("https://openwire.example/go", "Go Release Highlights")
+
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date: "2026-12-08", GeneratedAt: day, StoryCount: 3, ArticleCount: 3, IntroNote: "3 stories · 1 source",
+		Stories: []store.Story{
+			{
+				PrimaryTopic:    "Sports > Rugby",
+				Title:           "Rugby Test Lineup",
+				BriefSummary:    "Lineup confirmed ahead of Saturday test.",
+				DetailedSummary: "Detailed rugby preview.",
+				Score:           6.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{art1},
+			},
+			{
+				PrimaryTopic:    "Sports > Football",
+				Title:           "Football Cup Schedule",
+				BriefSummary:    "Fixtures announced for knockout round.",
+				DetailedSummary: "Detailed football fixtures.",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{art2},
+			},
+			{
+				PrimaryTopic:    "Technology > Go",
+				Title:           "Go Release Highlights",
+				BriefSummary:    "Compiler and standard library improvements.",
+				DetailedSummary: "Detailed Go release overview.",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{art3},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-08")
+	if err != nil || ed == nil || len(ed.Stories) != 3 {
+		t.Fatalf("GetEdition failed: %+v err=%v", ed, err)
+	}
+	story1ID := ed.Stories[0].ID
+	story2ID := ed.Stories[1].ID
+	story3ID := ed.Stories[2].ID
+
+	if _, err := st.SetStorySaved(ctx, story3ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. All view emits stable story IDs, progressive-enhancement hooks, and self-anchors for no-JS fallback.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		fmt.Sprintf(`id="story-%d"`, story1ID),
+		fmt.Sprintf(`id="story-%d"`, story2ID),
+		fmt.Sprintf(`id="story-%d"`, story3ID),
+		`data-edition-filter=""`,
+		`data-edition-date="2026-12-08"`,
+		`data-clear-filter-url="/"`,
+		`data-filter-count="all"`,
+		`data-filter-count="unread"`,
+		`data-filter-count="saved"`,
+		`data-story-action-form data-story-action="read"`,
+		`data-story-action-form data-story-action="save"`,
+		`data-pane-counter`,
+		`data-pane-read-at`,
+		fmt.Sprintf(`value="/#story-%d"`, story1ID),
+		fmt.Sprintf(`value="/#story-%d"`, story2ID),
+		fmt.Sprintf(`value="/#story-%d"`, story3ID),
+		fmt.Sprintf(`value="/?story=%d#story-%d"`, story1ID, story1ID),
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<script>") || strings.Contains(body, "onclick=") {
+		t.Error("GET / must not contain inline scripts or event handlers")
+	}
+
+	// Verify edition.js includes in-place JSON toggle logic.
+	jsRec := httptest.NewRecorder()
+	h.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/static/edition.js", nil))
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET /static/edition.js returned %d", jsRec.Code)
+	}
+	jsBody := jsRec.Body.String()
+	for _, want := range []string{"data-story-action-form", "application/json", "is-removing", "data-filter-count"} {
+		if !strings.Contains(jsBody, want) {
+			t.Errorf("edition.js missing %q", want)
+		}
+	}
+
+	// 2. Filtered unread view routes Mark read return_to to neighboring story anchor (and keeps self-anchor on Save).
+	unreadRec := httptest.NewRecorder()
+	h.ServeHTTP(unreadRec, httptest.NewRequest(http.MethodGet, "/?filter=unread", nil))
+	if unreadRec.Code != http.StatusOK {
+		t.Fatalf("GET /?filter=unread returned %d", unreadRec.Code)
+	}
+	unreadBody := html.UnescapeString(unreadRec.Body.String())
+	for _, want := range []string{
+		`data-edition-filter="unread"`,
+		// Story 1 read -> neighbor Story 2; Story 1 save -> stays on Story 1.
+		fmt.Sprintf(`action="/stories/%d/read"`, story1ID),
+		fmt.Sprintf(`value="/?filter=unread#story-%d"`, story2ID),
+		fmt.Sprintf(`value="/?filter=unread#story-%d"`, story1ID),
+		// Reading pane (Story 1 active) read -> selects & anchors Story 2.
+		fmt.Sprintf(`value="/?filter=unread&story=%d#story-%d"`, story2ID, story2ID),
+	} {
+		if !strings.Contains(unreadBody, want) {
+			t.Errorf("GET /?filter=unread missing %q", want)
+		}
+	}
+
+	// 3. Filtered saved view with a single saved story omits story fragment on Unsave (empty state), keeps self-anchor on Read.
+	savedRec := httptest.NewRecorder()
+	h.ServeHTTP(savedRec, httptest.NewRequest(http.MethodGet, "/?filter=saved", nil))
+	if savedRec.Code != http.StatusOK {
+		t.Fatalf("GET /?filter=saved returned %d", savedRec.Code)
+	}
+	savedBody := html.UnescapeString(savedRec.Body.String())
+	for _, want := range []string{
+		`data-edition-filter="saved"`,
+		fmt.Sprintf(`value="/?filter=saved#story-%d"`, story3ID),
+		`value="/?filter=saved"`,
+	} {
+		if !strings.Contains(savedBody, want) {
+			t.Errorf("GET /?filter=saved missing %q", want)
+		}
+	}
+
+	// 3b. When ?story=<id> is explicitly selected in a filtered view, the selected card's Read form
+	//     must replace stale story=<removedID> with neighbor story=<story2ID>.
+	unreadSelectedRec := httptest.NewRecorder()
+	h.ServeHTTP(unreadSelectedRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/?filter=unread&story=%d", story1ID), nil))
+	if unreadSelectedRec.Code != http.StatusOK {
+		t.Fatalf("GET /?filter=unread&story=%d returned %d", story1ID, unreadSelectedRec.Code)
+	}
+	unreadSelectedBody := html.UnescapeString(unreadSelectedRec.Body.String())
+	story1CardReadFormPrefix := fmt.Sprintf(`<form class="inline-form" method="post" action="/stories/%d/read" data-story-action-form data-story-action="read" data-story-id="%d">`, story1ID, story1ID)
+	story1FormIdx := strings.Index(unreadSelectedBody, story1CardReadFormPrefix)
+	if story1FormIdx < 0 {
+		t.Fatalf("GET /?filter=unread&story=%d missing Story 1 card read form", story1ID)
+	}
+	story1FormSnippet := unreadSelectedBody[story1FormIdx : story1FormIdx+len(story1CardReadFormPrefix)+200]
+	wantUpdatedCardReturnTo := fmt.Sprintf(`value="/?filter=unread&story=%d#story-%d"`, story2ID, story2ID)
+	if !strings.Contains(story1FormSnippet, wantUpdatedCardReturnTo) {
+		t.Errorf("Story 1 card Read form missing updated neighbor return_to %q; got snippet:\n%s", wantUpdatedCardReturnTo, story1FormSnippet)
+	}
+
+	savedSelectedRec := httptest.NewRecorder()
+	h.ServeHTTP(savedSelectedRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/?filter=saved&story=%d", story3ID), nil))
+	if savedSelectedRec.Code != http.StatusOK {
+		t.Fatalf("GET /?filter=saved&story=%d returned %d", story3ID, savedSelectedRec.Code)
+	}
+	savedSelectedBody := html.UnescapeString(savedSelectedRec.Body.String())
+	story3CardSaveFormPrefix := fmt.Sprintf(`<form class="inline-form" method="post" action="/stories/%d/save" data-story-action-form data-story-action="save" data-story-id="%d">`, story3ID, story3ID)
+	story3FormIdx := strings.Index(savedSelectedBody, story3CardSaveFormPrefix)
+	if story3FormIdx < 0 {
+		t.Fatalf("GET /?filter=saved&story=%d missing Story 3 card save form", story3ID)
+	}
+	story3FormSnippet := savedSelectedBody[story3FormIdx : story3FormIdx+len(story3CardSaveFormPrefix)+200]
+	if !strings.Contains(story3FormSnippet, `value="/?filter=saved"`) {
+		t.Errorf("expected single saved story card Unsave return_to to drop stale story param; got snippet:\n%s", story3FormSnippet)
+	}
+
+	// 4. Non-JS POST preserves safe #story-{id} fragment, strips unsafe fragments, and blocks open redirects.
+	postForm := func(path string, values url.Values, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(values.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, req)
+		return r
+	}
+
+	redirRec := postForm(
+		fmt.Sprintf("/stories/%d/read", story1ID),
+		url.Values{"read": {"1"}, "return_to": {fmt.Sprintf("/?topic=Sports#story-%d", story1ID)}},
+		nil,
+	)
+	wantAnchorLoc := fmt.Sprintf("/?topic=Sports#story-%d", story1ID)
+	if redirRec.Code != http.StatusSeeOther || redirRec.Header().Get("Location") != wantAnchorLoc {
+		t.Fatalf("POST read with fragment: got %d -> %q, want 303 -> %q", redirRec.Code, redirRec.Header().Get("Location"), wantAnchorLoc)
+	}
+
+	unsafeFragRec := postForm(
+		fmt.Sprintf("/stories/%d/read", story1ID),
+		url.Values{"read": {"0"}, "return_to": {"/?topic=Sports#bad<script>"}},
+		nil,
+	)
+	if unsafeFragRec.Code != http.StatusSeeOther || unsafeFragRec.Header().Get("Location") != "/?topic=Sports" {
+		t.Fatalf("POST read with unsafe fragment: got %d -> %q, want 303 -> /?topic=Sports", unsafeFragRec.Code, unsafeFragRec.Header().Get("Location"))
+	}
+
+	openRedirRec := postForm(
+		fmt.Sprintf("/stories/%d/save", story1ID),
+		url.Values{"saved": {"0"}, "return_to": {"https://evil.example/#story-1"}},
+		nil,
+	)
+	wantFallback := fmt.Sprintf("/stories/%d", story1ID)
+	if openRedirRec.Code != http.StatusSeeOther || openRedirRec.Header().Get("Location") != wantFallback {
+		t.Fatalf("POST save with external URL + fragment: got %d -> %q, want 303 -> %q", openRedirRec.Code, openRedirRec.Header().Get("Location"), wantFallback)
+	}
+
+	// 5. Progressive-enhancement JSON mode returns updated story state and authoritative topic-scoped counts.
+	jsonReadRec := postForm(
+		fmt.Sprintf("/stories/%d/read", story1ID),
+		url.Values{"read": {"1"}, "return_to": {fmt.Sprintf("/#story-%d", story1ID)}},
+		map[string]string{"Accept": "application/json"},
+	)
+	if jsonReadRec.Code != http.StatusOK {
+		t.Fatalf("JSON POST read returned %d (%s)", jsonReadRec.Code, jsonReadRec.Body.String())
+	}
+	if ct := jsonReadRec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Errorf("JSON POST read Content-Type = %q, want application/json", ct)
+	}
+	if cc := jsonReadRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("JSON POST read Cache-Control = %q, want no-store", cc)
+	}
+	var toggleResp storyToggleResponse
+	if err := json.Unmarshal(jsonReadRec.Body.Bytes(), &toggleResp); err != nil {
+		t.Fatalf("decode JSON read response: %v", err)
+	}
+	if toggleResp.ID != story1ID || !toggleResp.Read || toggleResp.ReadAt == "" || toggleResp.Saved {
+		t.Errorf("unexpected JSON read payload: %+v", toggleResp)
+	}
+	if toggleResp.Counts == nil || toggleResp.Counts.All != 3 || toggleResp.Counts.Unread != 2 || toggleResp.Counts.Saved != 1 {
+		t.Errorf("unexpected edition counts after mark read: %+v", toggleResp.Counts)
+	}
+
+	// X-Requested-With: XMLHttpRequest also returns JSON and scopes counts to topic=Sports in return_to.
+	jsonUnreadRec := postForm(
+		fmt.Sprintf("/stories/%d/read", story1ID),
+		url.Values{"read": {"0"}, "return_to": {fmt.Sprintf("/?topic=Sports#story-%d", story1ID)}},
+		map[string]string{"X-Requested-With": "XMLHttpRequest"},
+	)
+	if jsonUnreadRec.Code != http.StatusOK {
+		t.Fatalf("XHR POST unread returned %d", jsonUnreadRec.Code)
+	}
+	toggleResp = storyToggleResponse{}
+	if err := json.Unmarshal(jsonUnreadRec.Body.Bytes(), &toggleResp); err != nil {
+		t.Fatalf("decode XHR unread response: %v", err)
+	}
+	if toggleResp.ID != story1ID || toggleResp.Read || toggleResp.ReadAt != "" {
+		t.Errorf("unexpected XHR unread payload: %+v", toggleResp)
+	}
+	if toggleResp.Counts == nil || toggleResp.Counts.All != 2 || toggleResp.Counts.Unread != 2 || toggleResp.Counts.Saved != 0 {
+		t.Errorf("expected Sports-scoped counts {2,2,0}, got %+v", toggleResp.Counts)
+	}
+
+	// JSON Save / Unsave toggle updates saved state and counts accurately.
+	jsonSaveRec := postForm(
+		fmt.Sprintf("/stories/%d/save", story2ID),
+		url.Values{"saved": {"1"}, "return_to": {fmt.Sprintf("/?topic=Sports#story-%d", story2ID)}},
+		map[string]string{"Accept": "application/json"},
+	)
+	if jsonSaveRec.Code != http.StatusOK {
+		t.Fatalf("JSON POST save returned %d", jsonSaveRec.Code)
+	}
+	toggleResp = storyToggleResponse{}
+	if err := json.Unmarshal(jsonSaveRec.Body.Bytes(), &toggleResp); err != nil {
+		t.Fatalf("decode JSON save response: %v", err)
+	}
+	if toggleResp.ID != story2ID || !toggleResp.Saved || toggleResp.Read {
+		t.Errorf("unexpected JSON save payload: %+v", toggleResp)
+	}
+	if toggleResp.Counts == nil || toggleResp.Counts.All != 2 || toggleResp.Counts.Unread != 2 || toggleResp.Counts.Saved != 1 {
+		t.Errorf("expected Sports-scoped counts {2,2,1}, got %+v", toggleResp.Counts)
+	}
+
+	jsonUnsaveRec := postForm(
+		fmt.Sprintf("/stories/%d/save", story2ID),
+		url.Values{"saved": {"0"}, "return_to": {fmt.Sprintf("/?filter=saved#story-%d", story3ID)}},
+		map[string]string{"Accept": "application/json"},
+	)
+	if jsonUnsaveRec.Code != http.StatusOK {
+		t.Fatalf("JSON POST unsave returned %d", jsonUnsaveRec.Code)
+	}
+	toggleResp = storyToggleResponse{}
+	if err := json.Unmarshal(jsonUnsaveRec.Body.Bytes(), &toggleResp); err != nil {
+		t.Fatalf("decode JSON unsave response: %v", err)
+	}
+	if toggleResp.ID != story2ID || toggleResp.Saved {
+		t.Errorf("unexpected JSON unsave payload: %+v", toggleResp)
+	}
+	if toggleResp.Counts == nil || toggleResp.Counts.All != 3 || toggleResp.Counts.Unread != 3 || toggleResp.Counts.Saved != 1 {
+		t.Errorf("expected full edition counts {3,3,1}, got %+v", toggleResp.Counts)
+	}
+
+	// Cross-origin JSON toggle must still be blocked by CSRF protection.
+	csrfReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/stories/%d/read", story1ID), strings.NewReader("read=1"))
+	csrfReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	csrfReq.Header.Set("Accept", "application/json")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfReq.Header.Set("Origin", "https://evil.example")
+	csrfRec := httptest.NewRecorder()
+	h.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for cross-origin JSON POST read, got %d", csrfRec.Code)
 	}
 }

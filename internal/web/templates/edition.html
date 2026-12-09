@@ -52,15 +52,20 @@
   <div class="filter-row">
     <span class="filter-label">Status</span>
     <div class="pill-group">
-      <a class="pill{{if eq .SelectedFilter ""}} active{{end}}" href="{{.AllFilterURL}}">All <span class="pill-count">{{.TopicMatchCount}}</span></a>
-      <a class="pill{{if eq .SelectedFilter "unread"}} active{{end}}" href="{{.UnreadFilterURL}}">Unread <span class="pill-count">{{.UnreadCount}}</span></a>
-      <a class="pill{{if eq .SelectedFilter "saved"}} active{{end}}" href="{{.SavedFilterURL}}">Saved <span class="pill-count">{{.SavedCount}}</span></a>
+      <a class="pill{{if eq .SelectedFilter ""}} active{{end}}" href="{{.AllFilterURL}}">All <span class="pill-count" data-filter-count="all">{{.TopicMatchCount}}</span></a>
+      <a class="pill{{if eq .SelectedFilter "unread"}} active{{end}}" href="{{.UnreadFilterURL}}">Unread <span class="pill-count" data-filter-count="unread">{{.UnreadCount}}</span></a>
+      <a class="pill{{if eq .SelectedFilter "saved"}} active{{end}}" href="{{.SavedFilterURL}}">Saved <span class="pill-count" data-filter-count="saved">{{.SavedCount}}</span></a>
     </div>
   </div>
 </div>
 {{end}}
 
-<div class="edition-workspace{{if not .Groups}} is-empty{{end}}" data-edition-workspace>
+<div class="edition-workspace{{if not .Groups}} is-empty{{end}}"
+  data-edition-workspace
+  data-edition-filter="{{.SelectedFilter}}"
+  data-edition-topic="{{.SelectedTopic}}"
+  data-edition-date="{{.Edition.Date}}"
+  data-clear-filter-url="{{.ClearFilterURL}}">
   <div class="edition-queue-col">
     <section class="queue-filter-card" aria-label="Edition filters">
       <div class="queue-filter-controls">
@@ -104,9 +109,9 @@
       {{if .TopicPills}}
       <div class="queue-status-row">
         <div class="pill-group" role="group" aria-label="Story status filter">
-          <a class="pill{{if eq .SelectedFilter ""}} active{{end}}" href="{{.AllFilterURL}}">All <span class="pill-count">{{.TopicMatchCount}}</span></a>
-          <a class="pill{{if eq .SelectedFilter "unread"}} active{{end}}" href="{{.UnreadFilterURL}}">Unread <span class="pill-count">{{.UnreadCount}}</span></a>
-          <a class="pill{{if eq .SelectedFilter "saved"}} active{{end}}" href="{{.SavedFilterURL}}">Saved <span class="pill-count">{{.SavedCount}}</span></a>
+          <a class="pill{{if eq .SelectedFilter ""}} active{{end}}" href="{{.AllFilterURL}}">All <span class="pill-count" data-filter-count="all">{{.TopicMatchCount}}</span></a>
+          <a class="pill{{if eq .SelectedFilter "unread"}} active{{end}}" href="{{.UnreadFilterURL}}">Unread <span class="pill-count" data-filter-count="unread">{{.UnreadCount}}</span></a>
+          <a class="pill{{if eq .SelectedFilter "saved"}} active{{end}}" href="{{.SavedFilterURL}}">Saved <span class="pill-count" data-filter-count="saved">{{.SavedCount}}</span></a>
         </div>
       </div>
       {{end}}
@@ -118,9 +123,11 @@
       <section class="topic-section">
         <h2 class="topic-heading">{{.Topic}}</h2>
         {{range .Stories}}
-        <article class="story-card{{if .ReadAt}} is-read{{end}}{{if .Active}} is-active{{end}}"
+        <article id="story-{{.ID}}" class="story-card{{if .ReadAt}} is-read{{end}}{{if .Active}} is-active{{end}}"
           data-story-card
           data-story-id="{{.ID}}"
+          data-story-read="{{if .ReadAt}}1{{else}}0{{end}}"
+          data-story-saved="{{if .Saved}}1{{else}}0{{end}}"
           data-select-url="{{.SelectURL}}"
           data-pane-url="{{.PaneURL}}"
           data-canonical-url="/stories/{{.ID}}">
@@ -147,14 +154,14 @@
               {{end}}
             {{end}}
             <span class="story-actions">
-              <form class="inline-form" method="post" action="/stories/{{.ID}}/read">
+              <form class="inline-form" method="post" action="/stories/{{.ID}}/read" data-story-action-form data-story-action="read" data-story-id="{{.ID}}">
                 <input type="hidden" name="read" value="{{if .ReadAt}}0{{else}}1{{end}}">
-                <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+                <input type="hidden" name="return_to" value="{{.ReadReturnTo}}">
                 <button class="btn btn-sm" type="submit">{{if .ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
               </form>
-              <form class="inline-form" method="post" action="/stories/{{.ID}}/save">
+              <form class="inline-form" method="post" action="/stories/{{.ID}}/save" data-story-action-form data-story-action="save" data-story-id="{{.ID}}">
                 <input type="hidden" name="saved" value="{{if .Saved}}0{{else}}1{{end}}">
-                <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+                <input type="hidden" name="return_to" value="{{.SaveReturnTo}}">
                 <button class="btn btn-sm{{if .Saved}} btn-saved{{end}}" type="submit">{{if .Saved}}Unsave{{else}}Save{{end}}</button>
               </form>
             </span>
@@ -204,7 +211,7 @@
 <div class="reading-pane-inner" data-reading-pane-story="{{.Story.ID}}">
   <div class="reading-pane-eyebrow">
     <a class="topic-link" href="{{.TopicURL}}">{{.Topic}}</a>
-    <span class="reading-pane-counter">Story {{.Index}} of {{.Total}}</span>
+    <span class="reading-pane-counter" data-pane-counter>Story {{.Index}} of {{.Total}}</span>
   </div>
 
   <h2 class="story-title reading-pane-title">
@@ -216,17 +223,17 @@
 
   <div class="story-detail-bar reading-pane-bar">
     <p class="story-detail-meta">
-      Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} &middot; Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} &middot; Summarized via <code>{{.Story.Provider}}</code>{{if .Cost.Label}} &middot; <span class="story-cost"{{if .Cost.Tooltip}} title="{{.Cost.Tooltip}}"{{end}}>{{.Cost.Label}}</span>{{end}} &middot; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}}{{if .Story.ReadAt}} &middot; Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}
+      Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} &middot; Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} &middot; Summarized via <code>{{.Story.Provider}}</code>{{if .Cost.Label}} &middot; <span class="story-cost"{{if .Cost.Tooltip}} title="{{.Cost.Tooltip}}"{{end}}>{{.Cost.Label}}</span>{{end}} &middot; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}}<span data-pane-read-at>{{if .Story.ReadAt}} &middot; Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}</span>
     </p>
     <div class="story-actions">
-      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read" data-pane-action-form data-pane-action="read">
+      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read" data-pane-action-form data-pane-action="read" data-story-action-form data-story-action="read" data-story-id="{{.Story.ID}}">
         <input type="hidden" name="read" value="{{if .Story.ReadAt}}0{{else}}1{{end}}">
-        <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+        <input type="hidden" name="return_to" value="{{.ReadReturnTo}}">
         <button class="btn btn-sm" type="submit">{{if .Story.ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
       </form>
-      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/save" data-pane-action-form data-pane-action="save">
+      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/save" data-pane-action-form data-pane-action="save" data-story-action-form data-story-action="save" data-story-id="{{.Story.ID}}">
         <input type="hidden" name="saved" value="{{if .Story.Saved}}0{{else}}1{{end}}">
-        <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+        <input type="hidden" name="return_to" value="{{.SaveReturnTo}}">
         <button class="btn btn-sm{{if .Story.Saved}} btn-saved{{end}}" type="submit">{{if .Story.Saved}}Unsave{{else}}Save{{end}}</button>
       </form>
       {{if .PrimaryReaderURL}}

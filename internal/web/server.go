@@ -458,10 +458,12 @@ func formatSourcesSummary(ok, failed int) string {
 
 type editionStoryItem struct {
 	store.Story
-	Index     int
-	Active    bool
-	SelectURL string
-	PaneURL   string
+	Index        int
+	Active       bool
+	SelectURL    string
+	PaneURL      string
+	ReadReturnTo string
+	SaveReturnTo string
 }
 
 type topicGroup struct {
@@ -481,6 +483,8 @@ type readingPaneView struct {
 	PrimaryReaderURL string
 	StoryURL         string
 	ReturnTo         string
+	ReadReturnTo     string
+	SaveReturnTo     string
 }
 
 type topicPill struct {
@@ -672,28 +676,65 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		}
 	}
 
-	var (
-		activeStory *store.Story
-		activeIndex int
-	)
+	orderedIDs := make([]int64, 0, totalVisible)
 	for gi := range groups {
 		for si := range groups[gi].Stories {
-			isActive := false
-			if selectedStoryParam > 0 {
-				isActive = groups[gi].Stories[si].ID == selectedStoryParam
-			} else if activeStory == nil {
-				isActive = true
-			}
-			if isActive {
-				groups[gi].Stories[si].Active = true
-				stCopy := groups[gi].Stories[si].Story
-				activeStory = &stCopy
-				activeIndex = groups[gi].Stories[si].Index
-			}
+			orderedIDs = append(orderedIDs, groups[gi].Stories[si].ID)
 		}
 	}
 
 	currentURL := buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, selectedStoryParam, false)
+
+	var (
+		activeStory      *store.Story
+		activeIndex      int
+		activeNeighborID int64
+	)
+	for gi := range groups {
+		for si := range groups[gi].Stories {
+			item := &groups[gi].Stories[si]
+			pos := item.Index - 1
+			var neighborID int64
+			if pos+1 < len(orderedIDs) {
+				neighborID = orderedIDs[pos+1]
+			} else if pos > 0 {
+				neighborID = orderedIDs[pos-1]
+			}
+
+			readBaseURL := currentURL
+			readAnchorID := item.ID
+			if selectedFilter == "unread" && item.ReadAt == nil {
+				readAnchorID = neighborID
+				if selectedStoryParam == item.ID {
+					readBaseURL = buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, neighborID, false)
+				}
+			}
+			saveBaseURL := currentURL
+			saveAnchorID := item.ID
+			if selectedFilter == "saved" && item.Saved {
+				saveAnchorID = neighborID
+				if selectedStoryParam == item.ID {
+					saveBaseURL = buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, neighborID, false)
+				}
+			}
+			item.ReadReturnTo = storyAnchorReturnURL(readBaseURL, readAnchorID)
+			item.SaveReturnTo = storyAnchorReturnURL(saveBaseURL, saveAnchorID)
+
+			isActive := false
+			if selectedStoryParam > 0 {
+				isActive = item.ID == selectedStoryParam
+			} else if activeStory == nil {
+				isActive = true
+			}
+			if isActive {
+				item.Active = true
+				stCopy := item.Story
+				activeStory = &stCopy
+				activeIndex = item.Index
+				activeNeighborID = neighborID
+			}
+		}
+	}
 
 	var selectedPane *readingPaneView
 	if activeStory != nil {
@@ -704,6 +745,14 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		}
 		articles := buildStoryArticleViews(activeStory, detector)
 		paneReturnTo := buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, activeStory.ID, false)
+		paneReadReturnTo := storyAnchorReturnURL(paneReturnTo, activeStory.ID)
+		if selectedFilter == "unread" && activeStory.ReadAt == nil {
+			paneReadReturnTo = storyAnchorReturnURL(buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, activeNeighborID, false), activeNeighborID)
+		}
+		paneSaveReturnTo := storyAnchorReturnURL(paneReturnTo, activeStory.ID)
+		if selectedFilter == "saved" && activeStory.Saved {
+			paneSaveReturnTo = storyAnchorReturnURL(buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, activeNeighborID, false), activeNeighborID)
+		}
 		topic := normalizeTopic(activeStory.PrimaryTopic)
 		selectedPane = &readingPaneView{
 			Story:            activeStory,
@@ -717,6 +766,8 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 			PrimaryReaderURL: firstReaderURL(articles),
 			StoryURL:         fmt.Sprintf("/stories/%d", activeStory.ID),
 			ReturnTo:         paneReturnTo,
+			ReadReturnTo:     paneReadReturnTo,
+			SaveReturnTo:     paneSaveReturnTo,
 		}
 	}
 
@@ -1645,6 +1696,20 @@ func (s *Server) handleBlockStoryDomain(w http.ResponseWriter, r *http.Request) 
 	}), http.StatusSeeOther)
 }
 
+type editionCountTotals struct {
+	All    int `json:"all"`
+	Unread int `json:"unread"`
+	Saved  int `json:"saved"`
+}
+
+type storyToggleResponse struct {
+	ID     int64               `json:"id"`
+	Read   bool                `json:"read"`
+	ReadAt string              `json:"read_at,omitempty"`
+	Saved  bool                `json:"saved"`
+	Counts *editionCountTotals `json:"counts,omitempty"`
+}
+
 func (s *Server) handleSetStoryRead(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -1668,6 +1733,10 @@ func (s *Server) handleSetStoryRead(w http.ResponseWriter, r *http.Request) {
 	}
 	if !found {
 		http.NotFound(w, r)
+		return
+	}
+	if wantsJSONResponse(r) {
+		s.writeStoryToggleJSON(w, r, id)
 		return
 	}
 	target := safeRedirectTarget(r.FormValue("return_to"), fmt.Sprintf("/stories/%d", id))
@@ -1699,8 +1768,84 @@ func (s *Server) handleSetStorySaved(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if wantsJSONResponse(r) {
+		s.writeStoryToggleJSON(w, r, id)
+		return
+	}
 	target := safeRedirectTarget(r.FormValue("return_to"), fmt.Sprintf("/stories/%d", id))
 	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+func (s *Server) writeStoryToggleJSON(w http.ResponseWriter, r *http.Request, storyID int64) {
+	repo := s.storeForRequest(r)
+	st, err := repo.GetStory(r.Context(), storyID)
+	if err != nil {
+		s.internalError(w, "get story after toggle", err)
+		return
+	}
+	if st == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	resp := storyToggleResponse{
+		ID:    storyID,
+		Read:  st.ReadAt != nil,
+		Saved: st.Saved,
+	}
+	if st.ReadAt != nil {
+		resp.ReadAt = st.ReadAt.Format("2006-01-02 15:04 UTC")
+	}
+	if counts := computeEditionCountsForReturnTo(r.Context(), repo, st.EditionDate, r.FormValue("return_to")); counts != nil {
+		resp.Counts = counts
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func computeEditionCountsForReturnTo(ctx context.Context, repo store.Repository, editionDate, rawReturnTo string) *editionCountTotals {
+	if editionDate == "" || repo == nil {
+		return nil
+	}
+	selectedTopic := ""
+	if safeTarget := safeRedirectTarget(rawReturnTo, ""); safeTarget != "" {
+		if u, err := url.Parse(safeTarget); err == nil {
+			selectedTopic = strings.TrimSpace(u.Query().Get("topic"))
+		}
+	}
+	states, err := repo.ListEditionStoryStates(ctx, editionDate)
+	if err != nil {
+		return nil
+	}
+	counts := &editionCountTotals{}
+	for _, st := range states {
+		if !topicMatchesBranch(normalizeTopic(st.PrimaryTopic), selectedTopic) {
+			continue
+		}
+		counts.All++
+		if st.ReadAt == nil {
+			counts.Unread++
+		}
+		if st.Saved {
+			counts.Saved++
+		}
+	}
+	return counts
+}
+
+func wantsJSONResponse(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Requested-With")), "XMLHttpRequest") {
+		return true
+	}
+	for _, part := range strings.Split(r.Header.Get("Accept"), ",") {
+		mediaType := strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
+		if strings.EqualFold(mediaType, "application/json") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -2885,6 +3030,27 @@ func parseBoolFormValue(raw string) (bool, bool) {
 	}
 }
 
+func storyAnchorReturnURL(baseURL string, anchorStoryID int64) string {
+	if anchorStoryID <= 0 {
+		return baseURL
+	}
+	return fmt.Sprintf("%s#story-%d", baseURL, anchorStoryID)
+}
+
+func isSafeRedirectFragment(frag string) bool {
+	if frag == "" || len(frag) > 64 {
+		return false
+	}
+	for i := 0; i < len(frag); i++ {
+		c := frag[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func safeRedirectTarget(raw, fallback string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, "/\\") {
@@ -2897,7 +3063,11 @@ func safeRedirectTarget(raw, fallback string) string {
 	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" {
 		return fallback
 	}
-	return u.RequestURI()
+	target := u.RequestURI()
+	if u.Fragment != "" && isSafeRedirectFragment(u.Fragment) {
+		target += "#" + u.Fragment
+	}
+	return target
 }
 
 func appendQueryParams(target string, params map[string]string) string {
