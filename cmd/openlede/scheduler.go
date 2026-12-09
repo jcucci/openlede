@@ -131,9 +131,21 @@ func (d *daemonScheduler) pipelineForUserWithLoc(userID int64, loc *time.Locatio
 	return existing
 }
 
+// persistAIConfig publishes the aggregator's active AI configuration into shared storage so
+// split-container web instances can show configured providers before the first run completes.
+func (d *daemonScheduler) persistAIConfig(ctx context.Context) {
+	if d == nil || d.baseRepo == nil || d.cfg == nil {
+		return
+	}
+	if err := d.baseRepo.SetAIConfig(ctx, pipeline.ConfiguredAIStatusFromConfig(d.cfg)); err != nil && ctx.Err() == nil {
+		log.Printf("warning: failed to persist aggregator AI config: %v", err)
+	}
+}
+
 // PrepareInitialState clears stale "running" refresh flags and persists initial SchedulerState
 // for all enabled users before starting the HTTP server in single-process `openlede run` mode.
 func (d *daemonScheduler) PrepareInitialState(ctx context.Context) {
+	d.persistAIConfig(ctx)
 	users, err := d.baseRepo.ListUsers(ctx, true)
 	if err != nil {
 		log.Printf("warning: list enabled users for initial scheduler state: %v", err)
@@ -278,6 +290,7 @@ func (d *daemonScheduler) Run(ctx context.Context, runImmediately bool, pollInte
 		}
 	}()
 
+	d.persistAIConfig(ctx)
 	initialTracked, err := d.syncTrackedUsers(ctx, d.now())
 	if err != nil {
 		if ctx.Err() == nil {
@@ -609,6 +622,7 @@ func waitSchedulerSlice(ctx context.Context, d time.Duration) bool {
 // runIngestForUsers runs a one-shot ingestion pass for a specific user (by ID or external_subject)
 // or fans out across all enabled users with bounded concurrency when userFilter is empty.
 func (d *daemonScheduler) runIngestForUsers(ctx context.Context, userFilter string) error {
+	d.persistAIConfig(ctx)
 	var targets []store.User
 	if filter := strings.TrimSpace(userFilter); filter != "" {
 		var (

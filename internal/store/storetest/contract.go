@@ -894,8 +894,32 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 		if err := repoA.SetSchedulerState(ctx, store.SchedulerState{Mode: "daily", Spec: "06:30", Timezone: "UTC", NextRunAt: now.Add(time.Hour)}); err != nil {
 			t.Fatalf("A SetSchedulerState: %v", err)
 		}
-		if err := repoA.SetLastRunStats(ctx, store.LastRunStats{CompletedAt: now, EditionDate: "2026-06-20", StoriesBuilt: 5}); err != nil {
+		if err := repoA.SetLastRunStats(ctx, store.LastRunStats{
+			CompletedAt:  now,
+			EditionDate:  "2026-06-20",
+			StoriesBuilt: 5,
+			AI: &store.AIRunStatus{
+				Summarizer:        "openai:gpt-4o-mini",
+				FallbackToLocal:   true,
+				FallbackCount:     2,
+				LastFallbackError: "HTTP 401: Unauthorized",
+				Fallbacks: []store.AIFallbackDiagnostic{
+					{Operation: store.AIUsageOpSummarize, Provider: "openai:gpt-4o-mini", Count: 2, LastError: "HTTP 401: Unauthorized"},
+				},
+			},
+		}); err != nil {
 			t.Fatalf("A SetLastRunStats: %v", err)
+		}
+		if err := repoA.SetAIConfig(ctx, store.AIRunStatus{
+			Summarizer:            "openai:gpt-4o-mini",
+			SummarizerDetailLevel: "standard",
+			FallbackToLocal:       true,
+			Ranker:                "openai:gpt-4o-mini",
+			Embedder:              "ollama:nomic-embed-text",
+			FallbackCount:         9,
+			LastFallbackError:     "must be stripped by SetAIConfig",
+		}); err != nil {
+			t.Fatalf("SetAIConfig: %v", err)
 		}
 		if _, queued, err := repoA.RequestRefresh(ctx); err != nil || !queued {
 			t.Fatalf("A RequestRefresh: (%v, %v)", queued, err)
@@ -904,9 +928,19 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 			t.Fatalf("A SetOnboardingSkipped: %v", err)
 		}
 
+		rtA, err := repoA.GetRuntimeStatus(ctx)
+		if err != nil || rtA.LastRun == nil || rtA.LastRun.AI == nil || rtA.LastRun.AI.FallbackCount != 2 || len(rtA.LastRun.AI.Fallbacks) != 1 {
+			t.Fatalf("A GetRuntimeStatus missing AI fallback diagnostics: (%+v, %v)", rtA, err)
+		}
 		rtB, err := repoB.GetRuntimeStatus(ctx)
 		if err != nil || rtB.Scheduler != nil || rtB.Refresh != nil || rtB.LastRun != nil {
 			t.Fatalf("B GetRuntimeStatus leaked A's runtime state: (%+v, %v)", rtB, err)
+		}
+		if rtB.AIConfig == nil || rtB.AIConfig.Summarizer != "openai:gpt-4o-mini" || rtB.AIConfig.Embedder != "ollama:nomic-embed-text" {
+			t.Fatalf("expected instance-wide AIConfig visible to B, got %+v", rtB.AIConfig)
+		}
+		if rtB.AIConfig.FallbackCount != 0 || rtB.AIConfig.LastFallbackError != "" || len(rtB.AIConfig.Fallbacks) != 0 {
+			t.Fatalf("SetAIConfig must strip fallback diagnostics to avoid cross-user leaks: %+v", rtB.AIConfig)
 		}
 		if claimedB, err := repoB.ClaimRefreshRequest(ctx); err != nil || claimedB {
 			t.Fatalf("B must not claim A's refresh request, got (%v, %v)", claimedB, err)

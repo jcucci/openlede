@@ -43,6 +43,8 @@ type Summary struct {
 	CostUSD          float64      `json:"-"`
 	CostKnown        bool         `json:"-"`
 	FailedUsage      *UsageRecord `json:"-"` // optional billed usage from a primary LLM call that failed before fallback
+	FallbackFrom     string       `json:"-"` // primary provider:model that failed before falling back to local extractive
+	FallbackErr      string       `json:"-"` // sanitized primary error summary when fallback occurred
 }
 
 // Summarizer turns one or more clustered articles into a brief + detailed summary.
@@ -277,13 +279,23 @@ func (f *FallbackSummarizer) Summarize(ctx context.Context, topic string, articl
 		}
 		return Summary{}, ctx.Err()
 	}
+	fallbackErr := err
+	if fallbackErr == nil {
+		fallbackErr = errors.New("empty brief returned by primary summarizer")
+	}
 	if err != nil {
 		log.Printf("summarizer %s failed (%v); falling back to %s", f.Primary.Name(), err, f.Fallback.Name())
+	} else {
+		log.Printf("summarizer %s returned empty brief; falling back to %s", f.Primary.Name(), f.Fallback.Name())
 	}
 	fbRes, fbErr := f.Fallback.Summarize(ctx, topic, articles)
 	if failedUsage != nil {
 		fbRes.FailedUsage = failedUsage
 	}
+	if f.Primary != nil {
+		fbRes.FallbackFrom = f.Primary.Name()
+	}
+	fbRes.FallbackErr = SanitizeError(fallbackErr)
 	return fbRes, fbErr
 }
 
@@ -835,18 +847,29 @@ func postJSON(ctx context.Context, client *http.Client, endpoint string, headers
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, ingest.Truncate(string(data), 200))
+		body := redactHeaderSecrets(string(data), headers)
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, ingest.Truncate(body, 200))
 	}
 	return data, nil
 }
 
-// sanitizeURLError strips query strings from *url.Error so credentials can never leak into logs.
+// sanitizeURLError strips userinfo and query strings from *url.Error so credentials can never leak into logs.
 func sanitizeURLError(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		if u, parseErr := url.Parse(ue.URL); parseErr == nil && u.RawQuery != "" {
-			u.RawQuery = "REDACTED"
-			ue.URL = u.String()
+		if u, parseErr := url.Parse(ue.URL); parseErr == nil {
+			changed := false
+			if u.User != nil {
+				u.User = nil
+				changed = true
+			}
+			if u.RawQuery != "" {
+				u.RawQuery = "REDACTED"
+				changed = true
+			}
+			if changed {
+				ue.URL = u.String()
+			}
 		}
 	}
 	return err

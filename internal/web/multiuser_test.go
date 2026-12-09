@@ -359,3 +359,170 @@ func TestWebMultiUserDataIsolationEndToEnd(t *testing.T) {
 		t.Fatalf("expected PipelineForUser invoked with Bob's ID (%d), got %v", bob.ID, resolvedUserIDs)
 	}
 }
+
+func TestWebMultiUserAIFallbackIsolationAndAdminHouseholdUsage(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+
+	alice, err := st.GetUser(ctx, store.DefaultUserID)
+	if err != nil || alice == nil {
+		t.Fatalf("GetUser(DefaultUserID): (%+v, %v)", alice, err)
+	}
+	alice.ExternalSubject = "alice"
+	alice.DisplayName = "Alice Admin"
+	alice.Role = store.UserRoleAdmin
+	if err := st.UpdateUser(ctx, *alice); err != nil {
+		t.Fatalf("UpdateUser(alice): %v", err)
+	}
+	bobID, err := st.CreateUser(ctx, store.User{
+		ExternalSubject: "bob",
+		DisplayName:     "Bob Member",
+		Role:            store.UserRoleMember,
+		Timezone:        "UTC",
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(bob): %v", err)
+	}
+	bob, err := st.GetUser(ctx, bobID)
+	if err != nil || bob == nil {
+		t.Fatalf("GetUser(bob): (%+v, %v)", bob, err)
+	}
+
+	repoA := st.ForUser(alice.ID)
+	repoB := st.ForUser(bob.ID)
+
+	// Record isolated AI usage: Alice $0.42 (openai), Bob $0.05 (gemini).
+	if _, err := repoA.RecordAIUsage(ctx, store.AIUsage{
+		CreatedAt: now, Operation: store.AIUsageOpSummarize, Provider: "openai", Model: "gpt-4o-mini",
+		PromptTokens: 2000, CompletionTokens: 500, CostUSD: 0.42, CostKnown: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repoB.RecordAIUsage(ctx, store.AIUsage{
+		CreatedAt: now, Operation: store.AIUsageOpSummarize, Provider: "gemini", Model: "gemini-2.5-flash",
+		PromptTokens: 1000, CompletionTokens: 200, CostUSD: 0.05, CostKnown: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice's last run had a fallback error; Bob's last run succeeded cleanly.
+	if err := repoA.SetLastRunStats(ctx, store.LastRunStats{
+		CompletedAt: now, EditionDate: "2026-06-15", StoriesBuilt: 2, SourcesOK: 1,
+		AI: &store.AIRunStatus{
+			Summarizer:        "openai:gpt-4o-mini",
+			FallbackToLocal:   true,
+			FallbackCount:     1,
+			LastFallbackError: "HTTP 429: Alice rate limited",
+			Fallbacks: []store.AIFallbackDiagnostic{
+				{Operation: store.AIUsageOpSummarize, Provider: "openai:gpt-4o-mini", Count: 1, LastError: "HTTP 429: Alice rate limited"},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repoB.SetLastRunStats(ctx, store.LastRunStats{
+		CompletedAt: now, EditionDate: "2026-06-15", StoriesBuilt: 1, SourcesOK: 1,
+		AI: &store.AIRunStatus{
+			Summarizer:      "openai:gpt-4o-mini",
+			FallbackToLocal: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("Family AI", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.nowFunc = func() time.Time { return now }
+	if err := srv.ConfigureAuth(config.AuthConfig{
+		Mode:           config.AuthModeProxy,
+		TrustedProxies: config.StringList{"127.0.0.1/32"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	doProxy := func(subject, target string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = "127.0.0.1:43210"
+		req.Header.Set("Remote-User", subject)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Alice sees her fallback warning banner on /; Bob must NOT see Alice's fallback warning.
+	aliceHome := doProxy(alice.ExternalSubject, "/")
+	if aliceHome.Code != http.StatusOK || !strings.Contains(aliceHome.Body.String(), "Alice rate limited") {
+		t.Fatalf("expected Alice to see her own fallback warning, status=%d", aliceHome.Code)
+	}
+	bobHome := doProxy(bob.ExternalSubject, "/")
+	if bobHome.Code != http.StatusOK {
+		t.Fatalf("Bob GET / returned %d", bobHome.Code)
+	}
+	if strings.Contains(bobHome.Body.String(), "ai-fallback-banner") || strings.Contains(bobHome.Body.String(), "Alice rate limited") {
+		t.Errorf("Bob GET / leaked Alice's AI fallback warning")
+	}
+
+	// 2. Default /usage for admin Alice shows only Alice's spend ($0.42) plus Household scope link.
+	alicePersonal := doProxy(alice.ExternalSubject, "/usage")
+	if alicePersonal.Code != http.StatusOK {
+		t.Fatalf("Alice GET /usage returned %d", alicePersonal.Code)
+	}
+	apBody := alicePersonal.Body.String()
+	if !strings.Contains(apBody, "$0.42") || strings.Contains(apBody, "$0.05") || strings.Contains(apBody, "$0.47") {
+		t.Errorf("Alice personal /usage should show only $0.42, got unexpected totals")
+	}
+	if !strings.Contains(apBody, `href="/usage?scope=all"`) {
+		t.Errorf("expected admin Alice to see Household usage link")
+	}
+
+	// 3. Household /usage?scope=all for admin Alice aggregates Alice + Bob ($0.47) with per-member breakdown.
+	aliceHousehold := doProxy(alice.ExternalSubject, "/usage?scope=all")
+	if aliceHousehold.Code != http.StatusOK {
+		t.Fatalf("Alice GET /usage?scope=all returned %d", aliceHousehold.Code)
+	}
+	if cc := aliceHousehold.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("expected Cache-Control: no-store on admin household /usage, got %q", cc)
+	}
+	ahBody := aliceHousehold.Body.String()
+	for _, want := range []string{
+		"Household Total",
+		"Household Monthly Summary",
+		"Breakdown by Household Member",
+		"$0.47",
+		"Alice Admin",
+		"Bob Member",
+		"$0.42",
+		"$0.05",
+		`href="/usage?month=2026-05&amp;scope=all"`,
+	} {
+		if !strings.Contains(ahBody, want) {
+			t.Errorf("Alice GET /usage?scope=all missing %q", want)
+		}
+	}
+
+	// 4. Member Bob requesting /usage?scope=all must fail closed to Bob's own usage ($0.05 only).
+	bobHouseholdAttempt := doProxy(bob.ExternalSubject, "/usage?scope=all")
+	if bobHouseholdAttempt.Code != http.StatusOK {
+		t.Fatalf("Bob GET /usage?scope=all returned %d", bobHouseholdAttempt.Code)
+	}
+	bhBody := bobHouseholdAttempt.Body.String()
+	if !strings.Contains(bhBody, "$0.05") {
+		t.Errorf("Bob /usage missing Bob's own spend $0.05")
+	}
+	for _, forbidden := range []string{"$0.42", "$0.47", "Household Total", "Breakdown by Household Member", "Alice Admin", "Alice rate limited"} {
+		if strings.Contains(bhBody, forbidden) {
+			t.Errorf("Bob GET /usage?scope=all leaked %q", forbidden)
+		}
+	}
+}

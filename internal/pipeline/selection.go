@@ -21,6 +21,7 @@ type RankSelectionOptions struct {
 	MaxCandidatesPerInterest int
 	Concurrency              int
 	OnUsage                  func(res rank.Result)
+	OnFallback               func(provider, topic string, err error)
 }
 
 type topicBucket struct {
@@ -181,8 +182,14 @@ func SelectBalancedClustersWithRanker(
 		d := &drafts[job.draftIdx]
 		if out.err != nil {
 			log.Printf("warning: ai ranker %s failed for topic %q (%v); falling back to deterministic ranking", opts.Ranker.Name(), d.topic, out.err)
+			if opts.OnFallback != nil {
+				opts.OnFallback(opts.Ranker.Name(), d.topic, out.err)
+			}
 		} else if matched := countMatchedGrades(res.Grades, job.candidates); matched < len(job.candidates) {
 			log.Printf("warning: ai ranker %s returned partial grades (%d/%d) for topic %q; falling back to deterministic ranking", opts.Ranker.Name(), matched, len(job.candidates), d.topic)
+			if opts.OnFallback != nil {
+				opts.OnFallback(opts.Ranker.Name(), d.topic, fmt.Errorf("returned partial grades (%d/%d) for %s", matched, len(job.candidates), d.topic))
+			}
 		} else {
 			minGraded := applyGradesToBatch(d.clusters[:job.batchLen], job.candidates, res.Grades)
 			if job.batchLen < len(d.clusters) {

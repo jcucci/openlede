@@ -3,9 +3,12 @@ package embed
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -215,5 +218,38 @@ func TestCosineSimilarityEncodeDecodeAndAverage(t *testing.T) {
 	gotText := ArticleText("Headline", "   short\t\n   excerpt   ", "Longer cleaned full article body text.")
 	if gotText != "Headline Longer cleaned full article body text." {
 		t.Errorf("unexpected ArticleText: %q", gotText)
+	}
+}
+
+func TestOpenAIEmbedderRedactsSecretsInErrors(t *testing.T) {
+	const secretKey = "custom-embed-secret-token-445566"
+	padding := strings.Repeat("a", 180)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Echo the secret past the 180-byte mark so truncation at 200 runes would split it if unredacted.
+		http.Error(w, fmt.Sprintf(`{"error":{"message":"%s rejected %s"}}`, padding, secretKey), http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	emb := &OpenAIEmbedder{
+		Endpoint: srv.URL,
+		Model:    "text-embedding-3-small",
+		APIKey:   secretKey,
+		Client:   srv.Client(),
+	}
+	_, err := emb.Embed(context.Background(), []string{"hello"})
+	if err == nil {
+		t.Fatal("expected HTTP 401 error from OpenAIEmbedder")
+	}
+	if strings.Contains(err.Error(), secretKey) || strings.Contains(err.Error(), "custom-embed-secret") {
+		t.Fatalf("OpenAIEmbedder error leaked secret key: %v", err)
+	}
+
+	uErr := sanitizeURLError(&url.Error{
+		Op:  "Post",
+		URL: "https://alice:topsecret@embed.local:11434/api/embed?key=mysecret",
+		Err: fmt.Errorf("connection refused"),
+	})
+	if strings.Contains(uErr.Error(), "topsecret") || strings.Contains(uErr.Error(), "mysecret") {
+		t.Fatalf("sanitizeURLError leaked credentials: %v", uErr)
 	}
 }

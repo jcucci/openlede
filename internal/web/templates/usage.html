@@ -3,24 +3,73 @@
 <div class="edition-bar">
   <div>
     <strong>{{.MonthHeading}} AI Usage</strong>
-    <span class="muted"> · Calendar month in {{.TimezoneLabel}}</span>
+    <span class="muted"> &middot; Calendar month in {{.TimezoneLabel}}{{if .IsHouseholdScope}} &middot; Household Total{{end}}</span>
   </div>
-  <div class="edition-dates">
-    {{if .PrevMonthURL}}
-      <a class="pill" href="{{.PrevMonthURL}}">&larr; {{.PrevMonthLabel}}</a>
+  <div class="usage-controls">
+    {{if .CanViewHousehold}}
+    <div class="pill-group" role="group" aria-label="Usage scope">
+      <a class="pill{{if not .IsHouseholdScope}} active{{end}}" href="{{.PersonalScopeURL}}">My Usage</a>
+      <a class="pill{{if .IsHouseholdScope}} active{{end}}" href="{{.HouseholdScopeURL}}">Household</a>
+    </div>
     {{end}}
-    {{if not .IsCurrentMonth}}
-      <a class="pill active" href="/usage">Current Month</a>
-    {{end}}
-    {{if .NextMonthURL}}
-      <a class="pill" href="{{.NextMonthURL}}">{{.NextMonthLabel}} &rarr;</a>
-    {{end}}
+    <div class="edition-dates">
+      {{if .PrevMonthURL}}
+        <a class="pill" href="{{.PrevMonthURL}}">&larr; {{.PrevMonthLabel}}</a>
+      {{end}}
+      {{if not .IsCurrentMonth}}
+        <a class="pill active" href="{{.CurrentMonthURL}}">Current Month</a>
+      {{end}}
+      {{if .NextMonthURL}}
+        <a class="pill" href="{{.NextMonthURL}}">{{.NextMonthLabel}} &rarr;</a>
+      {{end}}
+    </div>
   </div>
 </div>
 
+<section class="card">
+  <h2 class="topic-heading">Active AI Status</h2>
+  <div class="ai-status-grid">
+    {{range .AIStatus.Features}}
+    <div class="ai-status-item">
+      <div class="ai-status-head">
+        <span class="usage-stat-label">{{.Label}}</span>
+        <span class="pill {{.BadgeClass}}">{{.BadgeText}}</span>
+      </div>
+      <div class="ai-status-value">
+        {{if .IsCode}}<code>{{.Value}}</code>{{else}}{{.Value}}{{end}}
+      </div>
+      <div class="ai-status-desc">{{.Description}}</div>
+    </div>
+    {{end}}
+  </div>
+
+  {{if .AIStatus.HasFallbacks}}
+  <div class="ai-fallback-notice" role="alert">
+    <div class="ai-fallback-notice-head">
+      <span class="pill health-warning">Fallback Warning</span>
+      <strong>{{.AIStatus.FallbackHeadline}}</strong>
+    </div>
+    <ul class="ai-fallback-list">
+      {{range .AIStatus.Fallbacks}}
+      <li>
+        <strong>{{.Operation}}</strong>
+        {{if .Provider}}<code>{{.Provider}}</code>{{end}}
+        <span class="muted">({{.CountText}})</span>{{if .LastError}}: <span class="ai-fallback-err">{{.LastError}}</span>{{end}}
+      </li>
+      {{end}}
+    </ul>
+    <p class="usage-note">
+      Check your provider API key, model name, or endpoint (e.g. <code>OPENLEDE_AI_PROVIDER</code>, <code>OPENLEDE_AI_API_KEY</code>, <code>OPENLEDE_AI_ENDPOINT</code>) and run <strong>Refresh Edition</strong> to retry.
+    </p>
+  </div>
+  {{else if .AIStatus.LastRunNote}}
+  <p class="usage-note">{{.AIStatus.LastRunNote}}</p>
+  {{end}}
+</section>
+
 {{if .HasUsage}}
 <section class="card">
-  <h2 class="topic-heading">Monthly Summary</h2>
+  <h2 class="topic-heading">{{if .IsHouseholdScope}}Household Monthly Summary{{else}}Monthly Summary{{end}}</h2>
   <div class="usage-stats">
     <div class="usage-stat">
       <div class="usage-stat-label">Estimated Spend</div>
@@ -49,6 +98,36 @@
   </p>
   {{end}}
 </section>
+
+{{if and .IsHouseholdScope .MemberBreakdown}}
+<section class="card">
+  <h2 class="topic-heading">Breakdown by Household Member</h2>
+  <div class="table-wrap">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th>Member</th>
+          <th>Role</th>
+          <th class="usage-num">Calls</th>
+          <th class="usage-num">Total Tokens</th>
+          <th class="usage-num">Est. Spend</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .MemberBreakdown}}
+        <tr>
+          <td>{{.DisplayName}}{{if .IsCurrentUser}} <span class="pill read-badge">You</span>{{end}}</td>
+          <td><code>{{.Role}}</code></td>
+          <td class="usage-num">{{.Calls}}</td>
+          <td class="usage-num">{{.TotalTokens}}</td>
+          <td class="usage-num">{{.CostLabel}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</section>
+{{end}}
 
 <section class="card">
   <h2 class="topic-heading">Breakdown by Operation &amp; Model</h2>
@@ -84,7 +163,7 @@
 {{else}}
 <div class="empty">
   <h2>No AI Usage Recorded for {{.MonthHeading}}</h2>
-  <p>No cloud or local LLM calls were logged in this calendar month. Cached summary reuse and extractive summarization do not incur AI calls.</p>
+  <p>No cloud or local LLM calls were logged in this calendar month. Cached summary reuse, extractive summarization, and calls that failed before reaching an LLM do not incur AI spend.</p>
 </div>
 {{end}}
 
