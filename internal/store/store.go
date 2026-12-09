@@ -373,30 +373,74 @@ func (r *RefreshRequest) IsFresh(now time.Time) bool {
 	}
 }
 
+// AIFallbackDiagnostic captures sanitized fallback error telemetry for a single AI
+// operation ("summarize", "rank", or "embed") during the most recent ingestion pass.
+type AIFallbackDiagnostic struct {
+	Operation string `json:"operation"`
+	Provider  string `json:"provider"`
+	Count     int    `json:"count"`
+	LastError string `json:"last_error"`
+}
+
+// AIRunStatus captures active configured AI features/providers and any sanitized LLM
+// fallback errors observed during the most recent ingestion pass.
+type AIRunStatus struct {
+	Summarizer            string                 `json:"summarizer"`
+	SummarizerDetailLevel string                 `json:"summarizer_detail_level,omitempty"`
+	FallbackToLocal       bool                   `json:"fallback_to_local,omitempty"`
+	Ranker                string                 `json:"ranker,omitempty"`
+	Embedder              string                 `json:"embedder,omitempty"`
+	FallbackCount         int                    `json:"fallback_count,omitempty"`
+	LastFallbackError     string                 `json:"last_fallback_error,omitempty"`
+	Fallbacks             []AIFallbackDiagnostic `json:"fallbacks,omitempty"`
+}
+
+// HasLLMConfigured reports whether any LLM-backed summarizer, AI ranker, or embedding provider is enabled.
+func (a AIRunStatus) HasLLMConfigured() bool {
+	sum := strings.ToLower(strings.TrimSpace(a.Summarizer))
+	if sum != "" && sum != "extractive" {
+		return true
+	}
+	return strings.TrimSpace(a.Ranker) != "" || strings.TrimSpace(a.Embedder) != ""
+}
+
+// ConfigOnly returns a copy containing only static provider configuration (no per-run fallback errors).
+func (a AIRunStatus) ConfigOnly() AIRunStatus {
+	return AIRunStatus{
+		Summarizer:            strings.TrimSpace(a.Summarizer),
+		SummarizerDetailLevel: strings.TrimSpace(a.SummarizerDetailLevel),
+		FallbackToLocal:       a.FallbackToLocal,
+		Ranker:                strings.TrimSpace(a.Ranker),
+		Embedder:              strings.TrimSpace(a.Embedder),
+	}
+}
+
 // LastRunStats captures the outcome of the most recent ingestion & edition build pass
 // so both single-process and split-container deployments can display run status in the Web UI.
 type LastRunStats struct {
-	CompletedAt        time.Time `json:"completed_at"`
-	EditionDate        string    `json:"edition_date"`
-	StoriesBuilt       int       `json:"stories_built"`
-	ArticlesIngest     int       `json:"articles_ingested"`
-	SourcesOK          int       `json:"sources_ok"`
-	SourcesNotModified int       `json:"sources_not_modified,omitempty"`
-	SourcesBackedOff   int       `json:"sources_backed_off,omitempty"`
-	SourcesFailed      int       `json:"sources_failed"`
-	PaywalledSkip      int       `json:"paywalled_skipped"`
-	FetchErrorSkip     int       `json:"fetch_error_skipped"`
-	SummariesReused    int       `json:"summaries_reused"`
-	DurationMs         int64     `json:"duration_ms"`
-	Error              string    `json:"error,omitempty"`
+	CompletedAt        time.Time    `json:"completed_at"`
+	EditionDate        string       `json:"edition_date"`
+	StoriesBuilt       int          `json:"stories_built"`
+	ArticlesIngest     int          `json:"articles_ingested"`
+	SourcesOK          int          `json:"sources_ok"`
+	SourcesNotModified int          `json:"sources_not_modified,omitempty"`
+	SourcesBackedOff   int          `json:"sources_backed_off,omitempty"`
+	SourcesFailed      int          `json:"sources_failed"`
+	PaywalledSkip      int          `json:"paywalled_skipped"`
+	FetchErrorSkip     int          `json:"fetch_error_skipped"`
+	SummariesReused    int          `json:"summaries_reused"`
+	DurationMs         int64        `json:"duration_ms"`
+	Error              string       `json:"error,omitempty"`
+	AI                 *AIRunStatus `json:"ai,omitempty"`
 }
 
-// RuntimeStatus bundles scheduler, refresh coordination, and last-run metadata
+// RuntimeStatus bundles scheduler, refresh coordination, aggregator AI config, and last-run metadata
 // fetched in a single SQLite query for Web UI pages and /healthz.
 type RuntimeStatus struct {
 	Scheduler *SchedulerState
 	Refresh   *RefreshRequest
 	LastRun   *LastRunStats
+	AIConfig  *AIRunStatus
 }
 
 // Open opens (or creates) the SQLite database at path, applies pragmas in deterministic order, and runs migrations.
@@ -860,6 +904,7 @@ const (
 	metaKeyRefreshRequested  = "refresh_requested"
 	metaKeyLastRunStats      = "last_run_stats"
 	metaKeyOnboardingSkipped = "onboarding_skipped"
+	metaKeyAggregatorAICfg   = "aggregator_ai_config"
 )
 
 var locationCache sync.Map // map[string]*time.Location
@@ -953,6 +998,22 @@ func (s *Store) GetLastRunStats(ctx context.Context) (*LastRunStats, error) {
 	return &stats, nil
 }
 
+// SetAIConfig persists the aggregator's instance-wide active AI configuration (provider/model
+// settings only; any per-run fallback errors are stripped) so split-container web instances can
+// show active AI status even before a user's first ingestion pass finishes.
+func (s *Store) SetAIConfig(ctx context.Context, cfg AIRunStatus) error {
+	clean := cfg.ConfigOnly()
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return fmt.Errorf("marshal aggregator ai config: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`,
+		metaKeyAggregatorAICfg, string(raw),
+	)
+	return err
+}
+
 // GetRefreshRequest returns the current refresh coordination record for this user, or (nil, nil) if none is stored.
 func (s *Store) GetRefreshRequest(ctx context.Context) (*RefreshRequest, error) {
 	var raw string
@@ -970,15 +1031,15 @@ func (s *Store) GetRefreshRequest(ctx context.Context) (*RefreshRequest, error) 
 	return &req, nil
 }
 
-// GetRuntimeStatus reads scheduler_state, refresh_requested, and last_run_stats for this user in a single query.
+// GetRuntimeStatus reads scheduler_state, refresh_requested, last_run_stats, and aggregator_ai_config in a single query.
 func (s *Store) GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error) {
 	schedKey := s.userMetaKey(metaKeySchedulerState)
 	refreshKey := s.userMetaKey(metaKeyRefreshRequested)
 	lastRunKey := s.userMetaKey(metaKeyLastRunStats)
 
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT key, value FROM meta WHERE key IN (?, ?, ?)`,
-		schedKey, refreshKey, lastRunKey,
+		`SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?)`,
+		schedKey, refreshKey, lastRunKey, metaKeyAggregatorAICfg,
 	)
 	if err != nil {
 		return RuntimeStatus{}, err
@@ -1011,6 +1072,12 @@ func (s *Store) GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error) {
 			var lr LastRunStats
 			if json.Unmarshal([]byte(raw), &lr) == nil {
 				status.LastRun = &lr
+			}
+		case metaKeyAggregatorAICfg:
+			var aiCfg AIRunStatus
+			if json.Unmarshal([]byte(raw), &aiCfg) == nil {
+				clean := aiCfg.ConfigOnly()
+				status.AIConfig = &clean
 			}
 		}
 	}

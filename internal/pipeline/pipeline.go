@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -41,6 +42,8 @@ type RunStats struct {
 	StoriesBuilt         int
 	SummariesReused      int
 	TopicsRanked         int
+	AIFallbacks          int
+	AIStatus             store.AIRunStatus
 	Duration             time.Duration
 }
 
@@ -103,6 +106,143 @@ func New(cfg *config.Config, st store.Repository) *Pipeline {
 		Embedder:   embed.New(cfg.Embeddings),
 		Ranker:     rank.New(cfg.Edition.AIRanking, cfg.Summarizer),
 	}
+}
+
+// ConfiguredAIStatus describes the active AI features and provider/model identifiers
+// configured on this pipeline (with zero fallback error fields).
+func (p *Pipeline) ConfiguredAIStatus() store.AIRunStatus {
+	if p == nil {
+		return store.AIRunStatus{Summarizer: "extractive"}
+	}
+	status := store.AIRunStatus{
+		Summarizer: summarize.TargetProvider(p.Summarizer),
+	}
+	if status.Summarizer == "" {
+		status.Summarizer = "extractive"
+	}
+	if dl := summarize.TargetDetailLevel(p.Summarizer); dl != "" {
+		status.SummarizerDetailLevel = dl
+	} else if p.Cfg != nil {
+		status.SummarizerDetailLevel = config.NormalizeDetailLevel(p.Cfg.Summarizer.DetailLevel)
+	}
+	if _, ok := p.Summarizer.(*summarize.FallbackSummarizer); ok {
+		status.FallbackToLocal = true
+	} else if p.Cfg != nil && status.Summarizer != "extractive" {
+		status.FallbackToLocal = p.Cfg.Summarizer.FallbackToLocal
+	}
+	if p.Ranker != nil {
+		status.Ranker = strings.TrimSpace(p.Ranker.Name())
+	}
+	if p.Embedder != nil {
+		status.Embedder = strings.TrimSpace(p.Embedder.Name())
+	}
+	return status
+}
+
+// ConfiguredAIStatusFromConfig derives the active AI provider status directly from cfg
+// so daemon startup can publish aggregator AI settings before the first ingestion pass finishes.
+func ConfiguredAIStatusFromConfig(cfg *config.Config) store.AIRunStatus {
+	if cfg == nil {
+		return store.AIRunStatus{Summarizer: "extractive"}
+	}
+	sum := summarize.New(cfg.Summarizer)
+	emb := embed.New(cfg.Embeddings)
+	rnk := rank.New(cfg.Edition.AIRanking, cfg.Summarizer)
+	tmp := &Pipeline{
+		Cfg:        cfg,
+		Summarizer: sum,
+		Embedder:   emb,
+		Ranker:     rnk,
+	}
+	return tmp.ConfiguredAIStatus()
+}
+
+func (p *Pipeline) configuredSecrets() []string {
+	var envNames []string
+	if p != nil && p.Cfg != nil {
+		if n := strings.TrimSpace(p.Cfg.Summarizer.APIKeyEnv); n != "" {
+			envNames = append(envNames, n)
+		}
+		if n := strings.TrimSpace(p.Cfg.Edition.AIRanking.APIKeyEnv); n != "" {
+			envNames = append(envNames, n)
+		}
+		if n := strings.TrimSpace(p.Cfg.Embeddings.APIKeyEnv); n != "" {
+			envNames = append(envNames, n)
+		}
+	}
+	envNames = append(envNames, "OPENLEDE_AI_API_KEY", "OPENLEDE_EMBED_API_KEY")
+
+	seen := make(map[string]struct{}, len(envNames))
+	var secrets []string
+	for _, name := range envNames {
+		val := strings.TrimSpace(os.Getenv(name))
+		if len(val) < 6 {
+			continue
+		}
+		if _, ok := seen[val]; ok {
+			continue
+		}
+		seen[val] = struct{}{}
+		secrets = append(secrets, val)
+	}
+	return secrets
+}
+
+type aiFallbackTracker struct {
+	secrets []string
+	status  store.AIRunStatus
+	index   map[string]int
+}
+
+func newAIFallbackTracker(base store.AIRunStatus, secrets []string) *aiFallbackTracker {
+	return &aiFallbackTracker{
+		secrets: secrets,
+		status:  base.ConfigOnly(),
+		index:   make(map[string]int),
+	}
+}
+
+func (t *aiFallbackTracker) recordError(operation, provider string, err error) {
+	if err == nil {
+		return
+	}
+	t.recordSanitized(operation, provider, summarize.SanitizeError(err, t.secrets...))
+}
+
+func (t *aiFallbackTracker) recordSanitized(operation, provider, msg string) {
+	operation = strings.TrimSpace(operation)
+	if operation == "" {
+		operation = "ai"
+	}
+	provider = strings.TrimSpace(provider)
+	clean := summarize.SanitizeErrorString(msg, t.secrets...)
+	if clean == "" {
+		clean = "provider error"
+	}
+	t.status.FallbackCount++
+	t.status.LastFallbackError = clean
+
+	key := operation + "\x00" + provider
+	if idx, ok := t.index[key]; ok {
+		t.status.Fallbacks[idx].Count++
+		t.status.Fallbacks[idx].LastError = clean
+		return
+	}
+	t.index[key] = len(t.status.Fallbacks)
+	t.status.Fallbacks = append(t.status.Fallbacks, store.AIFallbackDiagnostic{
+		Operation: operation,
+		Provider:  provider,
+		Count:     1,
+		LastError: clean,
+	})
+}
+
+func (t *aiFallbackTracker) snapshot() store.AIRunStatus {
+	out := t.status
+	if len(t.status.Fallbacks) > 0 {
+		out.Fallbacks = append([]store.AIFallbackDiagnostic(nil), t.status.Fallbacks...)
+	}
+	return out
 }
 
 func normalizeRepository(r store.Repository) store.Repository {
@@ -176,7 +316,11 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	wallStart := time.Now()
 	now := p.now()
 	editionDate := now.Format("2006-01-02")
-	stats = RunStats{EditionDate: editionDate}
+	aiTracker := newAIFallbackTracker(p.ConfiguredAIStatus(), p.configuredSecrets())
+	stats = RunStats{
+		EditionDate: editionDate,
+		AIStatus:    aiTracker.snapshot(),
+	}
 
 	if p.Store != nil {
 		if markRunning {
@@ -199,6 +343,9 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			if stats.Duration == 0 {
 				stats.Duration = time.Since(wallStart)
 			}
+			aiSnap := aiTracker.snapshot()
+			stats.AIStatus = aiSnap
+			stats.AIFallbacks = aiSnap.FallbackCount
 			rec := store.LastRunStats{
 				CompletedAt:        p.now().UTC(),
 				EditionDate:        stats.EditionDate,
@@ -212,6 +359,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				FetchErrorSkip:     stats.FetchErrorSkip,
 				SummariesReused:    stats.SummariesReused,
 				DurationMs:         stats.Duration.Milliseconds(),
+				AI:                 &aiSnap,
 			}
 			if err != nil {
 				rec.Error = err.Error()
@@ -256,6 +404,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				return stats, ctx.Err()
 			}
 			log.Printf("warning: embedding provider %s unavailable (%v); falling back to keyword + Jaccard pipeline", activeEmbedder.Name(), embErr)
+			aiTracker.recordError("embed", activeEmbedder.Name(), embErr)
 			activeEmbedder = nil
 			interestVecs = nil
 		}
@@ -393,6 +542,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				return stats, ctx.Err()
 			}
 			log.Printf("warning: embedding provider %s unavailable during ingest (%v); falling back to keyword + Jaccard pipeline", activeEmbedder.Name(), embErr)
+			aiTracker.recordError("embed", activeEmbedder.Name(), embErr)
 			activeEmbedder = nil
 			interestVecs = nil
 			for i := range analyzed {
@@ -495,6 +645,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 				return stats, ctx.Err()
 			}
 			log.Printf("warning: embedding provider %s unavailable during rescore (%v); falling back to keyword + Jaccard pipeline", activeEmbedder.Name(), embErr)
+			aiTracker.recordError("embed", activeEmbedder.Name(), embErr)
 			activeEmbedder = nil
 			interestVecs = nil
 			articleVecs = nil
@@ -652,6 +803,9 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			OnUsage: func(res rank.Result) {
 				appendUsage(store.AIUsageOpRank, "", res.Provider, res.PromptTokens, res.CompletionTokens, res.CostUSD, res.CostKnown)
 			},
+			OnFallback: func(provider, _ string, rankErr error) {
+				aiTracker.recordError(store.AIUsageOpRank, provider, rankErr)
+			},
 		},
 	)
 	stats.TopicsRanked = topicsRanked
@@ -745,7 +899,11 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 					return stats, ctx.Err()
 				}
 				log.Printf("summarize story %q: %v", cl.Articles[0].Title, err)
+				aiTracker.recordError(store.AIUsageOpSummarize, targetProvider, err)
 				continue
+			}
+			if sum.FallbackFrom != "" {
+				aiTracker.recordSanitized(store.AIUsageOpSummarize, sum.FallbackFrom, sum.FallbackErr)
 			}
 			appendUsage(store.AIUsageOpSummarize, clusterKey, sum.Provider, sum.PromptTokens, sum.CompletionTokens, sum.CostUSD, sum.CostKnown)
 		}
@@ -816,6 +974,8 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 
 	stats.UpdateStoriesBuilt = updatesBuilt
 	stats.StoriesBuilt = len(stories)
+	stats.AIStatus = aiTracker.snapshot()
+	stats.AIFallbacks = stats.AIStatus.FallbackCount
 	stats.Duration = time.Since(wallStart)
 	return stats, nil
 }

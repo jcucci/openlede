@@ -142,10 +142,14 @@
             <span class="story-queue-sources">
               {{- if .Articles}}{{(index .Articles 0).SourceName}} &middot; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}}{{else}}0 sources{{end -}}
             </span>
-            {{if .ReadAt}}<span class="story-read-indicator">&#10003; Read</span>{{end}}
+            <span class="story-queue-indicators">
+              {{- if .ProviderLabel}}<span class="story-provider{{if .IsLLMProvider}} is-llm{{end}}" title="Summarized via {{.Provider}}">{{.ProviderLabel}}</span>{{end -}}
+              {{- if .ReadAt}}<span class="story-read-indicator">&#10003; Read</span>{{end -}}
+            </span>
           </div>
           <div class="story-meta">
             <a href="/stories/{{.ID}}"><strong>Detailed summary &amp; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>
+            {{if .ProviderLabel}}<span>&middot;</span><span class="story-provider{{if .IsLLMProvider}} is-llm{{end}}" title="Summarized via {{.Provider}}">{{.ProviderLabel}}</span>{{end}}
             {{range .Articles}}
               <span>&middot;</span>
               <a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.SourceName}}</a>

@@ -24,12 +24,28 @@ services:
       TZ: ${TZ:-UTC}
       OPENLEDE_DB: /data/openlede.db
       OPENLEDE_RUN_AT: ${OPENLEDE_RUN_AT:-}
-      # Uncomment to use Ollama (local or LAN host) or a cloud API:
-      # OPENLEDE_AI_PROVIDER: ollama
-      # OPENLEDE_AI_ENDPOINT: http://host.docker.internal:11434
-      # OPENLEDE_AI_MODEL: llama3.2
-      # OPENLEDE_AI_DETAIL_LEVEL: standard
-      # OPENLEDE_AI_API_KEY: ${OPENLEDE_AI_API_KEY:-}
+      OPENLEDE_INTERVAL: ${OPENLEDE_INTERVAL:-}
+      # Optional AI summarizer overrides (leave unset to use config.yaml):
+      # Examples: OPENLEDE_AI_PROVIDER=ollama, OPENLEDE_AI_ENDPOINT=http://host.docker.internal:11434, OPENLEDE_AI_MODEL=llama3.2
+      OPENLEDE_AI_PROVIDER: ${OPENLEDE_AI_PROVIDER:-}
+      OPENLEDE_AI_ENDPOINT: ${OPENLEDE_AI_ENDPOINT:-}
+      OPENLEDE_AI_MODEL: ${OPENLEDE_AI_MODEL:-}
+      OPENLEDE_AI_DETAIL_LEVEL: ${OPENLEDE_AI_DETAIL_LEVEL:-}
+      OPENLEDE_AI_API_KEY: ${OPENLEDE_AI_API_KEY:-}
+      # Optional AI editorial ranking overrides (inherits summarizer provider/endpoint/model/API key when omitted):
+      OPENLEDE_AI_RANKING_ENABLED: ${OPENLEDE_AI_RANKING_ENABLED:-}
+      OPENLEDE_AI_RANKING_PROVIDER: ${OPENLEDE_AI_RANKING_PROVIDER:-}
+      OPENLEDE_AI_RANKING_ENDPOINT: ${OPENLEDE_AI_RANKING_ENDPOINT:-}
+      OPENLEDE_AI_RANKING_MODEL: ${OPENLEDE_AI_RANKING_MODEL:-}
+      OPENLEDE_AI_RANKING_API_KEY_ENV: ${OPENLEDE_AI_RANKING_API_KEY_ENV:-}
+      OPENLEDE_AI_RANKING_TIMEOUT_SECONDS: ${OPENLEDE_AI_RANKING_TIMEOUT_SECONDS:-}
+      OPENLEDE_AI_RANKING_MAX_CANDIDATES: ${OPENLEDE_AI_RANKING_MAX_CANDIDATES:-}
+      # Optional semantic embeddings overrides (ollama or openai):
+      OPENLEDE_EMBED_ENABLED: ${OPENLEDE_EMBED_ENABLED:-}
+      OPENLEDE_EMBED_PROVIDER: ${OPENLEDE_EMBED_PROVIDER:-}
+      OPENLEDE_EMBED_ENDPOINT: ${OPENLEDE_EMBED_ENDPOINT:-}
+      OPENLEDE_EMBED_MODEL: ${OPENLEDE_EMBED_MODEL:-}
+      OPENLEDE_EMBED_API_KEY: ${OPENLEDE_EMBED_API_KEY:-}
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - openlede-data:/data

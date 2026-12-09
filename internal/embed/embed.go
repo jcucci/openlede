@@ -326,18 +326,48 @@ func postJSON(ctx context.Context, client *http.Client, endpoint string, headers
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, ingest.Truncate(string(data), 200))
+		body := redactHeaderSecrets(string(data), headers)
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, ingest.Truncate(body, 200))
 	}
 	return data, nil
 }
 
-// sanitizeURLError strips query strings from *url.Error so credentials can never leak into logs.
+func redactHeaderSecrets(body string, headers map[string]string) string {
+	for k, v := range headers {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk != "authorization" && !strings.Contains(lk, "key") && !strings.Contains(lk, "token") && !strings.Contains(lk, "secret") {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		if strings.HasPrefix(strings.ToLower(val), "bearer ") {
+			val = strings.TrimSpace(val[len("bearer "):])
+		} else if strings.HasPrefix(strings.ToLower(val), "basic ") {
+			val = strings.TrimSpace(val[len("basic "):])
+		}
+		if len(val) >= 6 {
+			body = strings.ReplaceAll(body, val, "[REDACTED]")
+		}
+	}
+	return body
+}
+
+// sanitizeURLError strips userinfo and query strings from *url.Error so credentials can never leak into logs.
 func sanitizeURLError(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		if u, parseErr := url.Parse(ue.URL); parseErr == nil && u.RawQuery != "" {
-			u.RawQuery = "REDACTED"
-			ue.URL = u.String()
+		if u, parseErr := url.Parse(ue.URL); parseErr == nil {
+			changed := false
+			if u.User != nil {
+				u.User = nil
+				changed = true
+			}
+			if u.RawQuery != "" {
+				u.RawQuery = "REDACTED"
+				changed = true
+			}
+			if changed {
+				ue.URL = u.String()
+			}
 		}
 	}
 	return err

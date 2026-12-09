@@ -3591,4 +3591,122 @@ func TestPipelineAIRankingPreSummarizationTrimmingAndUsageLedger(t *testing.T) {
 	if err != nil || len(fbRankRows) != 1 || fbRankRows[0].PromptTokens != 550 {
 		t.Fatalf("expected billed failed rank call recorded in ai_usage, got rows=%+v err=%v", fbRankRows, err)
 	}
+	if fbStats.AIFallbacks != 1 || fbStats.AIStatus.FallbackCount != 1 {
+		t.Errorf("expected 1 AI fallback recorded for failed ranker, got stats=%+v", fbStats)
+	}
+	lr, err := stFallback.GetLastRunStats(ctx)
+	if err != nil || lr == nil || lr.AI == nil || lr.AI.FallbackCount != 1 || len(lr.AI.Fallbacks) != 1 || lr.AI.Fallbacks[0].Operation != store.AIUsageOpRank {
+		t.Fatalf("expected persisted LastRunStats.AI rank fallback diagnostic, got (%+v, %v)", lr, err)
+	}
+}
+
+type failingEmbedderStub struct {
+	name string
+	err  error
+}
+
+func (f *failingEmbedderStub) Name() string { return f.name }
+func (f *failingEmbedderStub) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, f.err
+}
+
+func TestPipelinePersistsAIFallbackDiagnosticsAndRedactsSecrets(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+
+	const secretKey = "custom-pipeline-secret-token-778899"
+	t.Setenv("OPENLEDE_AI_API_KEY", secretKey)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Wire</title>
+<item>
+  <title>Linux kernel improves SQLite concurrency</title>
+  <link>%s/a1</link>
+  <description>Detailed Linux kernel and SQLite benchmark findings published today.</description>
+  <pubDate>%s</pubDate>
+</item>
+<item>
+  <title>Linux Wayland compositor reduces frame latency</title>
+  <link>%s/a2</link>
+  <description>Open source Linux Wayland compositor update cuts display latency.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, now.Add(-30*time.Minute).Format(time.RFC1123Z), srv.URL, now.Add(-20*time.Minute).Format(time.RFC1123Z))
+		case "/a1", "/a2":
+			fmt.Fprint(w, `<html><body><article><p>Linux engineering teams published benchmarks showing faster SQLite and Wayland performance across self-hosted deployments.</p></article></body></html>`)
+		case "/v1/chat/completions":
+			http.Error(w, fmt.Sprintf(`{"error":{"message":"Invalid key %s at https://api.openai.com/v1?api_key=%s"}}`, secretKey, secretKey), http.StatusUnauthorized)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Edition.MaxStoriesPerInterest = 1
+	cfg.Summarizer = config.SummarizerConfig{
+		Provider:        "openai",
+		Endpoint:        srv.URL + "/v1",
+		Model:           "gpt-4o-mini",
+		APIKeyEnv:       "OPENLEDE_AI_API_KEY",
+		FallbackToLocal: true,
+		DetailLevel:     config.DetailLevelStandard,
+	}
+	cfg.Edition.AIRanking = config.AIRankingConfig{
+		Enabled: true,
+	}
+	cfg.Sources = []config.SourceConfig{{Name: "Wire", URL: srv.URL + "/feed.xml"}}
+	cfg.Interests = []config.InterestConfig{{Name: "Technology", Keywords: []string{"linux", "sqlite", "wayland"}, Weight: 1.5}}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+	pipe.Embedder = &failingEmbedderStub{
+		name: "openai:text-embedding-3-small",
+		err:  fmt.Errorf("http 401: invalid bearer %s", secretKey),
+	}
+
+	stats, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce should succeed via fallbacks, got err=%v", err)
+	}
+	if stats.StoriesBuilt != 1 {
+		t.Fatalf("expected 1 story built via extractive fallback, got %d", stats.StoriesBuilt)
+	}
+	// Expect 3 fallback diagnostics: embed (1), rank (1), summarize (1).
+	if stats.AIFallbacks != 3 || stats.AIStatus.FallbackCount != 3 {
+		t.Fatalf("expected 3 AI fallbacks (embed+rank+summarize), got %+v", stats.AIStatus)
+	}
+
+	lr, err := st.GetLastRunStats(ctx)
+	if err != nil || lr == nil || lr.AI == nil {
+		t.Fatalf("GetLastRunStats missing AI diagnostics: (%+v, %v)", lr, err)
+	}
+	if lr.AI.Summarizer != "openai:gpt-4o-mini" || lr.AI.Ranker != "openai:gpt-4o-mini" || lr.AI.Embedder != "openai:text-embedding-3-small" {
+		t.Errorf("unexpected configured AI providers in LastRunStats: %+v", lr.AI)
+	}
+	if lr.AI.FallbackCount != 3 || len(lr.AI.Fallbacks) != 3 {
+		t.Fatalf("expected 3 per-operation fallback entries, got %+v", lr.AI.Fallbacks)
+	}
+	rawJSON, _ := json.Marshal(lr.AI)
+	if strings.Contains(string(rawJSON), secretKey) {
+		t.Fatalf("persisted LastRunStats.AI leaked secret key: %s", string(rawJSON))
+	}
+	if !strings.Contains(string(rawJSON), "[REDACTED]") {
+		t.Errorf("expected redacted marker in persisted AI diagnostics: %s", string(rawJSON))
+	}
 }

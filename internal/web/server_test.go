@@ -3770,3 +3770,221 @@ func TestWebStoryToggleJSONAndScrollPreservationAnchors(t *testing.T) {
 		t.Errorf("expected 403 for cross-origin JSON POST read, got %d", csrfRec.Code)
 	}
 }
+
+func TestWebAIUsageZeroUsageVisibilityAndFallbackWarnings(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	srv, err := NewServer("OpenLede AI Visibility", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.nowFunc = func() time.Time { return now }
+	h := srv.Handler()
+
+	// Seed an edition with both extractive and LLM stories to verify per-story provider visibility on /.
+	srcID, err := st.AddSource(ctx, store.Source{Name: "Open Wire", URL: "https://wire.example/rss.xml", Kind: "rss", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	art1, err := st.UpsertArticle(ctx, store.Article{
+		SourceID: srcID, CanonicalURL: "https://wire.example/1", OriginalURL: "https://wire.example/1",
+		Title: "Story One", PublishedAt: now, Excerpt: "Excerpt one", PaywallStatus: "free", ContentHash: "h1", RelevanceScore: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	art2, err := st.UpsertArticle(ctx, store.Article{
+		SourceID: srcID, CanonicalURL: "https://wire.example/2", OriginalURL: "https://wire.example/2",
+		Title: "Story Two", PublishedAt: now, Excerpt: "Excerpt two", PaywallStatus: "free", ContentHash: "h2", RelevanceScore: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date: "2026-12-10", GeneratedAt: now, StoryCount: 2, ArticleCount: 2, IntroNote: "Curated 2 stories.",
+		Stories: []store.Story{
+			{
+				ClusterKey: "ck-1", PrimaryTopic: "Technology", Title: "LLM Story",
+				BriefSummary: "LLM brief.", DetailedSummary: "LLM detailed.", Score: 3,
+				Provider: "openai:gpt-4o-mini", Articles: []store.Article{{ID: art1}},
+			},
+			{
+				ClusterKey: "ck-2", PrimaryTopic: "Technology", Title: "Extractive Story",
+				BriefSummary: "Extractive brief.", DetailedSummary: "Extractive detailed.", Score: 2,
+				Provider: "extractive", Articles: []store.Article{{ID: art2}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Even with zero AI usage and no runtime status yet, /usage is reachable from nav.main-nav
+	// and edition cards show per-story provider labels.
+	homeRec := httptest.NewRecorder()
+	h.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if homeRec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", homeRec.Code)
+	}
+	homeBody := homeRec.Body.String()
+	for _, want := range []string{
+		`<a href="/usage" class="">AI Usage</a>`,
+		`title="Summarized via openai:gpt-4o-mini">openai:gpt-4o-mini</span>`,
+		`title="Summarized via extractive">Extractive</span>`,
+	} {
+		if !strings.Contains(homeBody, want) {
+			t.Errorf("GET / missing %q", want)
+		}
+	}
+
+	// 2. Aggregator publishes extractive config -> status bar & footer show "AI: Extractive" linking to /usage.
+	if err := st.SetAIConfig(ctx, store.AIRunStatus{
+		Summarizer:            "extractive",
+		SummarizerDetailLevel: "standard",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	homeRec = httptest.NewRecorder()
+	h.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(homeRec.Body.String(), `>AI: Extractive</a>`) {
+		t.Errorf("expected 'AI: Extractive' status link when running in extractive mode")
+	}
+	usageRec := httptest.NewRecorder()
+	h.ServeHTTP(usageRec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	for _, want := range []string{"Active AI Status", "Extractive (offline)", "Offline", "No AI Usage Recorded for December 2026"} {
+		if !strings.Contains(usageRec.Body.String(), want) {
+			t.Errorf("GET /usage (extractive) missing %q", want)
+		}
+	}
+
+	// 3. Aggregator publishes active LLM providers with 0 monthly calls -> status bar shows "AI: $0.00 (0 calls)".
+	if err := st.SetAIConfig(ctx, store.AIRunStatus{
+		Summarizer:            "openai:gpt-4o-mini",
+		SummarizerDetailLevel: "comprehensive",
+		FallbackToLocal:       true,
+		Ranker:                "openai:gpt-4o-mini",
+		Embedder:              "ollama:nomic-embed-text",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	homeRec = httptest.NewRecorder()
+	h.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	homeBody = homeRec.Body.String()
+	if !strings.Contains(homeBody, `>AI: $0.00 (0 calls)</a>`) || !strings.Contains(homeBody, "Summarizer: openai:gpt-4o-mini") {
+		t.Errorf("expected 'AI: $0.00 (0 calls)' with configured provider tooltip, got:\n%s", homeBody)
+	}
+	usageRec = httptest.NewRecorder()
+	h.ServeHTTP(usageRec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	for _, want := range []string{"<code>openai:gpt-4o-mini</code>", "<code>ollama:nomic-embed-text</code>", "Active"} {
+		if !strings.Contains(usageRec.Body.String(), want) {
+			t.Errorf("GET /usage (LLM zero calls) missing %q", want)
+		}
+	}
+
+	// 4. LastRunStats records LLM fallback errors -> calm warning banner appears on /, detailed diagnostics on /usage,
+	// and any secret-looking string is sanitized before rendering.
+	if err := st.SetLastRunStats(ctx, store.LastRunStats{
+		CompletedAt:  now.Add(-5 * time.Minute),
+		EditionDate:  "2026-12-10",
+		StoriesBuilt: 2,
+		SourcesOK:    1,
+		AI: &store.AIRunStatus{
+			Summarizer:            "openai:gpt-4o-mini",
+			SummarizerDetailLevel: "standard",
+			FallbackToLocal:       true,
+			FallbackCount:         2,
+			LastFallbackError:     "HTTP 401: Incorrect API key sk-proj-shouldnotleak123456",
+			Fallbacks: []store.AIFallbackDiagnostic{
+				{
+					Operation: store.AIUsageOpSummarize,
+					Provider:  "openai:gpt-4o-mini",
+					Count:     2,
+					LastError: "HTTP 401: Incorrect API key sk-proj-shouldnotleak123456",
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	homeRec = httptest.NewRecorder()
+	h.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	homeBody = homeRec.Body.String()
+	for _, want := range []string{
+		`class="ai-fallback-banner" role="alert"`,
+		`Configured summarizer fell back to extractive (2 fallbacks in last run).`,
+		`status-dot-warning`,
+		`status-spend-warning`,
+		`>AI: Fallback warning</a>`,
+		`[REDACTED]`,
+	} {
+		if !strings.Contains(homeBody, want) {
+			t.Errorf("GET / (fallback warning) missing %q", want)
+		}
+	}
+	if strings.Contains(homeBody, "sk-proj-shouldnotleak123456") {
+		t.Errorf("GET / leaked raw secret in fallback warning banner")
+	}
+
+	usageRec = httptest.NewRecorder()
+	h.ServeHTTP(usageRec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	usageBody := usageRec.Body.String()
+	for _, want := range []string{
+		`class="ai-fallback-notice" role="alert"`,
+		`2 AI fallback errors`,
+		`<strong>Summarizer</strong>`,
+		`<code>openai:gpt-4o-mini</code>`,
+		`2 fallbacks`,
+		`[REDACTED]`,
+	} {
+		if !strings.Contains(usageBody, want) {
+			t.Errorf("GET /usage (fallback diagnostics) missing %q", want)
+		}
+	}
+	if strings.Contains(usageBody, `class="ai-fallback-banner"`) {
+		t.Errorf("GET /usage should not duplicate global ai-fallback-banner above the detailed notice")
+	}
+	if strings.Contains(usageBody, "sk-proj-shouldnotleak123456") {
+		t.Errorf("GET /usage leaked raw secret in fallback diagnostics")
+	}
+
+	// 5. /healthz exposes ai_summarizer and ai_fallback_count without leaking raw error text.
+	healthRec := httptest.NewRecorder()
+	h.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	healthBody := healthRec.Body.String()
+	if !strings.Contains(healthBody, `"ai_summarizer":"openai:gpt-4o-mini"`) || !strings.Contains(healthBody, `"ai_fallback_count":2`) {
+		t.Errorf("unexpected /healthz AI telemetry: %s", healthBody)
+	}
+	if strings.Contains(healthBody, "Incorrect API key") {
+		t.Errorf("/healthz must not expose raw fallback error messages: %s", healthBody)
+	}
+
+	// 6. Reconfiguring aggregator (updating SetAIConfig before next run) immediately reflects the new
+	// provider config in /usage, and switching back to pure extractive clears stale LLM fallback warnings.
+	if err := st.SetAIConfig(ctx, store.AIRunStatus{
+		Summarizer:            "gemini:gemini-2.5-flash",
+		SummarizerDetailLevel: "standard",
+		FallbackToLocal:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconfRec := httptest.NewRecorder()
+	h.ServeHTTP(reconfRec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	if !strings.Contains(reconfRec.Body.String(), "<code>gemini:gemini-2.5-flash</code>") || !strings.Contains(reconfRec.Body.String(), "2 AI fallback errors") {
+		t.Errorf("expected live gemini config merged with last-run fallback diagnostics, got:\n%s", reconfRec.Body.String())
+	}
+
+	if err := st.SetAIConfig(ctx, store.AIRunStatus{Summarizer: "extractive"}); err != nil {
+		t.Fatal(err)
+	}
+	extRec := httptest.NewRecorder()
+	h.ServeHTTP(extRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if strings.Contains(extRec.Body.String(), "ai-fallback-banner") || !strings.Contains(extRec.Body.String(), `>AI: Extractive</a>`) {
+		t.Errorf("expected switching aggregator back to extractive to clear stale LLM fallback warning")
+	}
+}

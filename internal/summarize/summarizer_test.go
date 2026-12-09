@@ -3,6 +3,7 @@ package summarize
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1315,4 +1316,114 @@ func TestSummarizersStripNPREmbedBoilerplateFromInputs(t *testing.T) {
 			t.Errorf("LLM prompt dropped legitimate prose:\n%s", prompt)
 		}
 	})
+}
+
+func TestSanitizeErrorRedactsSecretsAndExtractsProviderMessages(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		secrets   []string
+		wantSub   []string
+		forbidSub []string
+	}{
+		{
+			name:      "openai_json_401_echoed_key",
+			raw:       `http 401: {"error":{"message":"Incorrect API key provided: sk-proj-abc1234567890XYZ. You can find your API key at https://platform.openai.com/account/api-keys?token=mysecret.","type":"invalid_request_error"}}`,
+			wantSub:   []string{"HTTP 401:", "Incorrect API key provided:", "[REDACTED]"},
+			forbidSub: []string{"sk-proj-abc1234567890XYZ", "token=mysecret"},
+		},
+		{
+			name:      "truncated_json_provider_error",
+			raw:       `http 403: {"error":{"code":403,"message":"API key not valid. Please pass a valid API key. AIzaSyD1234567890abcdefghijk","status":"PERMISSION_DEN`,
+			wantSub:   []string{"HTTP 403:", "API key not valid.", "[REDACTED]"},
+			forbidSub: []string{"AIzaSyD1234567890abcdefghijk"},
+		},
+		{
+			name:      "truncated_mid_message_json_no_closing_quote",
+			raw:       `http 401: {"error":{"type":"invalid_request_error","message":"Incorrect API key provided: sk-proj-abc1234567890XYZ. Check your account at https://platform.openai.com/account/a…`,
+			wantSub:   []string{"HTTP 401: Incorrect API key provided:", "[REDACTED]"},
+			forbidSub: []string{"sk-proj-abc1234567890XYZ", `"type":"invalid_request_error"`},
+		},
+		{
+			name:      "url_userinfo_query_and_auth_headers",
+			raw:       `Post "https://user:superpass@llm.internal:8443/v1/chat?key=AIzaSySecret1234567890": Authorization: Bearer tok-secret-99999 failed`,
+			wantSub:   []string{"https://llm.internal:8443/v1/chat", "[REDACTED]"},
+			forbidSub: []string{"superpass", "AIzaSySecret1234567890", "tok-secret-99999"},
+		},
+		{
+			name:      "custom_literal_secret_redacted",
+			raw:       `http 401: custom gateway rejected credential my-unusual-homelab-secret-42`,
+			secrets:   []string{"my-unusual-homelab-secret-42"},
+			wantSub:   []string{"HTTP 401:", "[REDACTED]"},
+			forbidSub: []string{"my-unusual-homelab-secret-42"},
+		},
+		{
+			name:      "anthropic_key_and_multiline",
+			raw:       "http 401: invalid x-api-key=sk-ant-api03-secretvalue12345\nnext line detail",
+			wantSub:   []string{"HTTP 401:", "[REDACTED]", "next line detail"},
+			forbidSub: []string{"sk-ant-api03-secretvalue12345", "\n"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeErrorString(tc.raw, tc.secrets...)
+			for _, want := range tc.wantSub {
+				if !strings.Contains(got, want) {
+					t.Errorf("SanitizeErrorString() = %q, missing %q", got, want)
+				}
+			}
+			for _, forbid := range tc.forbidSub {
+				if strings.Contains(got, forbid) {
+					t.Errorf("SanitizeErrorString() = %q, leaked forbidden %q", got, forbid)
+				}
+			}
+			if len([]rune(got)) > maxSanitizedErrorRunes+1 {
+				t.Errorf("SanitizeErrorString() exceeded rune limit: %d", len([]rune(got)))
+			}
+		})
+	}
+}
+
+func TestFallbackSummarizerPopulatesSanitizedFallbackInfo(t *testing.T) {
+	art := []store.Article{{
+		SourceName:   "Open Wire",
+		CanonicalURL: "https://openwire.example/fallback-info",
+		Title:        "Fallback Diagnostic Story",
+		Excerpt:      "Enough context for a fallback extractive summary sentence with over forty characters.",
+	}}
+
+	const customKey = "custom-provider-key-987654"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, fmt.Sprintf(`{"error":{"message":"Unauthorized key %s"}}`, customKey), http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	primary := &OpenAISummarizer{
+		Endpoint: srv.URL,
+		Model:    "gpt-4o-mini",
+		APIKey:   customKey,
+		Client:   srv.Client(),
+	}
+	fb := &FallbackSummarizer{
+		Primary:  primary,
+		Fallback: &ExtractiveSummarizer{},
+	}
+
+	res, err := fb.Summarize(context.Background(), "Technology", art)
+	if err != nil {
+		t.Fatalf("FallbackSummarizer.Summarize: %v", err)
+	}
+	if res.Provider != "extractive" {
+		t.Errorf("expected extractive fallback provider, got %q", res.Provider)
+	}
+	if res.FallbackFrom != "openai:gpt-4o-mini" {
+		t.Errorf("expected FallbackFrom=openai:gpt-4o-mini, got %q", res.FallbackFrom)
+	}
+	if !strings.Contains(res.FallbackErr, "HTTP 401") || !strings.Contains(res.FallbackErr, "[REDACTED]") {
+		t.Errorf("expected sanitized HTTP 401 fallback diagnostic, got %q", res.FallbackErr)
+	}
+	if strings.Contains(res.FallbackErr, customKey) {
+		t.Errorf("FallbackErr leaked API key: %q", res.FallbackErr)
+	}
 }

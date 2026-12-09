@@ -217,6 +217,13 @@ var statusMessages = map[string]string{
 type monthlyAISpendDisplay struct {
 	Label   string
 	Tooltip string
+	Warning bool
+}
+
+type aiFallbackBanner struct {
+	Active  bool
+	Summary string
+	Detail  string
 }
 
 type baseView struct {
@@ -235,6 +242,7 @@ type baseView struct {
 	LastRunDetail      string
 	NextRunFooter      string
 	MonthlyAISpend     monthlyAISpendDisplay
+	AIFallbackWarning  aiFallbackBanner
 	AuthActive         bool
 	AuthMode           string
 	CurrentUserName    string
@@ -277,6 +285,8 @@ type baseViewState struct {
 	view              baseView
 	displayLoc        *time.Location
 	now               time.Time
+	runtimeStatus     store.RuntimeStatus
+	aiStatus          *store.AIRunStatus
 	currentMonthUsage store.AIUsageSummary
 	currentMonthErr   error
 }
@@ -330,6 +340,9 @@ func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, retur
 			schedState.NextRunAt.Format("Mon, Jan 2, 15:04 MST"), scheduleSpecSuffix(schedState))
 	}
 
+	aiStatus := s.resolveAIStatus(r, runtimeStatus)
+	fallbackBanner := formatAIFallbackBanner(aiStatus)
+
 	var (
 		monthlySpend      monthlyAISpendDisplay
 		currentMonthUsage store.AIUsageSummary
@@ -339,8 +352,11 @@ func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, retur
 		startUTC, endUTC, monthLabel := calendarMonthBounds(now, displayLoc)
 		currentMonthUsage, currentMonthErr = repo.GetAIUsageSummary(ctx, startUTC, endUTC)
 		if currentMonthErr == nil {
-			monthlySpend = formatMonthlyAISpend(currentMonthUsage, monthLabel)
+			monthlySpend = formatAIStatusDisplay(currentMonthUsage, monthLabel, aiStatus)
 		}
+	} else if aiStatus != nil {
+		_, _, monthLabel := calendarMonthBounds(now, displayLoc)
+		monthlySpend = formatAIStatusDisplay(store.AIUsageSummary{}, monthLabel, aiStatus)
 	}
 
 	authActive := s.authActive()
@@ -373,6 +389,7 @@ func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, retur
 			LastRunDetail:      lastRunDetail,
 			NextRunFooter:      nextRunFooter,
 			MonthlyAISpend:     monthlySpend,
+			AIFallbackWarning:  fallbackBanner,
 			AuthActive:         authActive,
 			AuthMode:           authMode,
 			CurrentUserName:    currentUserName,
@@ -381,9 +398,42 @@ func (s *Server) buildBaseViewState(r *http.Request, pageTitle, activeNav, retur
 		},
 		displayLoc:        displayLoc,
 		now:               now,
+		runtimeStatus:     runtimeStatus,
+		aiStatus:          aiStatus,
 		currentMonthUsage: currentMonthUsage,
 		currentMonthErr:   currentMonthErr,
 	}
+}
+
+func (s *Server) resolveAIStatus(_ *http.Request, rt store.RuntimeStatus) *store.AIRunStatus {
+	var base *store.AIRunStatus
+	if rt.AIConfig != nil {
+		cp := rt.AIConfig.ConfigOnly()
+		base = &cp
+	} else if s.Pipeline != nil {
+		cp := s.Pipeline.ConfiguredAIStatus()
+		base = &cp
+	}
+	if rt.LastRun != nil && rt.LastRun.AI != nil {
+		if base == nil {
+			cp := *rt.LastRun.AI
+			if len(rt.LastRun.AI.Fallbacks) > 0 {
+				cp.Fallbacks = append([]store.AIFallbackDiagnostic(nil), rt.LastRun.AI.Fallbacks...)
+			}
+			return &cp
+		}
+		// Keep live aggregator provider configuration from AIConfig/Pipeline, and attach the user's
+		// most recent run fallback diagnostics while LLM features remain enabled.
+		if base.HasLLMConfigured() && rt.LastRun.AI.FallbackCount > 0 {
+			base.FallbackCount = rt.LastRun.AI.FallbackCount
+			base.LastFallbackError = rt.LastRun.AI.LastFallbackError
+			if len(rt.LastRun.AI.Fallbacks) > 0 {
+				base.Fallbacks = append([]store.AIFallbackDiagnostic(nil), rt.LastRun.AI.Fallbacks...)
+			}
+		}
+		return base
+	}
+	return base
 }
 
 func formatScheduleStatus(state *store.SchedulerState, now time.Time) string {
@@ -458,12 +508,14 @@ func formatSourcesSummary(ok, failed int) string {
 
 type editionStoryItem struct {
 	store.Story
-	Index        int
-	Active       bool
-	SelectURL    string
-	PaneURL      string
-	ReadReturnTo string
-	SaveReturnTo string
+	Index         int
+	Active        bool
+	ProviderLabel string
+	IsLLMProvider bool
+	SelectURL     string
+	PaneURL       string
+	ReadReturnTo  string
+	SaveReturnTo  string
 }
 
 type topicGroup struct {
@@ -526,6 +578,8 @@ type healthLastRun struct {
 	FetchErrorSkip     int       `json:"fetch_error_skipped"`
 	SummariesReused    int       `json:"summaries_reused"`
 	DurationMs         int64     `json:"duration_ms"`
+	AISummarizer       string    `json:"ai_summarizer,omitempty"`
+	AIFallbackCount    int       `json:"ai_fallback_count,omitempty"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -548,7 +602,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				payload["refresh_state"] = rt.Refresh.State
 			}
 			if rt.LastRun != nil {
-				payload["last_run"] = healthLastRun{
+				hlr := healthLastRun{
 					OK:                 rt.LastRun.Error == "",
 					CompletedAt:        rt.LastRun.CompletedAt,
 					EditionDate:        rt.LastRun.EditionDate,
@@ -563,6 +617,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 					SummariesReused:    rt.LastRun.SummariesReused,
 					DurationMs:         rt.LastRun.DurationMs,
 				}
+				if rt.LastRun.AI != nil {
+					hlr.AISummarizer = rt.LastRun.AI.Summarizer
+					hlr.AIFallbackCount = rt.LastRun.AI.FallbackCount
+				}
+				payload["last_run"] = hlr
 			}
 		}
 	}
@@ -653,10 +712,13 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 				idxByTopic[topic] = idx
 				groups = append(groups, topicGroup{Topic: topic})
 			}
+			provLabel, isLLM := formatStoryProviderLabel(st.Provider)
 			groups[idx].Stories = append(groups[idx].Stories, editionStoryItem{
-				Story:     st,
-				SelectURL: buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, false),
-				PaneURL:   buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, true),
+				Story:         st,
+				ProviderLabel: provLabel,
+				IsLLMProvider: isLLM,
+				SelectURL:     buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, false),
+				PaneURL:       buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, true),
 			})
 		}
 
@@ -1045,6 +1107,116 @@ func formatMonthlyAISpend(summary store.AIUsageSummary, monthLabel string) month
 	}
 }
 
+func formatStoryProviderLabel(provider string) (string, bool) {
+	p := strings.TrimSpace(provider)
+	if p == "" {
+		return "", false
+	}
+	prov, _ := summarize.SplitProviderModel(p)
+	if prov == "" || prov == "extractive" {
+		return "Extractive", false
+	}
+	return p, true
+}
+
+func formatAIStatusDisplay(summary store.AIUsageSummary, monthLabel string, ai *store.AIRunStatus) monthlyAISpendDisplay {
+	summary = filterLLMUsageSummary(summary)
+	if summary.CallCount > 0 {
+		disp := formatMonthlyAISpend(summary, monthLabel)
+		if ai != nil && ai.FallbackCount > 0 {
+			disp.Warning = true
+			notice := fmt.Sprintf("Last run had %s", pluralizeCount(ai.FallbackCount, "AI fallback", "AI fallbacks"))
+			if errMsg := summarize.SanitizeErrorString(ai.LastFallbackError); errMsg != "" {
+				notice += ": " + errMsg
+			}
+			if disp.Tooltip != "" {
+				disp.Tooltip += " · " + notice
+			} else {
+				disp.Tooltip = notice
+			}
+		}
+		return disp
+	}
+	if ai == nil {
+		return monthlyAISpendDisplay{}
+	}
+	if ai.FallbackCount > 0 {
+		tooltip := fmt.Sprintf("Last run had %s", pluralizeCount(ai.FallbackCount, "AI fallback", "AI fallbacks"))
+		if errMsg := summarize.SanitizeErrorString(ai.LastFallbackError); errMsg != "" {
+			tooltip += ": " + errMsg
+		}
+		return monthlyAISpendDisplay{
+			Label:   "AI: Fallback warning",
+			Tooltip: tooltip,
+			Warning: true,
+		}
+	}
+	if !ai.HasLLMConfigured() {
+		return monthlyAISpendDisplay{
+			Label:   "AI: Extractive",
+			Tooltip: "Offline extractive summarization (no LLM calls) · click to view AI status & usage",
+		}
+	}
+	var parts []string
+	if sum := strings.TrimSpace(ai.Summarizer); sum != "" && !strings.EqualFold(sum, "extractive") {
+		parts = append(parts, "Summarizer: "+sum)
+	}
+	if rnk := strings.TrimSpace(ai.Ranker); rnk != "" {
+		parts = append(parts, "AI Ranking: "+rnk)
+	}
+	if emb := strings.TrimSpace(ai.Embedder); emb != "" {
+		parts = append(parts, "Embeddings: "+emb)
+	}
+	parts = append(parts, fmt.Sprintf("0 calls in %s", monthLabel))
+	return monthlyAISpendDisplay{
+		Label:   "AI: $0.00 (0 calls)",
+		Tooltip: strings.Join(parts, " · "),
+	}
+}
+
+func formatAIFallbackBanner(ai *store.AIRunStatus) aiFallbackBanner {
+	if ai == nil || ai.FallbackCount <= 0 {
+		return aiFallbackBanner{}
+	}
+	ops := make(map[string]bool)
+	for _, fb := range ai.Fallbacks {
+		if op := strings.ToLower(strings.TrimSpace(fb.Operation)); op != "" {
+			ops[op] = true
+		}
+	}
+	countText := pluralizeCount(ai.FallbackCount, "fallback", "fallbacks")
+	var summary string
+	switch {
+	case len(ops) == 1 && ops[store.AIUsageOpSummarize]:
+		summary = fmt.Sprintf("Configured summarizer fell back to extractive (%s in last run).", countText)
+	case len(ops) == 1 && ops[store.AIUsageOpRank]:
+		summary = fmt.Sprintf("Configured AI ranker fell back to deterministic ordering (%s in last run).", countText)
+	case len(ops) == 1 && ops["embed"]:
+		summary = fmt.Sprintf("Configured embeddings provider fell back to keyword matching (%s in last run).", countText)
+	default:
+		summary = fmt.Sprintf("Configured AI provider fell back during the last run (%s).", countText)
+	}
+
+	var detail string
+	if len(ai.Fallbacks) > 0 {
+		last := ai.Fallbacks[len(ai.Fallbacks)-1]
+		errMsg := summarize.SanitizeErrorString(last.LastError)
+		if last.Provider != "" && errMsg != "" {
+			detail = fmt.Sprintf("%s: %s", last.Provider, errMsg)
+		} else if errMsg != "" {
+			detail = errMsg
+		}
+	}
+	if detail == "" {
+		detail = summarize.SanitizeErrorString(ai.LastFallbackError)
+	}
+	return aiFallbackBanner{
+		Active:  true,
+		Summary: summary,
+		Detail:  detail,
+	}
+}
+
 type usageBreakdownView struct {
 	Operation        string
 	ProviderModel    string
@@ -1054,6 +1226,340 @@ type usageBreakdownView struct {
 	TotalTokens      string
 	CostLabel        string
 	UnknownCostCalls int
+}
+
+type usageMemberRowView struct {
+	DisplayName   string
+	Subject       string
+	Role          string
+	IsCurrentUser bool
+	Calls         string
+	TotalTokens   string
+	CostLabel     string
+}
+
+type aiFeatureStatusView struct {
+	Label       string
+	Value       string
+	IsCode      bool
+	BadgeText   string
+	BadgeClass  string
+	Description string
+}
+
+type aiFallbackRowView struct {
+	Operation string
+	Provider  string
+	CountText string
+	LastError string
+}
+
+type aiStatusPanelView struct {
+	Known            bool
+	Features         []aiFeatureStatusView
+	HasFallbacks     bool
+	FallbackHeadline string
+	Fallbacks        []aiFallbackRowView
+	LastRunNote      string
+}
+
+func buildAIStatusPanel(ai *store.AIRunStatus, lastRun *store.LastRunStats, loc *time.Location) aiStatusPanelView {
+	if ai == nil {
+		return aiStatusPanelView{
+			Known: false,
+			Features: []aiFeatureStatusView{
+				{
+					Label:       "Summarizer",
+					Value:       "Not yet reported",
+					BadgeText:   "Pending",
+					BadgeClass:  "health-pending",
+					Description: "Waiting for aggregator startup or first ingestion pass",
+				},
+				{
+					Label:       "AI Ranking",
+					Value:       "Not yet reported",
+					BadgeText:   "Pending",
+					BadgeClass:  "health-pending",
+					Description: "Editorial grading per interest",
+				},
+				{
+					Label:       "Embeddings",
+					Value:       "Not yet reported",
+					BadgeText:   "Pending",
+					BadgeClass:  "health-pending",
+					Description: "Semantic deduplication & topic matching",
+				},
+			},
+			LastRunNote: "Active AI provider details appear automatically once the aggregator starts or completes an ingestion run.",
+		}
+	}
+
+	fbByOp := make(map[string]store.AIFallbackDiagnostic, len(ai.Fallbacks))
+	for _, fb := range ai.Fallbacks {
+		op := strings.ToLower(strings.TrimSpace(fb.Operation))
+		if op != "" {
+			fbByOp[op] = fb
+		}
+	}
+
+	// 1. Summarizer
+	sumName := strings.TrimSpace(ai.Summarizer)
+	if sumName == "" {
+		sumName = "extractive"
+	}
+	var sumFeat aiFeatureStatusView
+	if strings.EqualFold(sumName, "extractive") {
+		desc := "Zero-LLM offline summarization"
+		if dl := strings.TrimSpace(ai.SummarizerDetailLevel); dl != "" {
+			desc = fmt.Sprintf("Zero-LLM offline · detail: %s", dl)
+		}
+		sumFeat = aiFeatureStatusView{
+			Label:       "Summarizer",
+			Value:       "Extractive (offline)",
+			BadgeText:   "Offline",
+			BadgeClass:  "health-pending",
+			Description: desc,
+		}
+	} else {
+		var descParts []string
+		if dl := strings.TrimSpace(ai.SummarizerDetailLevel); dl != "" {
+			descParts = append(descParts, "Detail: "+dl)
+		}
+		if ai.FallbackToLocal {
+			descParts = append(descParts, "Local fallback on")
+		} else {
+			descParts = append(descParts, "Local fallback off")
+		}
+		badgeText, badgeClass := "Active", "health-healthy"
+		if fb, ok := fbByOp[store.AIUsageOpSummarize]; ok && fb.Count > 0 {
+			badgeText, badgeClass = "Fallback", "health-warning"
+		}
+		sumFeat = aiFeatureStatusView{
+			Label:       "Summarizer",
+			Value:       sumName,
+			IsCode:      true,
+			BadgeText:   badgeText,
+			BadgeClass:  badgeClass,
+			Description: strings.Join(descParts, " · "),
+		}
+	}
+
+	// 2. AI Ranking
+	rankName := strings.TrimSpace(ai.Ranker)
+	var rankFeat aiFeatureStatusView
+	if rankName == "" {
+		rankFeat = aiFeatureStatusView{
+			Label:       "AI Ranking",
+			Value:       "Disabled",
+			BadgeText:   "Off",
+			BadgeClass:  "health-pending",
+			Description: "Using deterministic relevance & recency ordering",
+		}
+	} else {
+		badgeText, badgeClass := "Active", "health-healthy"
+		if fb, ok := fbByOp[store.AIUsageOpRank]; ok && fb.Count > 0 {
+			badgeText, badgeClass = "Fallback", "health-warning"
+		}
+		rankFeat = aiFeatureStatusView{
+			Label:       "AI Ranking",
+			Value:       rankName,
+			IsCode:      true,
+			BadgeText:   badgeText,
+			BadgeClass:  badgeClass,
+			Description: "Editorial grading of candidate stories per interest",
+		}
+	}
+
+	// 3. Embeddings
+	embName := strings.TrimSpace(ai.Embedder)
+	var embFeat aiFeatureStatusView
+	if embName == "" {
+		embFeat = aiFeatureStatusView{
+			Label:       "Embeddings",
+			Value:       "Disabled",
+			BadgeText:   "Off",
+			BadgeClass:  "health-pending",
+			Description: "Using keyword + Jaccard deduplication and matching",
+		}
+	} else {
+		badgeText, badgeClass := "Active", "health-healthy"
+		if fb, ok := fbByOp["embed"]; ok && fb.Count > 0 {
+			badgeText, badgeClass = "Fallback", "health-warning"
+		}
+		embFeat = aiFeatureStatusView{
+			Label:       "Embeddings",
+			Value:       embName,
+			IsCode:      true,
+			BadgeText:   badgeText,
+			BadgeClass:  badgeClass,
+			Description: "Semantic deduplication & interest matching",
+		}
+	}
+
+	panel := aiStatusPanelView{
+		Known:    true,
+		Features: []aiFeatureStatusView{sumFeat, rankFeat, embFeat},
+	}
+
+	var runTS string
+	if lastRun != nil && !lastRun.CompletedAt.IsZero() {
+		runTS = lastRun.CompletedAt.In(loc).Format("Mon, Jan 2, 15:04 MST")
+	}
+
+	if ai.FallbackCount > 0 {
+		panel.HasFallbacks = true
+		if runTS != "" {
+			panel.FallbackHeadline = fmt.Sprintf("Last run (%s) recorded %s",
+				runTS, pluralizeCount(ai.FallbackCount, "AI fallback error", "AI fallback errors"))
+		} else {
+			panel.FallbackHeadline = fmt.Sprintf("Last run recorded %s",
+				pluralizeCount(ai.FallbackCount, "AI fallback error", "AI fallback errors"))
+		}
+		if len(ai.Fallbacks) > 0 {
+			for _, fb := range ai.Fallbacks {
+				panel.Fallbacks = append(panel.Fallbacks, aiFallbackRowView{
+					Operation: formatAIOperationLabel(fb.Operation),
+					Provider:  fb.Provider,
+					CountText: pluralizeCount(fb.Count, "fallback", "fallbacks"),
+					LastError: summarize.SanitizeErrorString(fb.LastError),
+				})
+			}
+		} else if errMsg := summarize.SanitizeErrorString(ai.LastFallbackError); errMsg != "" {
+			panel.Fallbacks = append(panel.Fallbacks, aiFallbackRowView{
+				Operation: "AI",
+				Provider:  sumName,
+				CountText: pluralizeCount(ai.FallbackCount, "fallback", "fallbacks"),
+				LastError: errMsg,
+			})
+		}
+	} else if !ai.HasLLMConfigured() {
+		panel.LastRunNote = "Running in zero-LLM extractive mode. Configure summarizer.provider or OPENLEDE_AI_PROVIDER to enable AI summarization."
+	} else if runTS != "" {
+		panel.LastRunNote = fmt.Sprintf("Last ingestion run (%s) completed with no AI fallback errors.", runTS)
+	} else {
+		panel.LastRunNote = "Aggregator AI configuration detected; no completed ingestion run recorded yet for this account."
+	}
+	return panel
+}
+
+func formatAIOperationLabel(op string) string {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case store.AIUsageOpSummarize:
+		return "Summarizer"
+	case store.AIUsageOpRank:
+		return "AI Ranking"
+	case "embed":
+		return "Embeddings"
+	default:
+		if op == "" {
+			return "AI"
+		}
+		return op
+	}
+}
+
+func buildUsageURL(month string, household bool) string {
+	q := url.Values{}
+	if month != "" {
+		q.Set("month", month)
+	}
+	if household {
+		q.Set("scope", "all")
+	}
+	if encoded := q.Encode(); encoded != "" {
+		return "/usage?" + encoded
+	}
+	return "/usage"
+}
+
+func (s *Server) aggregateHouseholdAIUsage(ctx context.Context, startUTC, endUTC time.Time, currentUserID int64, cachedCurrent *store.AIUsageSummary) (store.AIUsageSummary, []usageMemberRowView, error) {
+	users, err := s.Store.ListUsers(ctx, false)
+	if err != nil {
+		return store.AIUsageSummary{}, nil, err
+	}
+	type bdKey struct {
+		op, prov, model string
+	}
+	mergedMap := make(map[bdKey]*store.AIUsageBreakdown)
+	var total store.AIUsageSummary
+	members := make([]usageMemberRowView, 0, len(users))
+
+	for _, u := range users {
+		var uSum store.AIUsageSummary
+		if cachedCurrent != nil && u.ID == currentUserID {
+			uSum = *cachedCurrent
+		} else {
+			uSum, err = s.Store.ForUser(u.ID).GetAIUsageSummary(ctx, startUTC, endUTC)
+			if err != nil {
+				return store.AIUsageSummary{}, nil, err
+			}
+		}
+		uSum = filterLLMUsageSummary(uSum)
+		total.CallCount += uSum.CallCount
+		total.PromptTokens += uSum.PromptTokens
+		total.CompletionTokens += uSum.CompletionTokens
+		if isFiniteNonNeg(uSum.CostUSD) {
+			total.CostUSD += uSum.CostUSD
+		}
+		total.UnknownCostCalls += uSum.UnknownCostCalls
+
+		for _, b := range uSum.Breakdown {
+			k := bdKey{op: b.Operation, prov: b.Provider, model: b.Model}
+			dst, ok := mergedMap[k]
+			if !ok {
+				cp := b
+				if !isFiniteNonNeg(cp.CostUSD) {
+					cp.CostUSD = 0
+				}
+				mergedMap[k] = &cp
+			} else {
+				dst.CallCount += b.CallCount
+				dst.PromptTokens += b.PromptTokens
+				dst.CompletionTokens += b.CompletionTokens
+				if isFiniteNonNeg(b.CostUSD) {
+					dst.CostUSD += b.CostUSD
+				}
+				dst.UnknownCostCalls += b.UnknownCostCalls
+			}
+		}
+
+		name := strings.TrimSpace(u.DisplayName)
+		if name == "" {
+			name = u.ExternalSubject
+		}
+		members = append(members, usageMemberRowView{
+			DisplayName:   name,
+			Subject:       u.ExternalSubject,
+			Role:          u.Role,
+			IsCurrentUser: u.ID == currentUserID,
+			Calls:         formatIntCommas(uSum.CallCount),
+			TotalTokens:   formatIntCommas(uSum.PromptTokens + uSum.CompletionTokens),
+			CostLabel:     formatMonthlySpendAmount(uSum),
+		})
+	}
+
+	breakdown := make([]store.AIUsageBreakdown, 0, len(mergedMap))
+	for _, b := range mergedMap {
+		breakdown = append(breakdown, *b)
+	}
+	sort.Slice(breakdown, func(i, j int) bool {
+		a, b := breakdown[i], breakdown[j]
+		if a.CostUSD != b.CostUSD {
+			return a.CostUSD > b.CostUSD
+		}
+		if a.CallCount != b.CallCount {
+			return a.CallCount > b.CallCount
+		}
+		if a.Operation != b.Operation {
+			return a.Operation < b.Operation
+		}
+		if a.Provider != b.Provider {
+			return a.Provider < b.Provider
+		}
+		return a.Model < b.Model
+	})
+	total.Breakdown = breakdown
+	return total, members, nil
 }
 
 const minUsageYear = 2000
@@ -1084,16 +1590,36 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	isCurrentMonth := selectedStart.Year() == currentMonthStart.Year() && selectedStart.Month() == currentMonthStart.Month()
-	if !isCurrentMonth {
-		bv.ReturnTo = "/usage?month=" + selectedStart.Format("2006-01")
+
+	canViewHousehold := bv.AuthActive && bv.IsAdmin
+	isHouseholdScope := canViewHousehold && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "all")
+	if bv.AuthActive || isHouseholdScope {
+		w.Header().Set("Cache-Control", "no-store")
 	}
+
+	selectedMonthParam := ""
+	if !isCurrentMonth {
+		selectedMonthParam = selectedStart.Format("2006-01")
+	}
+	bv.ReturnTo = buildUsageURL(selectedMonthParam, isHouseholdScope)
 
 	selectedEnd := time.Date(selectedStart.Year(), selectedStart.Month()+1, 1, 0, 0, 0, 0, displayLoc)
 	var (
-		summary store.AIUsageSummary
-		err     error
+		summary       store.AIUsageSummary
+		memberRows    []usageMemberRowView
+		err           error
+		currentUserID int64
 	)
-	if isCurrentMonth {
+	if u, ok := UserFromContext(r.Context()); ok {
+		currentUserID = u.ID
+	}
+	if isHouseholdScope {
+		var cachedCurrent *store.AIUsageSummary
+		if isCurrentMonth && currentUserID > 0 && state.currentMonthErr == nil {
+			cachedCurrent = &state.currentMonthUsage
+		}
+		summary, memberRows, err = s.aggregateHouseholdAIUsage(r.Context(), selectedStart.UTC(), selectedEnd.UTC(), currentUserID, cachedCurrent)
+	} else if isCurrentMonth {
 		summary, err = state.currentMonthUsage, state.currentMonthErr
 	} else {
 		summary, err = s.storeForRequest(r).GetAIUsageSummary(r.Context(), selectedStart.UTC(), selectedEnd.UTC())
@@ -1107,7 +1633,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	var prevURL, prevLabel string
 	prevStart := time.Date(selectedStart.Year(), selectedStart.Month()-1, 1, 0, 0, 0, 0, displayLoc)
 	if prevStart.Year() >= minUsageYear {
-		prevURL = "/usage?month=" + prevStart.Format("2006-01")
+		prevURL = buildUsageURL(prevStart.Format("2006-01"), isHouseholdScope)
 		prevLabel = prevStart.Format("Jan 2006")
 	}
 
@@ -1116,9 +1642,9 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		nextStart := selectedEnd
 		nextLabel = nextStart.Format("Jan 2006")
 		if nextStart.Year() == currentMonthStart.Year() && nextStart.Month() == currentMonthStart.Month() {
-			nextURL = "/usage"
+			nextURL = buildUsageURL("", isHouseholdScope)
 		} else {
-			nextURL = "/usage?month=" + nextStart.Format("2006-01")
+			nextURL = buildUsageURL(nextStart.Format("2006-01"), isHouseholdScope)
 		}
 	}
 
@@ -1142,40 +1668,54 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 	data := struct {
 		baseView
-		MonthHeading     string
-		TimezoneLabel    string
-		PrevMonthURL     string
-		PrevMonthLabel   string
-		NextMonthURL     string
-		NextMonthLabel   string
-		IsCurrentMonth   bool
-		HasUsage         bool
-		TotalSpendLabel  string
-		TotalCalls       string
-		PromptTokens     string
-		CompletionTokens string
-		TotalTokens      string
-		UnknownCostCalls int
-		UnknownCallsText string
-		Breakdown        []usageBreakdownView
+		MonthHeading      string
+		TimezoneLabel     string
+		PrevMonthURL      string
+		PrevMonthLabel    string
+		NextMonthURL      string
+		NextMonthLabel    string
+		CurrentMonthURL   string
+		IsCurrentMonth    bool
+		CanViewHousehold  bool
+		IsHouseholdScope  bool
+		PersonalScopeURL  string
+		HouseholdScopeURL string
+		AIStatus          aiStatusPanelView
+		HasUsage          bool
+		TotalSpendLabel   string
+		TotalCalls        string
+		PromptTokens      string
+		CompletionTokens  string
+		TotalTokens       string
+		UnknownCostCalls  int
+		UnknownCallsText  string
+		Breakdown         []usageBreakdownView
+		MemberBreakdown   []usageMemberRowView
 	}{
-		baseView:         bv,
-		MonthHeading:     monthHeading,
-		TimezoneLabel:    formatUsageTimezone(selectedStart, displayLoc),
-		PrevMonthURL:     prevURL,
-		PrevMonthLabel:   prevLabel,
-		NextMonthURL:     nextURL,
-		NextMonthLabel:   nextLabel,
-		IsCurrentMonth:   isCurrentMonth,
-		HasUsage:         summary.CallCount > 0,
-		TotalSpendLabel:  formatMonthlySpendAmount(summary),
-		TotalCalls:       formatIntCommas(summary.CallCount),
-		PromptTokens:     formatIntCommas(summary.PromptTokens),
-		CompletionTokens: formatIntCommas(summary.CompletionTokens),
-		TotalTokens:      formatIntCommas(summary.PromptTokens + summary.CompletionTokens),
-		UnknownCostCalls: summary.UnknownCostCalls,
-		UnknownCallsText: pluralizeCount(summary.UnknownCostCalls, "call", "calls"),
-		Breakdown:        rows,
+		baseView:          bv,
+		MonthHeading:      monthHeading,
+		TimezoneLabel:     formatUsageTimezone(selectedStart, displayLoc),
+		PrevMonthURL:      prevURL,
+		PrevMonthLabel:    prevLabel,
+		NextMonthURL:      nextURL,
+		NextMonthLabel:    nextLabel,
+		CurrentMonthURL:   buildUsageURL("", isHouseholdScope),
+		IsCurrentMonth:    isCurrentMonth,
+		CanViewHousehold:  canViewHousehold,
+		IsHouseholdScope:  isHouseholdScope,
+		PersonalScopeURL:  buildUsageURL(selectedMonthParam, false),
+		HouseholdScopeURL: buildUsageURL(selectedMonthParam, true),
+		AIStatus:          buildAIStatusPanel(state.aiStatus, state.runtimeStatus.LastRun, displayLoc),
+		HasUsage:          summary.CallCount > 0,
+		TotalSpendLabel:   formatMonthlySpendAmount(summary),
+		TotalCalls:        formatIntCommas(summary.CallCount),
+		PromptTokens:      formatIntCommas(summary.PromptTokens),
+		CompletionTokens:  formatIntCommas(summary.CompletionTokens),
+		TotalTokens:       formatIntCommas(summary.PromptTokens + summary.CompletionTokens),
+		UnknownCostCalls:  summary.UnknownCostCalls,
+		UnknownCallsText:  pluralizeCount(summary.UnknownCostCalls, "call", "calls"),
+		Breakdown:         rows,
+		MemberBreakdown:   memberRows,
 	}
 	s.render(w, "usage.html", data)
 }

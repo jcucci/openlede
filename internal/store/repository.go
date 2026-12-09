@@ -142,6 +142,7 @@ type RuntimeRepository interface {
 	GetSchedulerState(ctx context.Context) (*SchedulerState, error)
 	SetLastRunStats(ctx context.Context, stats LastRunStats) error
 	GetLastRunStats(ctx context.Context) (*LastRunStats, error)
+	SetAIConfig(ctx context.Context, cfg AIRunStatus) error
 	GetRefreshRequest(ctx context.Context) (*RefreshRequest, error)
 	GetRuntimeStatus(ctx context.Context) (RuntimeStatus, error)
 	RequestRefresh(ctx context.Context) (RefreshRequest, bool, error)
