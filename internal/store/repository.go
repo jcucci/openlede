@@ -115,6 +115,7 @@ type EditionRepository interface {
 	ListEditions(ctx context.Context, limit int) ([]Edition, error)
 	GetEdition(ctx context.Context, date string) (*Edition, error)
 	GetEditionStoryIDs(ctx context.Context, date string) (map[string]int64, error)
+	ListEditionStoryStates(ctx context.Context, date string) ([]StoryState, error)
 	GetLatestEdition(ctx context.Context) (*Edition, error)
 	GetStory(ctx context.Context, id int64) (*Story, error)
 	SetStoryRead(ctx context.Context, id int64, read bool) (bool, error)

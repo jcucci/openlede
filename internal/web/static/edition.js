@@ -7,11 +7,23 @@
   }
 
   var desktopMQ = window.matchMedia ? window.matchMedia("(min-width: 1080px)") : { matches: false };
+  var reducedMotionMQ = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
+  var activeFilter = workspace.getAttribute("data-edition-filter") || "";
+  var activeTopic = workspace.getAttribute("data-edition-topic") || "";
+  var editionDate = workspace.getAttribute("data-edition-date") || "";
+  var clearFilterURL = workspace.getAttribute("data-clear-filter-url") || "/";
   var paneCache = Object.create(null);
   var activeController = null;
+  var actionSeq = 0;
+  var latestCountsSeq = 0;
+  var storyActionSeq = Object.create(null);
 
   function isDesktop() {
     return Boolean(desktopMQ && desktopMQ.matches);
+  }
+
+  function prefersReducedMotion() {
+    return Boolean(reducedMotionMQ && reducedMotionMQ.matches);
   }
 
   function isSafeLocalURL(raw) {
@@ -19,7 +31,7 @@
   }
 
   function getCards() {
-    return Array.prototype.slice.call(workspace.querySelectorAll("[data-story-card]"));
+    return Array.prototype.slice.call(workspace.querySelectorAll('[data-story-card]:not([data-removing="1"])'));
   }
 
   function getReadingPane() {
@@ -139,10 +151,12 @@
       card.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
 
-    if (opts.pushHistory && isSafeLocalURL(selectURL) && window.history && typeof window.history.pushState === "function") {
+    if (isSafeLocalURL(selectURL) && window.history) {
       var currentLoc = window.location.pathname + window.location.search;
-      if (currentLoc !== selectURL) {
+      if (opts.pushHistory && typeof window.history.pushState === "function" && currentLoc !== selectURL) {
         window.history.pushState({ storyId: storyId }, "", selectURL);
+      } else if (opts.replaceHistory && typeof window.history.replaceState === "function" && currentLoc !== selectURL) {
+        window.history.replaceState({ storyId: storyId }, "", selectURL);
       }
     }
     syncThemeReturnTo(selectURL);
@@ -221,6 +235,335 @@
     return cards.length > 0 ? 0 : -1;
   }
 
+  function removeBadgeWithSpace(badge) {
+    if (!badge) {
+      return;
+    }
+    var next = badge.nextSibling;
+    if (next && next.nodeType === 3 && /^\s+$/.test(next.nodeValue || "")) {
+      next.parentNode.removeChild(next);
+    }
+    if (badge.parentNode) {
+      badge.parentNode.removeChild(badge);
+    }
+  }
+
+  function createBadge(className, label) {
+    var span = document.createElement("span");
+    span.className = "pill " + className;
+    span.textContent = label;
+    return span;
+  }
+
+  function syncTitleBadges(titleEl, isSaved, isRead) {
+    if (!titleEl) {
+      return;
+    }
+    var link = titleEl.querySelector("a");
+    if (!link) {
+      return;
+    }
+
+    var savedBadge = titleEl.querySelector(".saved-badge");
+    var readBadge = titleEl.querySelector(".read-badge");
+
+    if (isSaved && !savedBadge) {
+      savedBadge = createBadge("saved-badge", "Saved");
+      var savedAnchor = readBadge || link;
+      titleEl.insertBefore(savedBadge, savedAnchor);
+      titleEl.insertBefore(document.createTextNode(" "), savedAnchor);
+    } else if (!isSaved && savedBadge) {
+      removeBadgeWithSpace(savedBadge);
+    }
+
+    readBadge = titleEl.querySelector(".read-badge");
+    if (isRead && !readBadge) {
+      readBadge = createBadge("read-badge", "Read");
+      titleEl.insertBefore(readBadge, link);
+      titleEl.insertBefore(document.createTextNode(" "), link);
+    } else if (!isRead && readBadge) {
+      removeBadgeWithSpace(readBadge);
+    }
+  }
+
+  function syncActionForms(container, isRead, isSaved) {
+    if (!container) {
+      return;
+    }
+    var readForms = container.querySelectorAll('[data-story-action="read"], [data-pane-action="read"]');
+    for (var i = 0; i < readForms.length; i++) {
+      var readInput = readForms[i].querySelector('input[name="read"]');
+      if (readInput) {
+        readInput.value = isRead ? "0" : "1";
+      }
+      var readBtn = readForms[i].querySelector('button[type="submit"]');
+      if (readBtn) {
+        readBtn.textContent = isRead ? "Mark unread" : "Mark read";
+      }
+    }
+
+    var saveForms = container.querySelectorAll('[data-story-action="save"], [data-pane-action="save"]');
+    for (var j = 0; j < saveForms.length; j++) {
+      var saveInput = saveForms[j].querySelector('input[name="saved"]');
+      if (saveInput) {
+        saveInput.value = isSaved ? "0" : "1";
+      }
+      var saveBtn = saveForms[j].querySelector('button[type="submit"]');
+      if (saveBtn) {
+        saveBtn.textContent = isSaved ? "Unsave" : "Save";
+        saveBtn.classList.toggle("btn-saved", Boolean(isSaved));
+      }
+    }
+  }
+
+  function syncCardState(card, state) {
+    if (!card) {
+      return;
+    }
+    var isRead = Boolean(state.read);
+    var isSaved = Boolean(state.saved);
+
+    card.classList.toggle("is-read", isRead);
+    card.setAttribute("data-story-read", isRead ? "1" : "0");
+    card.setAttribute("data-story-saved", isSaved ? "1" : "0");
+
+    syncTitleBadges(card.querySelector(".story-title"), isSaved, isRead);
+
+    var queueMeta = card.querySelector(".story-queue-meta");
+    if (queueMeta) {
+      var indicator = queueMeta.querySelector(".story-read-indicator");
+      if (isRead && !indicator) {
+        indicator = document.createElement("span");
+        indicator.className = "story-read-indicator";
+        indicator.textContent = "\u2713 Read";
+        queueMeta.appendChild(indicator);
+      } else if (!isRead && indicator) {
+        indicator.parentNode.removeChild(indicator);
+      }
+    }
+
+    syncActionForms(card, isRead, isSaved);
+  }
+
+  function syncPaneState(storyId, state) {
+    var pane = getReadingPane();
+    if (!pane) {
+      return;
+    }
+    var paneInner = pane.querySelector("[data-reading-pane-story]");
+    if (!paneInner || paneInner.getAttribute("data-reading-pane-story") !== String(storyId)) {
+      return;
+    }
+    var isRead = Boolean(state.read);
+    var isSaved = Boolean(state.saved);
+
+    syncTitleBadges(paneInner.querySelector(".reading-pane-title"), isSaved, isRead);
+
+    var readAtEl = paneInner.querySelector("[data-pane-read-at]");
+    if (readAtEl) {
+      readAtEl.textContent = isRead && state.read_at ? " \u00b7 Read " + state.read_at : "";
+    }
+
+    syncActionForms(paneInner, isRead, isSaved);
+  }
+
+  function syncFilterCounts(counts) {
+    if (!counts) {
+      return;
+    }
+    var keys = ["all", "unread", "saved"];
+    for (var k = 0; k < keys.length; k++) {
+      var key = keys[k];
+      if (typeof counts[key] !== "number") {
+        continue;
+      }
+      var els = document.querySelectorAll('[data-filter-count="' + key + '"]');
+      for (var i = 0; i < els.length; i++) {
+        els[i].textContent = String(counts[key]);
+      }
+    }
+  }
+
+  function storyMatchesActiveFilter(state) {
+    if (activeFilter === "unread") {
+      return !state.read;
+    }
+    if (activeFilter === "saved") {
+      return Boolean(state.saved);
+    }
+    return true;
+  }
+
+  function updatePaneCounter() {
+    var pane = getReadingPane();
+    if (!pane) {
+      return;
+    }
+    var counterEl = pane.querySelector("[data-pane-counter]");
+    if (!counterEl) {
+      return;
+    }
+    var cards = getCards();
+    if (cards.length === 0) {
+      return;
+    }
+    var idx = getActiveCardIndex(cards);
+    if (idx >= 0) {
+      counterEl.textContent = "Story " + (idx + 1) + " of " + cards.length;
+    }
+  }
+
+  function renderFilteredEmptyState() {
+    workspace.classList.add("is-empty");
+
+    var queueList = workspace.querySelector("[data-story-queue]");
+    if (queueList && queueList.parentNode) {
+      queueList.parentNode.removeChild(queueList);
+    }
+    var shortcutsHint = workspace.querySelector("[data-shortcuts-hint]");
+    if (shortcutsHint && shortcutsHint.parentNode) {
+      shortcutsHint.parentNode.removeChild(shortcutsHint);
+    }
+    var pane = getReadingPane();
+    if (pane) {
+      abortActivePaneFetch(pane);
+      if (pane.parentNode) {
+        pane.parentNode.removeChild(pane);
+      }
+    }
+
+    var queueCol = workspace.querySelector(".edition-queue-col");
+    if (queueCol && !queueCol.querySelector(".empty")) {
+      var emptyDiv = document.createElement("div");
+      emptyDiv.className = "empty";
+
+      var msgP = document.createElement("p");
+      var filterWord = activeFilter === "unread" ? " unread" : activeFilter === "saved" ? " saved" : "";
+      msgP.appendChild(document.createTextNode("No" + filterWord + " stories "));
+      if (activeTopic) {
+        msgP.appendChild(document.createTextNode("in "));
+        var strong = document.createElement("strong");
+        strong.textContent = activeTopic;
+        msgP.appendChild(strong);
+        msgP.appendChild(document.createTextNode(" "));
+      }
+      msgP.appendChild(document.createTextNode("for " + editionDate + "."));
+      emptyDiv.appendChild(msgP);
+
+      var clearURL = isSafeLocalURL(clearFilterURL) ? clearFilterURL : "/";
+      var btnP = document.createElement("p");
+      var btnLink = document.createElement("a");
+      btnLink.className = "btn";
+      btnLink.setAttribute("href", clearURL);
+      btnLink.textContent = "Show all stories";
+      btnP.appendChild(btnLink);
+      emptyDiv.appendChild(btnP);
+
+      queueCol.appendChild(emptyDiv);
+    }
+
+    if (window.history && typeof window.history.replaceState === "function") {
+      var cleanedURL = stripStoryParam(window.location.pathname, window.location.search);
+      if (isSafeLocalURL(cleanedURL)) {
+        window.history.replaceState({}, "", cleanedURL);
+        syncThemeReturnTo(cleanedURL);
+      }
+    }
+  }
+
+  function removeCardForFilter(card, storyId) {
+    if (!card) {
+      if (getCards().length === 0) {
+        renderFilteredEmptyState();
+      }
+      return;
+    }
+
+    var cards = getCards();
+    var idx = cards.indexOf(card);
+    var nextCard = idx >= 0 ? (cards[idx + 1] || cards[idx - 1] || null) : null;
+    var pane = getReadingPane();
+    var paneStoryEl = pane ? pane.querySelector("[data-reading-pane-story]") : null;
+    var paneStoryID = paneStoryEl ? paneStoryEl.getAttribute("data-reading-pane-story") : "";
+    var wasActive = card.classList.contains("is-active") || (paneStoryID !== "" && paneStoryID === String(storyId));
+    var hadFocus = Boolean(document.activeElement && card.contains(document.activeElement));
+
+    card.setAttribute("data-removing", "1");
+    card.classList.add("is-removing");
+    paneCache = Object.create(null);
+
+    var remaining = getCards();
+    if (remaining.length > 0) {
+      if (wasActive && nextCard) {
+        if (isDesktop()) {
+          selectCard(nextCard, { pushHistory: false, replaceHistory: true, scrollCard: false });
+        } else {
+          setActiveCard(nextCard);
+        }
+      } else {
+        updatePaneCounter();
+      }
+    } else if (pane) {
+      abortActivePaneFetch(pane);
+    }
+
+    function finalizeRemoval() {
+      var section = card.closest ? card.closest(".topic-section") : null;
+      if (card.parentNode) {
+        card.parentNode.removeChild(card);
+      }
+      if (section && section.parentNode && !section.querySelector("[data-story-card]")) {
+        section.parentNode.removeChild(section);
+      }
+      if (getCards().length === 0 && !workspace.querySelector("[data-story-card]")) {
+        renderFilteredEmptyState();
+        return;
+      }
+      if (hadFocus && nextCard && nextCard.isConnected) {
+        var nextLink = nextCard.querySelector("[data-story-select]");
+        if (nextLink && typeof nextLink.focus === "function") {
+          try {
+            nextLink.focus({ preventScroll: true });
+          } catch (_) {
+            // Older browsers without FocusOptions support; skip focus shift to avoid scroll jump.
+          }
+        }
+      }
+    }
+
+    if (prefersReducedMotion()) {
+      finalizeRemoval();
+    } else {
+      window.setTimeout(finalizeRemoval, 160);
+    }
+  }
+
+  function syncPaneOnDesktopSwitch() {
+    if (!isDesktop()) {
+      return;
+    }
+    var pane = getReadingPane();
+    if (!pane) {
+      return;
+    }
+    var cards = getCards();
+    if (cards.length === 0) {
+      return;
+    }
+    var activeCard = workspace.querySelector('[data-story-card].is-active:not([data-removing="1"])') || cards[0];
+    var paneStoryEl = pane.querySelector("[data-reading-pane-story]");
+    var paneStoryID = paneStoryEl ? paneStoryEl.getAttribute("data-reading-pane-story") : "";
+    if (activeCard && activeCard.getAttribute("data-story-id") !== paneStoryID) {
+      selectCard(activeCard, { pushHistory: false, replaceHistory: false, scrollCard: false });
+    } else {
+      updatePaneCounter();
+    }
+  }
+
+  if (desktopMQ && typeof desktopMQ.addEventListener === "function") {
+    desktopMQ.addEventListener("change", syncPaneOnDesktopSwitch);
+  }
+
   // Filter dropdowns (edition date & topic).
   workspace.addEventListener("change", function (e) {
     var target = e.target;
@@ -261,20 +604,20 @@
       return;
     }
     var card = target.closest("[data-story-card]");
-    if (!card) {
+    if (!card || card.getAttribute("data-removing") === "1") {
       return;
     }
     e.preventDefault();
     selectCard(card, { pushHistory: true });
   });
 
-  // Snappy read/save toggle inside the desktop reading pane while keeping counts and queue state in sync.
+  // In-place read/save toggle for both mobile story cards and desktop split-pane controls without scrolling.
   workspace.addEventListener("submit", function (e) {
-    if (!isDesktop() || typeof window.fetch !== "function" || typeof DOMParser === "undefined") {
+    if (typeof window.fetch !== "function") {
       return;
     }
     var form = e.target;
-    if (!form || !form.matches("[data-pane-action-form]")) {
+    if (!form || !form.matches("[data-story-action-form], [data-pane-action-form]")) {
       return;
     }
     var actionURL = form.getAttribute("action") || "";
@@ -282,7 +625,16 @@
       return;
     }
     e.preventDefault();
-    abortActivePaneFetch(getReadingPane());
+    if (form.getAttribute("data-submitting") === "1") {
+      return;
+    }
+    form.setAttribute("data-submitting", "1");
+
+    var reqStoryId = form.getAttribute("data-story-id") || "";
+    var seq = ++actionSeq;
+    if (reqStoryId) {
+      storyActionSeq[reqStoryId] = seq;
+    }
 
     var submitBtn = form.querySelector('button[type="submit"]');
     if (submitBtn) {
@@ -293,74 +645,60 @@
     window.fetch(actionURL, {
       method: "POST",
       body: body,
-      credentials: "same-origin"
+      credentials: "same-origin",
+      headers: {
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest"
+      }
     })
       .then(function (res) {
         if (!res.ok) {
           throw new Error("HTTP " + res.status);
         }
-        return res.text();
+        var contentType = res.headers ? (res.headers.get("Content-Type") || "") : "";
+        if (contentType.toLowerCase().indexOf("application/json") === -1) {
+          throw new Error("unexpected content type");
+        }
+        return res.json();
       })
-      .then(function (htmlText) {
-        var parsed = new DOMParser().parseFromString(htmlText, "text/html");
-        var freshWorkspace = parsed.querySelector("[data-edition-workspace]");
-        if (!freshWorkspace) {
-          throw new Error("missing workspace in response");
+      .then(function (data) {
+        if (!data || typeof data.id !== "number") {
+          throw new Error("unexpected toggle payload");
         }
-        paneCache = Object.create(null);
+        var storyId = String(data.id);
+        delete paneCache[storyId];
 
-        var prevScrollY = window.scrollY;
-        var prevPane = getReadingPane();
-        var prevPaneScroll = prevPane ? prevPane.scrollTop : 0;
-        var prevStoryEl = prevPane ? prevPane.querySelector("[data-reading-pane-story]") : null;
-        var prevStoryID = prevStoryEl ? prevStoryEl.getAttribute("data-reading-pane-story") : "";
-
-        workspace.className = freshWorkspace.className;
-        var frag = document.createDocumentFragment();
-        while (freshWorkspace.firstChild) {
-          frag.appendChild(freshWorkspace.firstChild);
+        if (seq >= latestCountsSeq) {
+          latestCountsSeq = seq;
+          syncFilterCounts(data.counts);
         }
-        workspace.replaceChildren(frag);
-        enhanceControls();
 
-        // Keep hidden < 1080px filter bar counts in sync in case the user resizes the viewport.
-        var currentFilterBar = document.querySelector(".filter-bar.edition-bar-compact-hide");
-        var freshFilterBar = parsed.querySelector(".filter-bar.edition-bar-compact-hide");
-        if (currentFilterBar && freshFilterBar) {
-          var filterFrag = document.createDocumentFragment();
-          while (freshFilterBar.firstChild) {
-            filterFrag.appendChild(freshFilterBar.firstChild);
+        // Ignore stale state if a newer toggle for the same story was already issued.
+        if (storyActionSeq[storyId] && storyActionSeq[storyId] > seq) {
+          form.removeAttribute("data-submitting");
+          if (submitBtn) {
+            submitBtn.disabled = false;
           }
-          currentFilterBar.replaceChildren(filterFrag);
+          return;
+        }
+        storyActionSeq[storyId] = seq;
+
+        var card = findCardByStoryID(storyId);
+        if (!storyMatchesActiveFilter(data)) {
+          removeCardForFilter(card, storyId);
+          return;
         }
 
-        var nextPane = getReadingPane();
-        if (nextPane) {
-          var nextStoryEl = nextPane.querySelector("[data-reading-pane-story]");
-          var nextStoryID = nextStoryEl ? nextStoryEl.getAttribute("data-reading-pane-story") : "";
-          nextPane.scrollTop = prevStoryID && nextStoryID === prevStoryID ? prevPaneScroll : 0;
-        }
-        window.scrollTo(0, prevScrollY);
+        syncCardState(card, data);
+        syncPaneState(storyId, data);
 
-        // Keep browser URL and theme return_to synced if active story changed or queue became empty.
-        var activeCard = workspace.querySelector("[data-story-card].is-active");
-        if (window.history && typeof window.history.replaceState === "function") {
-          if (activeCard) {
-            var nextURL = activeCard.getAttribute("data-select-url") || "";
-            if (isSafeLocalURL(nextURL)) {
-              window.history.replaceState({ storyId: activeCard.getAttribute("data-story-id") || "" }, "", nextURL);
-              syncThemeReturnTo(nextURL);
-            }
-          } else {
-            var cleanedURL = stripStoryParam(window.location.pathname, window.location.search);
-            if (isSafeLocalURL(cleanedURL)) {
-              window.history.replaceState({}, "", cleanedURL);
-              syncThemeReturnTo(cleanedURL);
-            }
-          }
+        form.removeAttribute("data-submitting");
+        if (submitBtn) {
+          submitBtn.disabled = false;
         }
       })
       .catch(function () {
+        form.removeAttribute("data-submitting");
         if (submitBtn) {
           submitBtn.disabled = false;
         }
