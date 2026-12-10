@@ -710,3 +710,364 @@ func TestStoryReaderAuthorNormalizationAndCanceledContext(t *testing.T) {
 		t.Errorf("expected empty response body when client context is canceled mid-fetch, got %d bytes", cancelRec.Body.Len())
 	}
 }
+
+func TestIssue61PromotedReaderViewAcrossEditionStoryAndInlinePane(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var fetchCount atomic.Int32
+	liveSentinel := "ISSUE61_INLINE_READER_SENTINEL_NEVER_STORE"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchCount.Add(1)
+		switch r.URL.Path {
+		case "/lead-article":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprintf(w, `<html><body><article><h1>Sodium-Ion Storage Breakthrough</h1><p>%s demonstrates inline Reader View without leaving the Daily Edition queue.</p><p>Second paragraph of clean editorial text for reliable extraction.</p></article></body></html>`, liveSentinel)
+		case "/alt-article":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, `<html><body><article><h1>Regional Grid Report</h1><p>Alternate non-paywalled coverage switched cleanly in one click inside Reader View.</p><p>Additional engineering context from the regional public broadcaster.</p></article></body></html>`)
+		case "/live-paywall":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, `<html><head><script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script></head><body><article><p>SECRET_SUBSCRIBER_TEASER_INLINE</p></article></body></html>`)
+		case "/status-403":
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `<html><body>Forbidden</body></html>`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	day := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	addSrc := func(name, feedURL string) int64 {
+		t.Helper()
+		id, err := st.AddSource(ctx, store.Source{Name: name, URL: feedURL, Enabled: true})
+		if err != nil {
+			t.Fatalf("AddSource(%s): %v", name, err)
+		}
+		return id
+	}
+	srcLead := addSrc("Open Wire", "https://openwire.example/rss.xml")
+	srcAlt := addSrc("Public Broadcaster", "https://public.example/rss.xml")
+	srcPaid := addSrc("Locked Times", "https://locked.example/rss.xml")
+
+	addArt := func(srcID int64, rawURL, title, status string, allowCopy bool) store.Article {
+		t.Helper()
+		id, err := st.UpsertArticle(ctx, store.Article{
+			SourceID:       srcID,
+			CanonicalURL:   ingest.CanonicalizeURL(rawURL),
+			OriginalURL:    rawURL,
+			Title:          title,
+			PublishedAt:    day,
+			PaywallStatus:  status,
+			AllowCopy:      allowCopy,
+			ContentHash:    "h:" + rawURL,
+			RelevanceScore: 4.5,
+		})
+		if err != nil {
+			t.Fatalf("UpsertArticle(%s): %v", rawURL, err)
+		}
+		return store.Article{ID: id, CanonicalURL: ingest.CanonicalizeURL(rawURL)}
+	}
+
+	artLead := addArt(srcLead, upstream.URL+"/lead-article", "Sodium-Ion Storage Breakthrough", paywall.StatusFree, false)
+	artAlt := addArt(srcAlt, upstream.URL+"/alt-article", "Regional Grid Report", paywall.StatusFree, true)
+	artPaid := addArt(srcPaid, upstream.URL+"/paid-article", "Subscriber Grid Column", paywall.StatusPaywalled, false)
+	artConfigBlocked := addArt(srcPaid, "https://config-blocked.example.com/story", "Config Blocked Piece", paywall.StatusFree, false)
+	artCustomBlocked := addArt(srcPaid, "https://custom-blocked.example.org/story", "Custom Blocked Piece", paywall.StatusFree, false)
+	artLivePaywall := addArt(srcLead, upstream.URL+"/live-paywall", "Live Paywall Inline", paywall.StatusFree, false)
+	artUpstream403 := addArt(srcLead, upstream.URL+"/status-403", "Upstream 403 Inline", paywall.StatusFree, false)
+
+	if _, _, _, err := st.BlockDomainAndMarkArticlesPaywalled(ctx, "custom-blocked.example.org"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date: "2026-12-10", GeneratedAt: day, StoryCount: 5, ArticleCount: 7, IntroNote: "5 stories",
+		Stories: []store.Story{
+			{
+				PrimaryTopic:    "Energy",
+				Title:           "Multi-Source Grid Story",
+				BriefSummary:    "Brief multi-source summary.",
+				DetailedSummary: "Detailed multi-source paragraph one.\n\nDetailed multi-source paragraph two.",
+				Score:           6.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{artLead, artAlt, artPaid},
+			},
+			{
+				PrimaryTopic:    "Energy",
+				Title:           "Config Blocked Story",
+				BriefSummary:    "Blocked by config.",
+				DetailedSummary: "Blocked by config detail.",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{artConfigBlocked},
+			},
+			{
+				PrimaryTopic:    "Energy",
+				Title:           "Custom Blocked Story",
+				BriefSummary:    "Blocked by custom list.",
+				DetailedSummary: "Blocked by custom list detail.",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{artCustomBlocked},
+			},
+			{
+				PrimaryTopic:    "Energy",
+				Title:           "Live Paywall Story",
+				BriefSummary:    "Live paywall test.",
+				DetailedSummary: "Live paywall detail.",
+				Score:           3.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{artLivePaywall},
+			},
+			{
+				PrimaryTopic:    "Energy",
+				Title:           "Upstream 403 Story",
+				BriefSummary:    "Upstream 403 test.",
+				DetailedSummary: "Upstream 403 detail.",
+				Score:           2.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{artUpstream403},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-10")
+	if err != nil || ed == nil || len(ed.Stories) != 5 {
+		t.Fatalf("GetEdition failed: %+v err=%v", ed, err)
+	}
+	multiID := ed.Stories[0].ID
+	cfgBlockedID := ed.Stories[1].ID
+	customBlockedID := ed.Stories[2].ID
+	livePaywallID := ed.Stories[3].ID
+	upstream403ID := ed.Stories[4].ID
+
+	srv, err := NewServer("OpenLede #61 Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.ConfigBlockedDomains = []string{"config-blocked.example.com"}
+	srv.Fetcher.AllowPrivateNetworks = true
+	h := srv.Handler()
+
+	// 1. Daily Edition exposes 1-click Reader View directly on eligible story cards (desktop queue + mobile CTA),
+	//    alternate non-paywalled source picker, and desktop segmented Summary|Reader switcher, while omitting blocked/paywalled links.
+	edRec := httptest.NewRecorder()
+	h.ServeHTTP(edRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if edRec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", edRec.Code)
+	}
+	edBody := edRec.Body.String()
+	leadReaderURL := fmt.Sprintf("/stories/%d/reader/%d", multiID, artLead.ID)
+	altReaderURL := fmt.Sprintf("/stories/%d/reader/%d", multiID, artAlt.ID)
+	paidReaderURL := fmt.Sprintf("/stories/%d/reader/%d", multiID, artPaid.ID)
+	for _, want := range []string{
+		fmt.Sprintf(`data-reader-url="%s"`, leadReaderURL),
+		fmt.Sprintf(`data-queue-reader="%d"`, multiID),
+		fmt.Sprintf(`story-reader-cta" href="%s">Reader View</a>`, leadReaderURL),
+		`Choose source for Reader View (2)`,
+		fmt.Sprintf(`href="%s"`, altReaderURL),
+		`data-reading-pane-mode="summary"`,
+		`data-pane-reader-link`,
+		`data-pane-reader-source`,
+		`toggle reader`,
+	} {
+		if !strings.Contains(edBody, want) {
+			t.Errorf("GET / missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		paidReaderURL,
+		fmt.Sprintf("/stories/%d/reader/%d", cfgBlockedID, artConfigBlocked.ID),
+		fmt.Sprintf("/stories/%d/reader/%d", customBlockedID, artCustomBlocked.ID),
+		"<script>",
+		"onclick=",
+	} {
+		if strings.Contains(edBody, forbidden) {
+			t.Errorf("GET / must not contain %q", forbidden)
+		}
+	}
+
+	// 2. Story Detail page promotes Reader View CTA near the top (before detail-body) + top Edition/Summary/Reader bar.
+	storyRec := httptest.NewRecorder()
+	h.ServeHTTP(storyRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d", multiID), nil))
+	if storyRec.Code != http.StatusOK {
+		t.Fatalf("GET /stories/%d returned %d", multiID, storyRec.Code)
+	}
+	storyBody := storyRec.Body.String()
+	topCTA := fmt.Sprintf(`class="btn btn-sm btn-primary" href="%s">Reader View</a>`, leadReaderURL)
+	topCTAIdx := strings.Index(storyBody, topCTA)
+	detailBodyIdx := strings.Index(storyBody, `class="detail-body"`)
+	if topCTAIdx < 0 || detailBodyIdx < 0 || topCTAIdx > detailBodyIdx {
+		t.Errorf("expected primary Reader View CTA before .detail-body on story.html (cta=%d, body=%d)", topCTAIdx, detailBodyIdx)
+	}
+	for _, want := range []string{
+		`href="/editions/2026-12-10"`,
+		`class="mode-switcher"`,
+		fmt.Sprintf(`class="mode-tab" href="%s">Reader</a>`, leadReaderURL),
+	} {
+		if !strings.Contains(storyBody, want) {
+			t.Errorf("story.html missing %q", want)
+		}
+	}
+
+	// 3. Full Reader View page includes <- Edition, Summary|Reader switcher, multi-source switcher, and Read/Save footer actions.
+	readerRec := httptest.NewRecorder()
+	h.ServeHTTP(readerRec, httptest.NewRequest(http.MethodGet, leadReaderURL, nil))
+	if readerRec.Code != http.StatusOK {
+		t.Fatalf("GET %s returned %d", leadReaderURL, readerRec.Code)
+	}
+	readerBody := readerRec.Body.String()
+	for _, want := range []string{
+		`href="/editions/2026-12-10"`,
+		fmt.Sprintf(`class="mode-tab" href="/stories/%d">Summary</a>`, multiID),
+		`class="reader-source-switcher"`,
+		`Open Wire`,
+		fmt.Sprintf(`href="%s">Public Broadcaster</a>`, altReaderURL),
+		fmt.Sprintf(`action="/stories/%d/read"`, multiID),
+		fmt.Sprintf(`value="/editions/2026-12-10#story-%d"`, multiID),
+		fmt.Sprintf(`action="/stories/%d/save"`, multiID),
+		fmt.Sprintf(`value="/stories/%d"`, multiID),
+		liveSentinel,
+	} {
+		if !strings.Contains(readerBody, want) {
+			t.Errorf("reader.html missing %q", want)
+		}
+	}
+	footerIdx := strings.Index(readerBody, `class="reader-attribution"`)
+	if footerIdx < 0 {
+		t.Fatal("reader.html missing .reader-attribution footer")
+	}
+	if strings.Contains(readerBody[footerIdx:], fmt.Sprintf(`name="return_to" value="%s"`, leadReaderURL)) {
+		t.Error("standalone reader.html Read/Save forms must not redirect back to reader URL (avoids redundant upstream fetch)")
+	}
+	if strings.Contains(readerBody, paidReaderURL) {
+		t.Error("reader.html source switcher must omit paywalled source")
+	}
+
+	// 4. Inline desktop Reader View fragment (?pane=1) enforces no-store, strict CSP, safe return_to, multi-source switching,
+	//    and zero DB persistence.
+	paneRec := httptest.NewRecorder()
+	h.ServeHTTP(paneRec, httptest.NewRequest(http.MethodGet, leadReaderURL+"?pane=1&return_to=%2F%3Ftopic%3DEnergy", nil))
+	if paneRec.Code != http.StatusOK {
+		t.Fatalf("GET %s?pane=1 returned %d", leadReaderURL, paneRec.Code)
+	}
+	if cc := paneRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("reader pane Cache-Control = %q, want no-store", cc)
+	}
+	paneBody := paneRec.Body.String()
+	if strings.Contains(paneBody, "<!doctype html>") || strings.Contains(paneBody, `<header class="masthead">`) {
+		t.Error("reader pane fragment must not include full document chrome")
+	}
+	for _, want := range []string{
+		`data-reading-pane-mode="reader"`,
+		`data-pane-summary-link`,
+		`data-pane-counter`,
+		`data-pane-action="read"`,
+		`data-pane-action="save"`,
+		`value="/?topic=Energy"`,
+		fmt.Sprintf(`data-pane-reader-source data-reader-url="%s"`, altReaderURL),
+		liveSentinel,
+	} {
+		if !strings.Contains(paneBody, want) {
+			t.Errorf("reader pane fragment missing %q", want)
+		}
+	}
+
+	// Unsafe external return_to on ?pane=1 must be sanitized back to local edition URL.
+	unsafeRetRec := httptest.NewRecorder()
+	h.ServeHTTP(unsafeRetRec, httptest.NewRequest(http.MethodGet, altReaderURL+"?pane=1&return_to=https://evil.example/phish", nil))
+	if unsafeRetRec.Code != http.StatusOK {
+		t.Fatalf("GET alt ?pane=1 returned %d", unsafeRetRec.Code)
+	}
+	if strings.Contains(unsafeRetRec.Body.String(), "evil.example") {
+		t.Error("reader pane leaked unsanitized external return_to")
+	}
+	if !strings.Contains(unsafeRetRec.Body.String(), `value="/editions/2026-12-10"`) {
+		t.Error("reader pane did not fall back to safe local edition URL for unsafe return_to")
+	}
+
+	// Zero persistence check in SQLite after live reader fetches.
+	reloaded, err := st.GetStory(ctx, multiID)
+	if err != nil || reloaded == nil {
+		t.Fatalf("GetStory reload failed: %v", err)
+	}
+	for _, a := range reloaded.Articles {
+		if a.FullText != "" || strings.Contains(a.Excerpt, liveSentinel) {
+			t.Errorf("copyrighted reader text persisted in SQLite for article %d", a.ID)
+		}
+	}
+
+	// 5. Security & paywall guardrails on ?pane=1:
+	//    a) Pre-blocked paywalled/blocked-domain returns 403 notice fragment without contacting upstream.
+	beforeBlocked := fetchCount.Load()
+	for _, path := range []string{
+		paidReaderURL + "?pane=1",
+		fmt.Sprintf("/stories/%d/reader/%d?pane=1", cfgBlockedID, artConfigBlocked.ID),
+		fmt.Sprintf("/stories/%d/reader/%d?pane=1", customBlockedID, artCustomBlocked.ID),
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("GET %s = %d, want 403", path, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "<!doctype html>") || !strings.Contains(rec.Body.String(), "reader-notice-blocked") {
+			t.Errorf("GET %s expected blocked notice fragment without full document chrome", path)
+		}
+	}
+	if fetchCount.Load() != beforeBlocked {
+		t.Errorf("pre-blocked ?pane=1 requests must not contact upstream")
+	}
+
+	//    b) Live paywall on ?pane=1 returns 403 notice fragment and never leaks teaser text.
+	livePayRec := httptest.NewRecorder()
+	h.ServeHTTP(livePayRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d?pane=1", livePaywallID, artLivePaywall.ID), nil))
+	if livePayRec.Code != http.StatusForbidden {
+		t.Errorf("live paywall ?pane=1 = %d, want 403", livePayRec.Code)
+	}
+	if strings.Contains(livePayRec.Body.String(), "SECRET_SUBSCRIBER_TEASER_INLINE") {
+		t.Error("live paywall ?pane=1 leaked subscriber teaser text")
+	}
+
+	//    c) Graceful fallback on upstream 403 returns 200 OK fragment with Summary + Open original links.
+	fbRec := httptest.NewRecorder()
+	h.ServeHTTP(fbRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d?pane=1", upstream403ID, artUpstream403.ID), nil))
+	if fbRec.Code != http.StatusOK {
+		t.Errorf("upstream 403 ?pane=1 = %d, want 200", fbRec.Code)
+	}
+	if !strings.Contains(fbRec.Body.String(), "Publisher blocked automated access") || !strings.Contains(fbRec.Body.String(), "data-pane-summary-link") {
+		t.Errorf("upstream 403 ?pane=1 missing graceful fallback notice or summary link")
+	}
+
+	//    d) Ownership mismatch on ?pane=1 returns 404.
+	mismatchRec := httptest.NewRecorder()
+	h.ServeHTTP(mismatchRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d?pane=1", cfgBlockedID, artLead.ID), nil))
+	if mismatchRec.Code != http.StatusNotFound {
+		t.Errorf("ownership mismatch ?pane=1 = %d, want 404", mismatchRec.Code)
+	}
+
+	//    e) SSRF rejection on ?pane=1 with default AllowPrivateNetworks=false returns 403 without hitting private server.
+	ssrfSrv, err := NewServer("OpenLede SSRF Pane Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSSRF := fetchCount.Load()
+	ssrfRec := httptest.NewRecorder()
+	ssrfSrv.Handler().ServeHTTP(ssrfRec, httptest.NewRequest(http.MethodGet, leadReaderURL+"?pane=1", nil))
+	if ssrfRec.Code != http.StatusForbidden {
+		t.Errorf("SSRF ?pane=1 = %d, want 403", ssrfRec.Code)
+	}
+	if fetchCount.Load() != beforeSSRF {
+		t.Error("SSRF ?pane=1 must not dial private network target")
+	}
+	if !strings.Contains(ssrfRec.Body.String(), "Reader View blocked for security") || strings.Contains(ssrfRec.Body.String(), liveSentinel) {
+		t.Error("SSRF ?pane=1 did not return safe blocked security notice fragment")
+	}
+}

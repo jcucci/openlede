@@ -14,6 +14,7 @@
   var clearFilterURL = workspace.getAttribute("data-clear-filter-url") || "/";
   var paneCache = Object.create(null);
   var activeController = null;
+  var paneFetchSeq = 0;
   var actionSeq = 0;
   var latestCountsSeq = 0;
   var storyActionSeq = Object.create(null);
@@ -54,6 +55,7 @@
   }
 
   function abortActivePaneFetch(pane) {
+    paneFetchSeq++;
     if (activeController && typeof activeController.abort === "function") {
       activeController.abort();
     }
@@ -126,6 +128,112 @@
     return true;
   }
 
+  function syncQueueReaderState(readingStoryId) {
+    var links = workspace.querySelectorAll("[data-queue-reader]");
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i];
+      var isReading = readingStoryId !== "" && link.getAttribute("data-queue-reader") === String(readingStoryId);
+      link.classList.toggle("is-reading", isReading);
+      link.textContent = isReading ? "Reading \u25cf" : "Reader \u2192";
+    }
+  }
+
+  function buildReaderPaneURL(readerURL, returnToURL) {
+    if (!isSafeLocalURL(readerURL)) {
+      return "";
+    }
+    var sep = readerURL.indexOf("?") === -1 ? "?" : "&";
+    var url = readerURL + sep + "pane=1";
+    if (isSafeLocalURL(returnToURL)) {
+      url += "&return_to=" + encodeURIComponent(returnToURL);
+    }
+    return url;
+  }
+
+  function openReaderInPane(card, readerURL, opts) {
+    if (!card || !isSafeLocalURL(readerURL)) {
+      return;
+    }
+    opts = opts || {};
+    var storyId = card.getAttribute("data-story-id") || "";
+    var selectURL = card.getAttribute("data-select-url") || "";
+    var pane = getReadingPane();
+
+    if (!pane || typeof window.fetch !== "function" || typeof DOMParser === "undefined") {
+      window.location.assign(readerURL);
+      return;
+    }
+
+    abortActivePaneFetch(pane);
+    var reqSeq = paneFetchSeq;
+    setActiveCard(card);
+    syncQueueReaderState(storyId);
+
+    if (opts.scrollCard && typeof card.scrollIntoView === "function") {
+      card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+
+    if (isSafeLocalURL(selectURL) && window.history) {
+      var currentLoc = window.location.pathname + window.location.search;
+      if (opts.pushHistory && typeof window.history.pushState === "function" && currentLoc !== selectURL) {
+        window.history.pushState({ storyId: storyId }, "", selectURL);
+      } else if (opts.replaceHistory && typeof window.history.replaceState === "function" && currentLoc !== selectURL) {
+        window.history.replaceState({ storyId: storyId }, "", selectURL);
+      }
+    }
+    syncThemeReturnTo(selectURL);
+
+    var returnTo = isSafeLocalURL(selectURL) ? selectURL : (window.location.pathname + window.location.search);
+    var fetchURL = buildReaderPaneURL(readerURL, returnTo);
+    if (!fetchURL) {
+      window.location.assign(readerURL);
+      return;
+    }
+
+    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    activeController = controller;
+    pane.setAttribute("aria-busy", "true");
+
+    var fetchOpts = { credentials: "same-origin" };
+    if (controller) {
+      fetchOpts.signal = controller.signal;
+    }
+
+    // Never cache live-fetched copyrighted article text in paneCache.
+    window.fetch(fetchURL, fetchOpts)
+      .then(function (res) {
+        if (!res.ok && res.status !== 403 && res.status !== 400) {
+          throw new Error("HTTP " + res.status);
+        }
+        return res.text();
+      })
+      .then(function (htmlText) {
+        if (reqSeq !== paneFetchSeq) {
+          return;
+        }
+        var parsed = parseValidPaneDocument(htmlText);
+        if (!parsed) {
+          throw new Error("unexpected reader pane response");
+        }
+        replacePaneFromDoc(pane, parsed);
+        updatePaneCounter();
+        activeController = null;
+        pane.removeAttribute("aria-busy");
+      })
+      .catch(function (err) {
+        if (reqSeq !== paneFetchSeq) {
+          return;
+        }
+        activeController = null;
+        pane.removeAttribute("aria-busy");
+        if (err && err.name === "AbortError") {
+          return;
+        }
+        syncQueueReaderState("");
+        window.location.assign(readerURL);
+      });
+  }
+
   function selectCard(card, opts) {
     if (!card) {
       return;
@@ -145,7 +253,9 @@
     }
 
     abortActivePaneFetch(pane);
+    var reqSeq = paneFetchSeq;
     setActiveCard(card);
+    syncQueueReaderState("");
 
     if (opts.scrollCard && typeof card.scrollIntoView === "function") {
       card.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -187,7 +297,7 @@
         return res.text();
       })
       .then(function (htmlText) {
-        if (activeController !== controller) {
+        if (reqSeq !== paneFetchSeq) {
           return;
         }
         var parsed = parseValidPaneDocument(htmlText);
@@ -200,12 +310,13 @@
         pane.removeAttribute("aria-busy");
       })
       .catch(function (err) {
-        if (err && err.name === "AbortError") {
+        if (reqSeq !== paneFetchSeq) {
           return;
         }
-        if (activeController === controller) {
-          activeController = null;
-          pane.removeAttribute("aria-busy");
+        activeController = null;
+        pane.removeAttribute("aria-busy");
+        if (err && err.name === "AbortError") {
+          return;
         }
         if (isSafeLocalURL(canonicalURL)) {
           window.location.assign(canonicalURL);
@@ -331,15 +442,26 @@
 
     var queueMeta = card.querySelector(".story-queue-meta");
     if (queueMeta) {
+      var indicatorContainer = queueMeta.querySelector(".story-queue-indicators") || queueMeta;
       var indicator = queueMeta.querySelector(".story-read-indicator");
       if (isRead && !indicator) {
         indicator = document.createElement("span");
         indicator.className = "story-read-indicator";
         indicator.textContent = "\u2713 Read";
-        queueMeta.appendChild(indicator);
+        var readerPill = indicatorContainer.querySelector("[data-queue-reader]");
+        if (readerPill) {
+          indicatorContainer.insertBefore(indicator, readerPill);
+        } else {
+          indicatorContainer.appendChild(indicator);
+        }
       } else if (!isRead && indicator) {
         indicator.parentNode.removeChild(indicator);
       }
+    }
+
+    var readerCta = card.querySelector(".story-reader-cta");
+    if (readerCta) {
+      readerCta.classList.toggle("btn-primary", !isRead);
     }
 
     syncActionForms(card, isRead, isSaved);
@@ -584,7 +706,7 @@
     }
   });
 
-  // Desktop master-detail story selection.
+  // Desktop master-detail story selection and inline Summary <-> Reader View switching.
   workspace.addEventListener("click", function (e) {
     if (!isDesktop()) {
       return;
@@ -596,6 +718,55 @@
     if (!target || typeof target.closest !== "function") {
       return;
     }
+
+    // Inline Reader View controls inside the right reading pane.
+    var paneReaderLink = target.closest("[data-pane-reader-link], [data-pane-reader-source]");
+    if (paneReaderLink && target.closest("[data-reading-pane]")) {
+      var paneReaderURL = paneReaderLink.getAttribute("data-reader-url") || paneReaderLink.getAttribute("href") || "";
+      var activeCards = getCards();
+      var activeIdx = getActiveCardIndex(activeCards);
+      var currentCard = activeIdx >= 0 ? activeCards[activeIdx] : null;
+      if (currentCard && isSafeLocalURL(paneReaderURL)) {
+        e.preventDefault();
+        openReaderInPane(currentCard, paneReaderURL, { pushHistory: false });
+      }
+      return;
+    }
+
+    var paneSummaryLink = target.closest("[data-pane-summary-link]");
+    if (paneSummaryLink && target.closest("[data-reading-pane]")) {
+      var summaryCards = getCards();
+      var summaryIdx = getActiveCardIndex(summaryCards);
+      var summaryCard = summaryIdx >= 0 ? summaryCards[summaryIdx] : null;
+      if (summaryCard) {
+        e.preventDefault();
+        selectCard(summaryCard, { pushHistory: false });
+      }
+      return;
+    }
+
+    // Direct 1-click Reader View link on a desktop queue story card.
+    var queueReaderLink = target.closest("[data-queue-reader]");
+    if (queueReaderLink) {
+      var queueCard = queueReaderLink.closest("[data-story-card]");
+      var queueReaderURL = queueReaderLink.getAttribute("data-reader-url") || queueReaderLink.getAttribute("href") || "";
+      if (queueCard && queueCard.getAttribute("data-removing") !== "1" && isSafeLocalURL(queueReaderURL)) {
+        e.preventDefault();
+        var pane = getReadingPane();
+        var paneInner = pane ? pane.querySelector("[data-reading-pane-story]") : null;
+        var queueStoryId = queueCard.getAttribute("data-story-id") || "";
+        var alreadyReading = pane && pane.getAttribute("aria-busy") !== "true" && paneInner &&
+          paneInner.getAttribute("data-reading-pane-story") === queueStoryId &&
+          paneInner.getAttribute("data-reading-pane-mode") === "reader";
+        if (alreadyReading) {
+          selectCard(queueCard, { pushHistory: false });
+        } else {
+          openReaderInPane(queueCard, queueReaderURL, { pushHistory: true });
+        }
+      }
+      return;
+    }
+
     if (target.closest("button, form, input, select, summary, details, [data-reading-pane], .queue-filter-card")) {
       return;
     }
@@ -769,13 +940,21 @@
     }
 
     if (key === "r") {
+      var paneInner = pane.querySelector("[data-reading-pane-story]");
+      var mode = paneInner ? paneInner.getAttribute("data-reading-pane-mode") : "";
+      var allCards = getCards();
+      var curIdx = getActiveCardIndex(allCards);
+      var curCard = curIdx >= 0 ? allCards[curIdx] : null;
+      if (mode === "reader" && curCard) {
+        e.preventDefault();
+        selectCard(curCard, { pushHistory: false });
+        return;
+      }
       var readerLink = pane.querySelector("[data-pane-reader-link]");
-      if (readerLink) {
-        var href = readerLink.getAttribute("href") || "";
-        if (isSafeLocalURL(href)) {
-          e.preventDefault();
-          window.location.assign(href);
-        }
+      var href = readerLink ? (readerLink.getAttribute("data-reader-url") || readerLink.getAttribute("href") || "") : (curCard ? (curCard.getAttribute("data-reader-url") || "") : "");
+      if (curCard && isSafeLocalURL(href)) {
+        e.preventDefault();
+        openReaderInPane(curCard, href, { pushHistory: false });
       }
     }
   });

@@ -4,7 +4,15 @@
 <div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
 {{end}}
 
-<p class="story-back"><a class="btn" href="/editions/{{.Story.EditionDate}}">&larr; Back to {{.Story.EditionDate}} Edition</a></p>
+<nav class="reading-top-nav" aria-label="Story navigation">
+  <a class="btn btn-sm" href="{{.EditionURL}}">&larr; Back to {{.Story.EditionDate}} Edition</a>
+  {{if .PrimaryReaderURL}}
+  <div class="mode-switcher" role="group" aria-label="Reading mode">
+    <span class="mode-tab active" aria-current="page">Summary</span>
+    <a class="mode-tab" href="{{.PrimaryReaderURL}}">Reader</a>
+  </div>
+  {{end}}
+</nav>
 
 <article class="card">
   <div class="topic-heading"><a class="topic-link" href="{{.TopicURL}}">{{if .Story.PrimaryTopic}}{{.Story.PrimaryTopic}}{{else}}General{{end}}</a></div>
@@ -19,6 +27,9 @@
       Edition {{.Story.EditionDate}}{{if and .Story.IsUpdate .Story.PreviousEditionDate}} · Follow-up to <a href="/editions/{{.Story.PreviousEditionDate}}">{{.Story.PreviousEditionDate}}</a>{{end}} · Summarized via <code>{{.Story.Provider}}</code>{{if .Cost.Label}} · <span class="story-cost"{{if .Cost.Tooltip}} title="{{.Cost.Tooltip}}"{{end}}>{{.Cost.Label}}</span>{{end}} · {{len .Story.Articles}} deduplicated {{if eq (len .Story.Articles) 1}}source{{else}}sources{{end}}{{if .Story.ReadAt}} · Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}
     </p>
     <div class="story-actions">
+      {{if .PrimaryReaderURL}}
+      <a class="btn btn-sm btn-primary" href="{{.PrimaryReaderURL}}">Reader View</a>
+      {{end}}
       <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read">
         <input type="hidden" name="read" value="{{if .Story.ReadAt}}0{{else}}1{{end}}">
         <input type="hidden" name="return_to" value="{{.CurrentURL}}">

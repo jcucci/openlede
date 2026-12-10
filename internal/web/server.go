@@ -506,16 +506,31 @@ func formatSourcesSummary(ok, failed int) string {
 	return okPart
 }
 
+type readerSourceOption struct {
+	ArticleID  int64
+	SourceName string
+	Domain     string
+	ReaderURL  string
+	AllowCopy  bool
+	License    string
+	Active     bool
+}
+
 type editionStoryItem struct {
 	store.Story
-	Index         int
-	Active        bool
-	ProviderLabel string
-	IsLLMProvider bool
-	SelectURL     string
-	PaneURL       string
-	ReadReturnTo  string
-	SaveReturnTo  string
+	Index            int
+	Active           bool
+	ProviderLabel    string
+	IsLLMProvider    bool
+	SelectURL        string
+	PaneURL          string
+	PrimaryReaderURL string
+	PrimarySource    string
+	OtherSourceCount int
+	ReadableSources  []readerSourceOption
+	HasOpenCopy      bool
+	ReadReturnTo     string
+	SaveReturnTo     string
 }
 
 type topicGroup struct {
@@ -524,19 +539,21 @@ type topicGroup struct {
 }
 
 type readingPaneView struct {
-	Story            *store.Story
-	Topic            string
-	TopicURL         string
-	Index            int
-	Total            int
-	Cost             storyCostDisplay
-	Paragraphs       []string
-	Articles         []storyArticleView
-	PrimaryReaderURL string
-	StoryURL         string
-	ReturnTo         string
-	ReadReturnTo     string
-	SaveReturnTo     string
+	Story              *store.Story
+	Topic              string
+	TopicURL           string
+	Index              int
+	Total              int
+	Cost               storyCostDisplay
+	Paragraphs         []string
+	Articles           []storyArticleView
+	ReadableSources    []readerSourceOption
+	PrimaryReaderURL   string
+	PrimaryOutboundURL string
+	StoryURL           string
+	ReturnTo           string
+	ReadReturnTo       string
+	SaveReturnTo       string
 }
 
 type topicPill struct {
@@ -683,8 +700,15 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		}
 	}
 
+	var detector *paywall.Detector
 	if ed != nil {
 		if !paneOnly {
+			var err error
+			detector, _, _, err = s.effectivePaywallState(r.Context(), repo)
+			if err != nil {
+				s.internalError(w, "load blocked domains", err)
+				return
+			}
 			topicPills = buildTopicPills(ed.Stories, basePath, selectedTopic, selectedFilter)
 		}
 		idxByTopic := make(map[string]int)
@@ -712,14 +736,41 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 				idxByTopic[topic] = idx
 				groups = append(groups, topicGroup{Topic: topic})
 			}
-			provLabel, isLLM := formatStoryProviderLabel(st.Provider)
-			groups[idx].Stories = append(groups[idx].Stories, editionStoryItem{
-				Story:         st,
-				ProviderLabel: provLabel,
-				IsLLMProvider: isLLM,
-				SelectURL:     buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, false),
-				PaneURL:       buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, true),
-			})
+			item := editionStoryItem{
+				Story: st,
+			}
+			if !paneOnly {
+				provLabel, isLLM := formatStoryProviderLabel(st.Provider)
+				storyArticles := buildStoryArticleViews(&st, detector)
+				readableSources := buildReadableSourceOptions(storyArticles, 0)
+				primarySource := ""
+				if len(readableSources) > 0 {
+					primarySource = readableSources[0].SourceName
+				} else if len(st.Articles) > 0 {
+					primarySource = st.Articles[0].SourceName
+				}
+				otherSources := len(st.Articles) - 1
+				if otherSources < 0 {
+					otherSources = 0
+				}
+				hasOpenCopy := false
+				for _, art := range st.Articles {
+					if art.AllowCopy {
+						hasOpenCopy = true
+						break
+					}
+				}
+				item.ProviderLabel = provLabel
+				item.IsLLMProvider = isLLM
+				item.SelectURL = buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, false)
+				item.PaneURL = buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, true)
+				item.PrimaryReaderURL = firstReaderURL(storyArticles)
+				item.PrimarySource = primarySource
+				item.OtherSourceCount = otherSources
+				item.ReadableSources = readableSources
+				item.HasOpenCopy = hasOpenCopy
+			}
+			groups[idx].Stories = append(groups[idx].Stories, item)
 		}
 
 		// Assign sequential 1-based story indices in rendered order and determine the active story.
@@ -800,10 +851,13 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 
 	var selectedPane *readingPaneView
 	if activeStory != nil {
-		detector, _, _, err := s.effectivePaywallState(r.Context(), repo)
-		if err != nil {
-			s.internalError(w, "load blocked domains", err)
-			return
+		if detector == nil {
+			var err error
+			detector, _, _, err = s.effectivePaywallState(r.Context(), repo)
+			if err != nil {
+				s.internalError(w, "load blocked domains", err)
+				return
+			}
 		}
 		articles := buildStoryArticleViews(activeStory, detector)
 		paneReturnTo := buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, activeStory.ID, false)
@@ -817,19 +871,21 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		}
 		topic := normalizeTopic(activeStory.PrimaryTopic)
 		selectedPane = &readingPaneView{
-			Story:            activeStory,
-			Topic:            topic,
-			TopicURL:         buildEditionURL("/editions/"+activeStory.EditionDate, topic, ""),
-			Index:            activeIndex,
-			Total:            totalVisible,
-			Cost:             formatStoryCost(activeStory),
-			Paragraphs:       splitStoryParagraphs(activeStory),
-			Articles:         articles,
-			PrimaryReaderURL: firstReaderURL(articles),
-			StoryURL:         fmt.Sprintf("/stories/%d", activeStory.ID),
-			ReturnTo:         paneReturnTo,
-			ReadReturnTo:     paneReadReturnTo,
-			SaveReturnTo:     paneSaveReturnTo,
+			Story:              activeStory,
+			Topic:              topic,
+			TopicURL:           buildEditionURL("/editions/"+activeStory.EditionDate, topic, ""),
+			Index:              activeIndex,
+			Total:              totalVisible,
+			Cost:               formatStoryCost(activeStory),
+			Paragraphs:         splitStoryParagraphs(activeStory),
+			Articles:           articles,
+			ReadableSources:    buildReadableSourceOptions(articles, 0),
+			PrimaryReaderURL:   firstReaderURL(articles),
+			PrimaryOutboundURL: firstOutboundURL(articles),
+			StoryURL:           fmt.Sprintf("/stories/%d", activeStory.ID),
+			ReturnTo:           paneReturnTo,
+			ReadReturnTo:       paneReadReturnTo,
+			SaveReturnTo:       paneSaveReturnTo,
 		}
 	}
 
@@ -1824,6 +1880,54 @@ func firstReaderURL(articles []storyArticleView) string {
 	return ""
 }
 
+func firstOutboundURL(articles []storyArticleView) string {
+	for _, art := range articles {
+		if art.ReaderURL != "" && art.OutboundURL != "" {
+			return art.OutboundURL
+		}
+	}
+	for _, art := range articles {
+		if art.OutboundURL != "" {
+			return art.OutboundURL
+		}
+	}
+	return ""
+}
+
+func buildReadableSourceOptions(articles []storyArticleView, activeArticleID int64) []readerSourceOption {
+	var opts []readerSourceOption
+	for _, art := range articles {
+		if art.ReaderURL == "" {
+			continue
+		}
+		name := strings.TrimSpace(art.SourceName)
+		if name == "" {
+			name = strings.TrimSpace(art.Domain)
+		}
+		if name == "" {
+			name = "Source"
+		}
+		opts = append(opts, readerSourceOption{
+			ArticleID:  art.ID,
+			SourceName: name,
+			Domain:     art.Domain,
+			ReaderURL:  art.ReaderURL,
+			AllowCopy:  art.AllowCopy,
+			License:    art.License,
+			Active:     activeArticleID > 0 && art.ID == activeArticleID,
+		})
+	}
+	return opts
+}
+
+func editionURLForDate(date string) string {
+	date = strings.TrimSpace(date)
+	if date == "" {
+		return "/"
+	}
+	return "/editions/" + date
+}
+
 func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -1850,27 +1954,35 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 
 	paras := splitStoryParagraphs(st)
 	articles := buildStoryArticleViews(st, detector)
+	readableSources := buildReadableSourceOptions(articles, 0)
 
 	storyURL := fmt.Sprintf("/stories/%d", st.ID)
+	editionURL := editionURLForDate(st.EditionDate)
 	flash := formatDomainBlockFlash(r.URL.Query(), knownBlocked)
 	base := s.buildBaseView(r, st.Title, "edition", storyURL, flash)
 	base.LayoutClass = "wrap-reading"
 	data := struct {
 		baseView
-		Story      *store.Story
-		Cost       storyCostDisplay
-		Articles   []storyArticleView
-		Paragraphs []string
-		CurrentURL string
-		TopicURL   string
+		Story            *store.Story
+		Cost             storyCostDisplay
+		Articles         []storyArticleView
+		ReadableSources  []readerSourceOption
+		PrimaryReaderURL string
+		Paragraphs       []string
+		CurrentURL       string
+		EditionURL       string
+		TopicURL         string
 	}{
-		baseView:   base,
-		Story:      st,
-		Cost:       formatStoryCost(st),
-		Articles:   articles,
-		Paragraphs: paras,
-		CurrentURL: storyURL,
-		TopicURL:   buildEditionURL("/editions/"+st.EditionDate, normalizeTopic(st.PrimaryTopic), ""),
+		baseView:         base,
+		Story:            st,
+		Cost:             formatStoryCost(st),
+		Articles:         articles,
+		ReadableSources:  readableSources,
+		PrimaryReaderURL: firstReaderURL(articles),
+		Paragraphs:       paras,
+		CurrentURL:       storyURL,
+		EditionURL:       editionURL,
+		TopicURL:         buildEditionURL(editionURL, normalizeTopic(st.PrimaryTopic), ""),
 	}
 	s.render(w, "story.html", data)
 }
@@ -1879,28 +1991,40 @@ var errReaderBlockedRedirect = errors.New("redirect to blocked paywall domain")
 
 type readerViewData struct {
 	baseView
-	Story        *store.Story
-	Article      store.Article
-	StoryURL     string
-	OutboundURL  string
-	Domain       string
-	DisplayTitle string
-	Byline       string
-	License      string
-	ReadMinutes  int
-	Blocks       []paywall.ContentBlock
-	Notice       *readerNotice
+	Story           *store.Story
+	Article         store.Article
+	Topic           string
+	TopicURL        string
+	StoryURL        string
+	EditionURL      string
+	ReaderURL       string
+	OutboundURL     string
+	Domain          string
+	DisplayTitle    string
+	Byline          string
+	License         string
+	ReadMinutes     int
+	Blocks          []paywall.ContentBlock
+	Notice          *readerNotice
+	ReadableSources []readerSourceOption
+	ReadReturnTo    string
+	SaveReturnTo    string
 }
 
 type readerRequestMeta struct {
-	story        *store.Story
-	article      store.Article
-	storyURL     string
-	readerURL    string
-	outboundURL  string
-	domain       string
-	displayTitle string
-	author       string
+	story           *store.Story
+	article         store.Article
+	topic           string
+	topicURL        string
+	storyURL        string
+	editionURL      string
+	readerURL       string
+	outboundURL     string
+	domain          string
+	displayTitle    string
+	author          string
+	readableSources []readerSourceOption
+	paneOnly        bool
 }
 
 func (s *Server) handleStoryReader(w http.ResponseWriter, r *http.Request) {
@@ -1918,7 +2042,9 @@ func (s *Server) handleStoryReader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	meta := newReaderRequestMeta(st, art)
+	storyArticles := buildStoryArticleViews(st, detector)
+	readableSources := buildReadableSourceOptions(storyArticles, art.ID)
+	meta := newReaderRequestMeta(st, art, readableSources, r.URL.Query().Get("pane") == "1")
 
 	// Re-verify stored paywall status and both config + persisted blocked domains before fetching.
 	if art.PaywallStatus == paywall.StatusPaywalled {
@@ -2033,21 +2159,28 @@ func (s *Server) lookupStoryArticle(w http.ResponseWriter, r *http.Request) (*st
 	return nil, store.Article{}, false
 }
 
-func newReaderRequestMeta(st *store.Story, art store.Article) readerRequestMeta {
+func newReaderRequestMeta(st *store.Story, art store.Article, readableSources []readerSourceOption, paneOnly bool) readerRequestMeta {
 	outboundURL := sanitizeArticleOutboundURL(art)
 	displayTitle := strings.TrimSpace(art.Title)
 	if displayTitle == "" {
 		displayTitle = st.Title
 	}
+	topic := normalizeTopic(st.PrimaryTopic)
+	editionURL := editionURLForDate(st.EditionDate)
 	return readerRequestMeta{
-		story:        st,
-		article:      art,
-		storyURL:     fmt.Sprintf("/stories/%d", st.ID),
-		readerURL:    fmt.Sprintf("/stories/%d/reader/%d", st.ID, art.ID),
-		outboundURL:  outboundURL,
-		domain:       extractArticleDomain(art, outboundURL),
-		displayTitle: displayTitle,
-		author:       paywall.NormalizeByline(art.Author),
+		story:           st,
+		article:         art,
+		topic:           topic,
+		topicURL:        buildEditionURL(editionURL, topic, ""),
+		storyURL:        fmt.Sprintf("/stories/%d", st.ID),
+		editionURL:      editionURL,
+		readerURL:       fmt.Sprintf("/stories/%d/reader/%d", st.ID, art.ID),
+		outboundURL:     outboundURL,
+		domain:          extractArticleDomain(art, outboundURL),
+		displayTitle:    displayTitle,
+		author:          paywall.NormalizeByline(art.Author),
+		readableSources: readableSources,
+		paneOnly:        paneOnly,
 	}
 }
 
@@ -2125,26 +2258,49 @@ func (s *Server) renderReaderExtracted(w http.ResponseWriter, r *http.Request, m
 }
 
 func (s *Server) renderReaderPage(w http.ResponseWriter, r *http.Request, meta readerRequestMeta, statusCode int, title, byline, license, outURL string, readMinutes int, blocks []paywall.ContentBlock, notice *readerNotice) {
+	// Avoid redirecting back to meta.readerURL on standalone state toggles, which would
+	// trigger a redundant live upstream fetch to the publisher.
+	readReturnTo := meta.storyURL
+	if meta.story != nil && meta.story.ReadAt == nil {
+		readReturnTo = storyAnchorReturnURL(meta.editionURL, meta.story.ID)
+	}
+	saveReturnTo := meta.storyURL
+	if meta.paneOnly {
+		paneReturnTo := safeRedirectTarget(r.URL.Query().Get("return_to"), meta.editionURL)
+		readReturnTo = paneReturnTo
+		saveReturnTo = paneReturnTo
+	}
+	data := readerViewData{
+		Story:           meta.story,
+		Article:         meta.article,
+		Topic:           meta.topic,
+		TopicURL:        meta.topicURL,
+		StoryURL:        meta.storyURL,
+		EditionURL:      meta.editionURL,
+		ReaderURL:       meta.readerURL,
+		OutboundURL:     outURL,
+		Domain:          meta.domain,
+		DisplayTitle:    title,
+		Byline:          byline,
+		License:         license,
+		ReadMinutes:     readMinutes,
+		Blocks:          blocks,
+		Notice:          notice,
+		ReadableSources: meta.readableSources,
+		ReadReturnTo:    readReturnTo,
+		SaveReturnTo:    saveReturnTo,
+	}
+	if meta.paneOnly {
+		s.renderFragment(w, statusCode, "reader.html", "reader_pane", data)
+		return
+	}
 	pageTitle := "Reader View"
 	if title != "" {
 		pageTitle = title + " — Reader View"
 	}
 	base := s.buildBaseView(r, pageTitle, "edition", meta.readerURL, "")
 	base.LayoutClass = "wrap-reading"
-	data := readerViewData{
-		baseView:     base,
-		Story:        meta.story,
-		Article:      meta.article,
-		StoryURL:     meta.storyURL,
-		OutboundURL:  outURL,
-		Domain:       meta.domain,
-		DisplayTitle: title,
-		Byline:       byline,
-		License:      license,
-		ReadMinutes:  readMinutes,
-		Blocks:       blocks,
-		Notice:       notice,
-	}
+	data.baseView = base
 	s.renderStatus(w, statusCode, "reader.html", data)
 }
 
