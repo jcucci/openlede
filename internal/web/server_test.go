@@ -500,22 +500,26 @@ func TestWebTopicFilteringReadSavedAndSearch(t *testing.T) {
 		t.Fatalf("expected 303 -> story page, got %d -> %q", rec.Code, rec.Header().Get("Location"))
 	}
 
-	// Verify story detail page displays Saved badge and Unsave control.
+	// Verify story detail page displays Saved badge, Unsave control, and auto-marks the viewed story read.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d", goStoryID), nil))
 	body = rec.Body.String()
 	if !strings.Contains(body, "saved-badge") || !strings.Contains(body, "Unsave") {
 		t.Error("expected story page to display saved badge and Unsave button")
 	}
+	if !strings.Contains(body, "read-badge") || !strings.Contains(body, "Mark unread") {
+		t.Error("expected opening story detail page to auto-mark story read and offer Mark unread")
+	}
 
-	// Verify edition filter=unread hides read rugby story, and filter=saved shows only saved Go story.
+	// Verify edition filter=unread hides both manually-read rugby story and auto-read Go story,
+	// while keeping unread football story; filter=saved still shows the read saved Go story.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/?filter=unread", nil))
 	body = rec.Body.String()
-	if strings.Contains(body, "All Blacks Eden Park squad") {
-		t.Error("expected ?filter=unread to hide read rugby story")
+	if strings.Contains(body, "All Blacks Eden Park squad") || strings.Contains(body, "Go SQLite FTS5 guide") {
+		t.Error("expected ?filter=unread to hide read stories")
 	}
-	if !strings.Contains(body, "Football cup draw") || !strings.Contains(body, "Go SQLite FTS5 guide") {
+	if !strings.Contains(body, "Football cup draw") {
 		t.Error("expected ?filter=unread to keep unread stories")
 	}
 
@@ -1835,6 +1839,7 @@ type memoryWebRepo struct {
 	refreshQueued  bool
 	readMarked     bool
 	savedMarked    bool
+	hideRead       bool
 }
 
 func (m *memoryWebRepo) Close() error { return nil }
@@ -1937,6 +1942,13 @@ func (m *memoryWebRepo) RequestRefresh(context.Context) (store.RefreshRequest, b
 func (m *memoryWebRepo) GetAIUsageSummary(context.Context, time.Time, time.Time) (store.AIUsageSummary, error) {
 	m.aiUsageCalls++
 	return m.aiUsageSummary, nil
+}
+func (m *memoryWebRepo) GetHideRead(context.Context) (bool, error) {
+	return m.hideRead, nil
+}
+func (m *memoryWebRepo) SetHideRead(_ context.Context, hide bool) error {
+	m.hideRead = hide
+	return nil
 }
 
 func TestServerServesWithNonSQLiteRepository(t *testing.T) {
@@ -3986,5 +3998,325 @@ func TestWebAIUsageZeroUsageVisibilityAndFallbackWarnings(t *testing.T) {
 	h.ServeHTTP(extRec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if strings.Contains(extRec.Body.String(), "ai-fallback-banner") || !strings.Contains(extRec.Body.String(), `>AI: Extractive</a>`) {
 		t.Errorf("expected switching aggregator back to extractive to clear stale LLM fallback warning")
+	}
+}
+
+func TestIssue62ReadStylingAutoMarkReadAndHideReadPreference(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srcID, err := st.AddSource(ctx, store.Source{Name: "Open Wire", URL: "https://openwire.example/rss.xml", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	insertArt := func(u, title string) store.Article {
+		t.Helper()
+		id, err := st.UpsertArticle(ctx, store.Article{
+			SourceID: srcID, CanonicalURL: u, OriginalURL: u, Title: title,
+			PublishedAt: day, PaywallStatus: "free", ContentHash: "h:" + u, RelevanceScore: 4.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.Article{ID: id, CanonicalURL: u}
+	}
+
+	art1 := insertArt("https://openwire.example/grid", "Sodium-Ion Grid Storage")
+	art2 := insertArt("https://openwire.example/postgres", "PostgreSQL 18 Async IO")
+	art3 := insertArt("https://openwire.example/linux", "Linux 6.19 Zero-Copy")
+
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date: "2026-12-10", GeneratedAt: day, StoryCount: 3, ArticleCount: 3, IntroNote: "3 stories",
+		Stories: []store.Story{
+			{
+				PrimaryTopic:    "Technology > Energy",
+				Title:           "Sodium-Ion Grid Storage",
+				BriefSummary:    "Brief grid summary.",
+				DetailedSummary: "Detailed grid summary.",
+				Score:           6.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{art1},
+			},
+			{
+				PrimaryTopic:    "Technology > Databases",
+				Title:           "PostgreSQL 18 Async IO",
+				BriefSummary:    "Brief postgres summary.",
+				DetailedSummary: "Detailed postgres summary.",
+				Score:           5.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{art2},
+			},
+			{
+				PrimaryTopic:    "Technology > Linux",
+				Title:           "Linux 6.19 Zero-Copy",
+				BriefSummary:    "Brief linux summary.",
+				DetailedSummary: "Detailed linux summary.",
+				Score:           4.0,
+				Provider:        "extractive",
+				Articles:        []store.Article{art3},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ed, err := st.GetEdition(ctx, "2026-12-10")
+	if err != nil || ed == nil || len(ed.Stories) != 3 {
+		t.Fatalf("GetEdition failed: %+v err=%v", ed, err)
+	}
+	story1ID := ed.Stories[0].ID
+	story2ID := ed.Stories[1].ID
+	story3ID := ed.Stories[2].ID
+	if _, err := st.SetStorySaved(ctx, story1ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede #62", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Visiting Daily Edition or desktop summary preview (?pane=1) must NOT auto-mark stories read.
+	homeRec := httptest.NewRecorder()
+	h.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if homeRec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", homeRec.Code)
+	}
+	paneRec := httptest.NewRecorder()
+	h.ServeHTTP(paneRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/?story=%d&pane=1", story1ID), nil))
+	if paneRec.Code != http.StatusOK {
+		t.Fatalf("GET /?story=%d&pane=1 returned %d", story1ID, paneRec.Code)
+	}
+	st1Check, _ := st.GetStory(ctx, story1ID)
+	if st1Check == nil || st1Check.ReadAt != nil {
+		t.Fatalf("visiting / or summary ?pane=1 must not auto-mark story read; got ReadAt=%v", st1Check.ReadAt)
+	}
+
+	// 2. Opening Story Detail (GET /stories/{id}) auto-marks read and offers Mark unread with auto_read=0 return_to.
+	storyRec := httptest.NewRecorder()
+	h.ServeHTTP(storyRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d", story1ID), nil))
+	if storyRec.Code != http.StatusOK {
+		t.Fatalf("GET /stories/%d returned %d", story1ID, storyRec.Code)
+	}
+	storyBody := html.UnescapeString(storyRec.Body.String())
+	for _, want := range []string{
+		`class="pill read-badge">Read</span>`,
+		`>Mark unread</button>`,
+		fmt.Sprintf(`name="return_to" value="/stories/%d?auto_read=0"`, story1ID),
+	} {
+		if !strings.Contains(storyBody, want) {
+			t.Errorf("GET /stories/%d missing %q", story1ID, want)
+		}
+	}
+	st1AfterOpen, _ := st.GetStory(ctx, story1ID)
+	if st1AfterOpen == nil || st1AfterOpen.ReadAt == nil {
+		t.Fatal("expected GET /stories/{id} to persist ReadAt in SQLite")
+	}
+
+	// 3. Clicking Mark unread redirects with auto_read=0 and following it does NOT immediately re-mark read.
+	postForm := func(path string, form url.Values, origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if origin == "" {
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+		} else {
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			req.Header.Set("Origin", origin)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	undoRec := postForm(fmt.Sprintf("/stories/%d/read", story1ID), url.Values{
+		"read":      {"0"},
+		"return_to": {fmt.Sprintf("/stories/%d", story1ID)},
+	}, "")
+	wantUndoLoc := fmt.Sprintf("/stories/%d?auto_read=0", story1ID)
+	if undoRec.Code != http.StatusSeeOther || undoRec.Header().Get("Location") != wantUndoLoc {
+		t.Fatalf("Mark unread redirect = (%d, %q), want (303, %q)", undoRec.Code, undoRec.Header().Get("Location"), wantUndoLoc)
+	}
+	afterUndoRec := httptest.NewRecorder()
+	h.ServeHTTP(afterUndoRec, httptest.NewRequest(http.MethodGet, wantUndoLoc, nil))
+	if afterUndoRec.Code != http.StatusOK {
+		t.Fatalf("GET %s returned %d", wantUndoLoc, afterUndoRec.Code)
+	}
+	afterUndoBody := afterUndoRec.Body.String()
+	if strings.Contains(afterUndoBody, "read-badge") || !strings.Contains(afterUndoBody, ">Mark read</button>") {
+		t.Errorf("GET %s should remain unread after Mark unread undo", wantUndoLoc)
+	}
+	st1AfterUndo, _ := st.GetStory(ctx, story1ID)
+	if st1AfterUndo == nil || st1AfterUndo.ReadAt != nil {
+		t.Fatalf("expected story %d to remain unread after following ?auto_read=0, got ReadAt=%v", story1ID, st1AfterUndo.ReadAt)
+	}
+
+	// Mark story 1 read again so we have 1 read (saved) + 2 unread stories for Hide read tests.
+	if _, err := st.SetStoryRead(ctx, story1ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. POST /preferences/hide-read CSRF protection, validation, and open-redirect defense.
+	csrfRec := postForm("/preferences/hide-read", url.Values{"hide_read": {"1"}}, "https://evil.example")
+	if csrfRec.Code != http.StatusForbidden {
+		t.Errorf("cross-origin POST /preferences/hide-read = %d, want 403", csrfRec.Code)
+	}
+	badRec := postForm("/preferences/hide-read", url.Values{"hide_read": {"maybe"}}, "")
+	if badRec.Code != http.StatusBadRequest {
+		t.Errorf("invalid POST /preferences/hide-read = %d, want 400", badRec.Code)
+	}
+	openRedirRec := postForm("/preferences/hide-read", url.Values{"hide_read": {"1"}, "return_to": {"https://evil.example/phish"}}, "")
+	if openRedirRec.Code != http.StatusSeeOther || openRedirRec.Header().Get("Location") != "/" {
+		t.Fatalf("open redirect POST /preferences/hide-read = (%d, %q), want (303, \"/\")", openRedirRec.Code, openRedirRec.Header().Get("Location"))
+	}
+
+	// 5. With Hide read persisted ON, GET / and GET /editions/{date} hide read stories while keeping All override and Saved working.
+	hiddenHome := httptest.NewRecorder()
+	h.ServeHTTP(hiddenHome, httptest.NewRequest(http.MethodGet, "/", nil))
+	if hiddenHome.Code != http.StatusOK {
+		t.Fatalf("GET / with hide_read=1 returned %d", hiddenHome.Code)
+	}
+	hiddenBody := html.UnescapeString(hiddenHome.Body.String())
+	if strings.Contains(hiddenBody, "Sodium-Ion Grid Storage") {
+		t.Error("expected GET / with hide_read=1 to hide read story 1")
+	}
+	for _, want := range []string{
+		"PostgreSQL 18 Async IO",
+		"Linux 6.19 Zero-Copy",
+		`data-edition-filter="unread"`,
+		`data-hide-read="1"`,
+		`href="/?filter=all"`,
+		`class="hide-read-toggle is-on"`,
+		`aria-pressed="true"`,
+		fmt.Sprintf(`value="/#story-%d"`, story3ID),
+	} {
+		if !strings.Contains(hiddenBody, want) {
+			t.Errorf("GET / with hide_read=1 missing %q", want)
+		}
+	}
+
+	// Switching to All (?filter=all) reveals read stories on demand while keeping Hide read preference ON.
+	allOverride := httptest.NewRecorder()
+	h.ServeHTTP(allOverride, httptest.NewRequest(http.MethodGet, "/?filter=all", nil))
+	if allOverride.Code != http.StatusOK {
+		t.Fatalf("GET /?filter=all returned %d", allOverride.Code)
+	}
+	allBody := allOverride.Body.String()
+	for _, want := range []string{
+		"Sodium-Ion Grid Storage",
+		"PostgreSQL 18 Async IO",
+		"Linux 6.19 Zero-Copy",
+		`class="story-card is-read`,
+		`data-edition-filter=""`,
+		`data-hide-read="1"`,
+	} {
+		if !strings.Contains(allBody, want) {
+			t.Errorf("GET /?filter=all missing %q", want)
+		}
+	}
+
+	// Toggling back from inline Reader View to Summary (?story=<readID>&pane=1) while Hide read or
+	// ?filter=unread is active must still return the requested read story's pane (not the next story).
+	for _, panePath := range []string{
+		fmt.Sprintf("/?story=%d&pane=1", story1ID),
+		fmt.Sprintf("/?filter=unread&story=%d&pane=1", story1ID),
+	} {
+		readPaneRec := httptest.NewRecorder()
+		h.ServeHTTP(readPaneRec, httptest.NewRequest(http.MethodGet, panePath, nil))
+		if readPaneRec.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d", panePath, readPaneRec.Code)
+		}
+		readPaneBody := readPaneRec.Body.String()
+		for _, want := range []string{
+			fmt.Sprintf(`data-reading-pane-story="%d"`, story1ID),
+			"Sodium-Ion Grid Storage",
+			`class="pill read-badge">Read</span>`,
+			`>Mark unread</button>`,
+		} {
+			if !strings.Contains(readPaneBody, want) {
+				t.Errorf("GET %s missing %q", panePath, want)
+			}
+		}
+	}
+
+	// Saved filter still shows read saved stories when Hide read is ON.
+	savedRec := httptest.NewRecorder()
+	h.ServeHTTP(savedRec, httptest.NewRequest(http.MethodGet, "/?filter=saved", nil))
+	if savedRec.Code != http.StatusOK || !strings.Contains(savedRec.Body.String(), "Sodium-Ion Grid Storage") {
+		t.Errorf("GET /?filter=saved should keep read saved story visible when hide_read=1")
+	}
+
+	// When all stories are read and Hide read is ON, empty state offers both Show all stories and Turn off Hide read.
+	_, _ = st.SetStoryRead(ctx, story2ID, true)
+	_, _ = st.SetStoryRead(ctx, story3ID, true)
+	allReadRec := httptest.NewRecorder()
+	h.ServeHTTP(allReadRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	allReadBody := html.UnescapeString(allReadRec.Body.String())
+	for _, want := range []string{
+		"All 3 stories",
+		`href="/?filter=all">Show all stories</a>`,
+		`action="/preferences/hide-read"`,
+		"Turn off Hide read",
+	} {
+		if !strings.Contains(allReadBody, want) {
+			t.Errorf("all-read empty state missing %q", want)
+		}
+	}
+
+	// Turning Hide read OFF restores all stories on GET /.
+	offRec := postForm("/preferences/hide-read", url.Values{"hide_read": {"0"}, "return_to": {"/"}}, "")
+	if offRec.Code != http.StatusSeeOther || offRec.Header().Get("Location") != "/" {
+		t.Fatalf("POST /preferences/hide-read off = (%d, %q), want (303, \"/\")", offRec.Code, offRec.Header().Get("Location"))
+	}
+	restoredRec := httptest.NewRecorder()
+	h.ServeHTTP(restoredRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	restoredBody := restoredRec.Body.String()
+	for _, want := range []string{
+		"Sodium-Ion Grid Storage",
+		"PostgreSQL 18 Async IO",
+		"Linux 6.19 Zero-Copy",
+		`data-hide-read="0"`,
+		`aria-pressed="false"`,
+	} {
+		if !strings.Contains(restoredBody, want) {
+			t.Errorf("GET / after turning Hide read off missing %q", want)
+		}
+	}
+
+	// 6. Verify Option B read-card visual styling CSS rules and edition.js inline sync hooks exist.
+	cssRec := httptest.NewRecorder()
+	h.ServeHTTP(cssRec, httptest.NewRequest(http.MethodGet, "/static/style.css", nil))
+	cssBody := cssRec.Body.String()
+	for _, want := range []string{
+		".story-card.is-read {",
+		"border-style: dashed;",
+		"box-shadow: none;",
+		".story-card.is-read .story-brief {\n  color: var(--muted);",
+		".wrap-edition .story-card.is-read .story-brief {\n  display: none;",
+		".hide-read-toggle {",
+		".toggle-switch-track {",
+	} {
+		if !strings.Contains(cssBody, want) {
+			t.Errorf("style.css missing %q", want)
+		}
+	}
+
+	jsRec := httptest.NewRecorder()
+	h.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/static/edition.js", nil))
+	jsBody := jsRec.Body.String()
+	for _, want := range []string{
+		"data-hide-read",
+		"data-pane-story-read",
+		"pruneAutoReadCards",
+		"Turn off Hide read",
+	} {
+		if !strings.Contains(jsBody, want) {
+			t.Errorf("edition.js missing %q", want)
+		}
 	}
 }

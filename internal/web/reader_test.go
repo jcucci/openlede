@@ -932,7 +932,8 @@ func TestIssue61PromotedReaderViewAcrossEditionStoryAndInlinePane(t *testing.T) 
 		`Open Wire`,
 		fmt.Sprintf(`href="%s">Public Broadcaster</a>`, altReaderURL),
 		fmt.Sprintf(`action="/stories/%d/read"`, multiID),
-		fmt.Sprintf(`value="/editions/2026-12-10#story-%d"`, multiID),
+		fmt.Sprintf(`value="/stories/%d?auto_read=0"`, multiID),
+		`>Mark unread</button>`,
 		fmt.Sprintf(`action="/stories/%d/save"`, multiID),
 		fmt.Sprintf(`value="/stories/%d"`, multiID),
 		liveSentinel,
@@ -1069,5 +1070,116 @@ func TestIssue61PromotedReaderViewAcrossEditionStoryAndInlinePane(t *testing.T) 
 	}
 	if !strings.Contains(ssrfRec.Body.String(), "Reader View blocked for security") || strings.Contains(ssrfRec.Body.String(), liveSentinel) {
 		t.Error("SSRF ?pane=1 did not return safe blocked security notice fragment")
+	}
+}
+
+func TestIssue62ReaderAutoMarkReadAndErrorSafety(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/free-one", "/free-two":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, `<html><body><article><h1>Readable Open Article</h1><p>This is a full, freely accessible article with enough prose to extract cleanly in Reader View.</p><p>Second paragraph confirming readability extraction succeeds reliably.</p></article></body></html>`)
+		case "/live-paywall":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, `<html><head><script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script></head><body><article><p>Subscriber teaser.</p></article></body></html>`)
+		case "/status-403":
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `<html><body>Forbidden</body></html>`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	storyFree1, artFree1 := seedStoryWithArticle(t, st, "2026-12-10", "Tech", "Free Standalone Story", store.Article{
+		CanonicalURL: ingest.CanonicalizeURL(upstream.URL + "/free-one"),
+		OriginalURL:  upstream.URL + "/free-one",
+		Title:        "Free Standalone Story",
+	})
+	storyFree2, artFree2 := seedStoryWithArticle(t, st, "2026-12-10", "Tech", "Free Inline Pane Story", store.Article{
+		CanonicalURL: ingest.CanonicalizeURL(upstream.URL + "/free-two"),
+		OriginalURL:  upstream.URL + "/free-two",
+		Title:        "Free Inline Pane Story",
+	})
+	storyPaywall, artPaywall := seedStoryWithArticle(t, st, "2026-12-10", "Tech", "Live Paywall Story", store.Article{
+		CanonicalURL: ingest.CanonicalizeURL(upstream.URL + "/live-paywall"),
+		OriginalURL:  upstream.URL + "/live-paywall",
+		Title:        "Live Paywall Story",
+	})
+	story403, art403 := seedStoryWithArticle(t, st, "2026-12-10", "Tech", "Upstream 403 Story", store.Article{
+		CanonicalURL: ingest.CanonicalizeURL(upstream.URL + "/status-403"),
+		OriginalURL:  upstream.URL + "/status-403",
+		Title:        "Upstream 403 Story",
+	})
+
+	srv, err := NewServer("OpenLede #62 Reader", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Fetcher.AllowPrivateNetworks = true
+	h := srv.Handler()
+
+	// 1. Standalone Reader View auto-marks read on successful extraction.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d", storyFree1, artFree1), nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("GET standalone reader returned %d", rec1.Code)
+	}
+	if !strings.Contains(rec1.Body.String(), ">Mark unread</button>") {
+		t.Error("expected standalone reader to render Mark unread after auto-mark-read")
+	}
+	reloaded1, _ := st.GetStory(ctx, storyFree1)
+	if reloaded1 == nil || reloaded1.ReadAt == nil {
+		t.Fatal("expected standalone Reader View to auto-mark story read in SQLite")
+	}
+
+	// 2. Inline desktop Reader View (?pane=1) auto-marks read AND returns updated read/count data attributes for edition.js.
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d?pane=1&return_to=%%2F", storyFree2, artFree2), nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET inline reader ?pane=1 returned %d", rec2.Code)
+	}
+	paneBody := rec2.Body.String()
+	for _, want := range []string{
+		`data-pane-story-read="1"`,
+		`data-counts-all="4"`,
+		`data-counts-unread="2"`,
+		`data-counts-saved="0"`,
+		`class="pill read-badge">Read</span>`,
+		`>Mark unread</button>`,
+	} {
+		if !strings.Contains(paneBody, want) {
+			t.Errorf("inline reader_pane missing %q", want)
+		}
+	}
+	reloaded2, _ := st.GetStory(ctx, storyFree2)
+	if reloaded2 == nil || reloaded2.ReadAt == nil {
+		t.Fatal("expected inline Reader View (?pane=1) to auto-mark story read in SQLite")
+	}
+
+	// 3. Paywall-blocked or upstream-error Reader View responses must NOT auto-mark stories read.
+	recPW := httptest.NewRecorder()
+	h.ServeHTTP(recPW, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d", storyPaywall, artPaywall), nil))
+	if recPW.Code != http.StatusForbidden {
+		t.Fatalf("live paywall reader = %d, want 403", recPW.Code)
+	}
+	if stPW, _ := st.GetStory(ctx, storyPaywall); stPW == nil || stPW.ReadAt != nil {
+		t.Fatalf("paywall notice must not auto-mark story read: %+v", stPW)
+	}
+
+	rec403 := httptest.NewRecorder()
+	h.ServeHTTP(rec403, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d?pane=1", story403, art403), nil))
+	if rec403.Code != http.StatusOK {
+		t.Fatalf("upstream 403 reader = %d, want 200 notice", rec403.Code)
+	}
+	if st403, _ := st.GetStory(ctx, story403); st403 == nil || st403.ReadAt != nil {
+		t.Fatalf("upstream 403 fallback notice must not auto-mark story read: %+v", st403)
 	}
 }

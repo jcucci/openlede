@@ -184,23 +184,40 @@ func TestWebMultiUserDataIsolationEndToEnd(t *testing.T) {
 		t.Fatalf("Bob home leaked or missed content: status=%d", bobHome.Code)
 	}
 
-	// 2. Story permalink & Reader View ownership verification.
+	// 2. Story permalink & Reader View ownership verification + auto-mark-read isolation.
+	// Bob attempting GET on Alice's unread story/reader must return 404 and leave Alice's story UNREAD.
+	bobCrossStoryRec := doAs(bob, http.MethodGet, fmt.Sprintf("/stories/%d", storyAID), nil)
+	if bobCrossStoryRec.Code != http.StatusNotFound {
+		t.Fatalf("Bob GET Alice's story must return 404, got %d", bobCrossStoryRec.Code)
+	}
+	bobCrossReaderRec := doAs(bob, http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d", storyAID, artAID), nil)
+	if bobCrossReaderRec.Code != http.StatusNotFound {
+		t.Fatalf("Bob GET Alice's reader view must return 404, got %d", bobCrossReaderRec.Code)
+	}
+	if stBefore, _ := repoA.GetStory(ctx, storyAID); stBefore == nil || stBefore.ReadAt != nil {
+		t.Fatalf("Bob's cross-user GETs must not auto-mark Alice's story read: %+v", stBefore)
+	}
+
+	// Alice opening her own story and reader view succeeds and auto-marks Alice's story read (leaving Bob untouched).
 	aliceStoryRec := doAs(alice, http.MethodGet, fmt.Sprintf("/stories/%d", storyAID), nil)
 	if aliceStoryRec.Code != http.StatusOK || !strings.Contains(aliceStoryRec.Body.String(), "AlicePrivateHeadline") {
 		t.Fatalf("Alice GET own story failed: %d", aliceStoryRec.Code)
 	}
-	bobCrossStoryRec := doAs(bob, http.MethodGet, fmt.Sprintf("/stories/%d", storyAID), nil)
-	if bobCrossStoryRec.Code != http.StatusNotFound {
-		t.Fatalf("Bob GET Alice's story must return 404, got %d", bobCrossStoryRec.Code)
+	if stAfterStory, _ := repoA.GetStory(ctx, storyAID); stAfterStory == nil || stAfterStory.ReadAt == nil {
+		t.Fatalf("expected Alice GET own story to auto-mark read: %+v", stAfterStory)
+	}
+	if stBobAfterAliceRead, _ := repoB.GetStory(ctx, storyBID); stBobAfterAliceRead == nil || stBobAfterAliceRead.ReadAt != nil {
+		t.Fatalf("Alice reading her own story must not mark Bob's story read: %+v", stBobAfterAliceRead)
 	}
 
 	aliceReaderRec := doAs(alice, http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d", storyAID, artAID), nil)
 	if aliceReaderRec.Code != http.StatusOK || !strings.Contains(aliceReaderRec.Body.String(), "Alice&#39;s full readable article body") {
 		t.Fatalf("Alice GET own reader view failed: status=%d", aliceReaderRec.Code)
 	}
-	bobCrossReaderRec := doAs(bob, http.MethodGet, fmt.Sprintf("/stories/%d/reader/%d", storyAID, artAID), nil)
-	if bobCrossReaderRec.Code != http.StatusNotFound {
-		t.Fatalf("Bob GET Alice's reader view must return 404, got %d", bobCrossReaderRec.Code)
+
+	// Reset Alice's story unread before verifying Bob's cross-user POSTs cannot mutate Alice's read/saved/block state.
+	if _, err := repoA.SetStoryRead(ctx, storyAID, false); err != nil {
+		t.Fatal(err)
 	}
 
 	// 3. Cross-user story mutations (read/save/block-domain) must return 404 and leave Alice untouched.
@@ -223,6 +240,35 @@ func TestWebMultiUserDataIsolationEndToEnd(t *testing.T) {
 	}
 	if hasBlocked, _ := repoA.HasBlockedDomain(ctx, "alice-feed.example"); hasBlocked {
 		t.Fatalf("Bob's cross-user block-domain mutated Alice's blocked domains")
+	}
+
+	// 3b. Per-user Hide read preference isolation: Alice enabling Hide read must NOT affect Bob.
+	if _, err := repoA.SetStoryRead(ctx, storyAID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repoB.SetStoryRead(ctx, storyBID, true); err != nil {
+		t.Fatal(err)
+	}
+	aliceHideRec := doAs(alice, http.MethodPost, "/preferences/hide-read", url.Values{"hide_read": {"1"}, "return_to": {"/"}})
+	if aliceHideRec.Code != http.StatusSeeOther {
+		t.Fatalf("Alice POST /preferences/hide-read failed: %d", aliceHideRec.Code)
+	}
+	aliceHomeHidden := doAs(alice, http.MethodGet, "/", nil)
+	if strings.Contains(aliceHomeHidden.Body.String(), "AlicePrivateHeadline") {
+		t.Error("expected Alice GET / to hide Alice's read story after enabling Hide read")
+	}
+	bobHomeStillShowsRead := doAs(bob, http.MethodGet, "/", nil)
+	if !strings.Contains(bobHomeStillShowsRead.Body.String(), "BobPrivateHeadline") {
+		t.Error("Alice enabling Hide read must NOT hide Bob's read stories")
+	}
+	if _, err := repoA.SetStoryRead(ctx, storyAID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repoB.SetStoryRead(ctx, storyBID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := repoA.SetHideRead(ctx, false); err != nil {
+		t.Fatal(err)
 	}
 
 	// 4. Archive FTS search & saved filter isolation.
