@@ -1,11 +1,33 @@
 {{template "header" .}}
 
-<div class="reader-nav">
-  <a class="btn" href="{{.StoryURL}}">&larr; Back to Story</a>
+<nav class="reading-top-nav reader-nav" aria-label="Reader navigation">
+  <div class="reader-nav-left">
+    <a class="btn btn-sm" href="{{.EditionURL}}">&larr; Edition</a>
+    <a class="btn btn-sm reader-nav-story-btn" href="{{.StoryURL}}">&larr; Back to Story</a>
+  </div>
+  <div class="mode-switcher" role="group" aria-label="Reading mode">
+    <a class="mode-tab" href="{{.StoryURL}}">Summary</a>
+    <span class="mode-tab active" aria-current="page">Reader</span>
+  </div>
   {{if .OutboundURL}}
-  <a class="btn btn-primary" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
+  <a class="btn btn-sm btn-primary reader-original-btn" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
   {{end}}
+</nav>
+
+{{if gt (len .ReadableSources) 1}}
+<div class="reader-source-switcher" role="navigation" aria-label="Switch readable source">
+  <span class="reader-source-switcher-label">Source</span>
+  <div class="pill-group">
+    {{range .ReadableSources}}
+      {{if .Active}}
+      <span class="pill active" aria-current="page">{{.SourceName}}</span>
+      {{else}}
+      <a class="pill" href="{{.ReaderURL}}">{{.SourceName}}</a>
+      {{end}}
+    {{end}}
+  </div>
 </div>
+{{end}}
 
 <article class="card reader-article">
   <div class="topic-heading">
@@ -35,6 +57,7 @@
       <a class="btn btn-primary" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
       {{end}}
       <a class="btn" href="{{.StoryURL}}">&larr; Back to Story</a>
+      <a class="btn" href="{{.EditionURL}}">&larr; Edition</a>
     </div>
   </div>
   {{else}}
@@ -72,13 +95,153 @@
       OpenLede fetched this article live for in-app reading and did not store its text.
     </p>
     <div class="reader-attribution-actions">
-      {{if .OutboundURL}}
-      <a class="btn btn-primary" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
-      {{end}}
-      <a class="btn" href="{{.StoryURL}}">&larr; Back to Story</a>
+      <div class="story-actions reader-state-actions">
+        <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read">
+          <input type="hidden" name="read" value="{{if .Story.ReadAt}}0{{else}}1{{end}}">
+          <input type="hidden" name="return_to" value="{{.ReadReturnTo}}">
+          <button class="btn btn-sm{{if not .Story.ReadAt}} btn-primary{{end}}" type="submit">{{if .Story.ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
+        </form>
+        <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/save">
+          <input type="hidden" name="saved" value="{{if .Story.Saved}}0{{else}}1{{end}}">
+          <input type="hidden" name="return_to" value="{{.SaveReturnTo}}">
+          <button class="btn btn-sm{{if .Story.Saved}} btn-saved{{end}}" type="submit">{{if .Story.Saved}}Unsave{{else}}Save{{end}}</button>
+        </form>
+      </div>
+      <div class="reader-footer-links">
+        {{if .OutboundURL}}
+        <a class="btn btn-sm" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
+        {{end}}
+        <a class="btn btn-sm" href="{{.StoryURL}}">&larr; Back to Story</a>
+        <a class="btn btn-sm" href="{{.EditionURL}}">&larr; Edition</a>
+      </div>
     </div>
   </footer>
   {{end}}
 </article>
 
 {{template "footer" .}}
+
+{{define "reader_pane"}}
+<div class="reading-pane-inner reading-pane-reader" data-reading-pane-story="{{.Story.ID}}" data-reading-pane-mode="reader" data-reader-article="{{.Article.ID}}">
+  <div class="reading-pane-eyebrow">
+    <div class="reading-pane-eyebrow-meta">
+      <a class="topic-link" href="{{.TopicURL}}">{{.Topic}}</a>
+      <span class="reading-pane-counter" data-pane-counter></span>
+    </div>
+    <div class="reading-pane-eyebrow-controls">
+      <div class="mode-switcher" role="group" aria-label="Reading mode">
+        <a class="mode-tab" href="{{.StoryURL}}" data-pane-summary-link>Summary</a>
+        <span class="mode-tab active" aria-current="page">Reader View</span>
+      </div>
+      {{if .OutboundURL}}
+      <a class="btn btn-sm" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original &nearr;</a>
+      {{end}}
+      <a class="btn btn-sm" href="{{.ReaderURL}}">Full page</a>
+    </div>
+  </div>
+
+  <div class="reader-pane-strip">
+    {{if gt (len .ReadableSources) 1}}
+    <div class="reader-pane-sources-group" role="navigation" aria-label="Switch readable source">
+      <span class="reader-source-switcher-label">Readable sources ({{len .ReadableSources}})</span>
+      <div class="pill-group">
+        {{range .ReadableSources}}
+          {{if .Active}}
+          <span class="pill active" aria-current="page">{{.SourceName}}</span>
+          {{else}}
+          <a class="pill" href="{{.ReaderURL}}" data-pane-reader-source data-reader-url="{{.ReaderURL}}">{{.SourceName}}{{if .AllowCopy}} (Open copy){{end}}</a>
+          {{end}}
+        {{end}}
+      </div>
+    </div>
+    {{end}}
+    <span class="reader-pane-ephemeral">Fetched live on demand &mdash; not saved to disk.</span>
+  </div>
+
+  <h2 class="story-title reading-pane-title">
+    {{- if .Story.IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
+    {{- if .Story.Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
+    {{- if .Story.ReadAt}}<span class="pill read-badge">Read</span> {{end -}}
+    <a href="{{.ReaderURL}}">{{.DisplayTitle}}</a>
+  </h2>
+
+  <div class="story-detail-bar reading-pane-bar">
+    {{$hasMeta := false}}
+    <p class="story-detail-meta">
+      {{- if .Article.SourceName}}{{.Article.SourceName}}{{$hasMeta = true}}{{end -}}
+      {{- if .Domain}}{{if $hasMeta}} &middot; {{end}}<code>{{.Domain}}</code>{{$hasMeta = true}}{{end -}}
+      {{- if .Byline}}{{if $hasMeta}} &middot; {{end}}By {{.Byline}}{{$hasMeta = true}}{{end -}}
+      {{- if not .Article.PublishedAt.IsZero}}{{if $hasMeta}} &middot; {{end}}{{.Article.PublishedAt.Format "2006-01-02 15:04 UTC"}}{{$hasMeta = true}}{{end -}}
+      {{- if .License}}{{if $hasMeta}} &middot; {{end}}License: <code>{{.License}}</code>{{$hasMeta = true}}{{end -}}
+      {{- if and (not .Notice) (gt .ReadMinutes 0)}}{{if $hasMeta}} &middot; {{end}}{{.ReadMinutes}} min read{{end -}}
+      <span data-pane-read-at>{{if .Story.ReadAt}} &middot; Read {{.Story.ReadAt.Format "2006-01-02 15:04 UTC"}}{{end}}</span>
+    </p>
+    <div class="story-actions">
+      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read" data-pane-action-form data-pane-action="read" data-story-action-form data-story-action="read" data-story-id="{{.Story.ID}}">
+        <input type="hidden" name="read" value="{{if .Story.ReadAt}}0{{else}}1{{end}}">
+        <input type="hidden" name="return_to" value="{{.ReadReturnTo}}">
+        <button class="btn btn-sm" type="submit">{{if .Story.ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
+      </form>
+      <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/save" data-pane-action-form data-pane-action="save" data-story-action-form data-story-action="save" data-story-id="{{.Story.ID}}">
+        <input type="hidden" name="saved" value="{{if .Story.Saved}}0{{else}}1{{end}}">
+        <input type="hidden" name="return_to" value="{{.SaveReturnTo}}">
+        <button class="btn btn-sm{{if .Story.Saved}} btn-saved{{end}}" type="submit">{{if .Story.Saved}}Unsave{{else}}Save{{end}}</button>
+      </form>
+    </div>
+  </div>
+
+  {{if .Notice}}
+  <div class="reader-notice{{if .Notice.Blocked}} reader-notice-blocked{{end}}" role="status">
+    <h3 class="reader-notice-title">{{.Notice.Title}}</h3>
+    <p class="reader-notice-message">{{.Notice.Message}}</p>
+    <div class="reader-notice-actions">
+      {{if .OutboundURL}}
+      <a class="btn btn-primary" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
+      {{end}}
+      <a class="btn" href="{{.StoryURL}}" data-pane-summary-link>&larr; Summary</a>
+    </div>
+  </div>
+  {{else}}
+  <div class="reader-body reading-pane-body">
+    {{range .Blocks}}
+      {{- if eq .Kind "heading" -}}
+        {{- if eq .Level 2}}
+          <h2>{{.Text}}</h2>
+        {{- else if eq .Level 3}}
+          <h3>{{.Text}}</h3>
+        {{- else}}
+          <h4>{{.Text}}</h4>
+        {{- end}}
+      {{- else if eq .Kind "paragraph"}}
+        <p>{{.Text}}</p>
+      {{- else if eq .Kind "blockquote"}}
+        <blockquote><p>{{.Text}}</p></blockquote>
+      {{- else if eq .Kind "list"}}
+        {{- if .Ordered}}
+        <ol>
+          {{range .Items}}<li>{{.}}</li>{{end}}
+        </ol>
+        {{- else}}
+        <ul>
+          {{range .Items}}<li>{{.}}</li>{{end}}
+        </ul>
+        {{- end}}
+      {{- end -}}
+    {{end}}
+  </div>
+
+  <footer class="reader-attribution">
+    <p class="reader-attribution-text">
+      Originally published{{if .Article.SourceName}} by <strong>{{.Article.SourceName}}</strong>{{end}}{{if .Domain}} (<code>{{.Domain}}</code>){{end}}.
+      OpenLede fetched this article live for in-app reading and did not store its text.
+    </p>
+    <div class="reader-attribution-actions">
+      <a class="btn btn-sm" href="{{.StoryURL}}" data-pane-summary-link>&larr; Summary</a>
+      {{if .OutboundURL}}
+      <a class="btn btn-sm btn-primary" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open original article &nearr;</a>
+      {{end}}
+    </div>
+  </footer>
+  {{end}}
+</div>
+{{end}}

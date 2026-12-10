@@ -130,7 +130,15 @@
           data-story-saved="{{if .Saved}}1{{else}}0{{end}}"
           data-select-url="{{.SelectURL}}"
           data-pane-url="{{.PaneURL}}"
-          data-canonical-url="/stories/{{.ID}}">
+          data-canonical-url="/stories/{{.ID}}"{{if .PrimaryReaderURL}}
+          data-reader-url="{{.PrimaryReaderURL}}"{{end}}>
+          <div class="story-card-mobile-eyebrow">
+            {{- if .HasOpenCopy}}<span class="pill open-copy">Open copy</span>{{end -}}
+            <span class="story-card-source-summary">
+              {{- if .PrimarySource}}{{.PrimarySource}}{{if gt .OtherSourceCount 0}} &middot; +{{.OtherSourceCount}} {{if eq .OtherSourceCount 1}}source{{else}}sources{{end}}{{end}}{{else if .Articles}}{{(index .Articles 0).SourceName}}{{else}}0 sources{{end -}}
+            </span>
+            {{- if .ProviderLabel}}<span class="story-provider{{if .IsLLMProvider}} is-llm{{end}}" title="Summarized via {{.Provider}}">{{.ProviderLabel}}</span>{{end -}}
+          </div>
           <h3 class="story-title">
             {{- if .IsUpdate}}<span class="pill update-badge">Update</span> {{end -}}
             {{- if .Saved}}<span class="pill saved-badge">Saved</span> {{end -}}
@@ -140,35 +148,56 @@
           <p class="story-brief">{{.BriefSummary}}</p>
           <div class="story-queue-meta">
             <span class="story-queue-sources">
-              {{- if .Articles}}{{(index .Articles 0).SourceName}} &middot; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}}{{else}}0 sources{{end -}}
+              {{- if .PrimarySource}}{{.PrimarySource}} &middot; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}}{{else if .Articles}}{{(index .Articles 0).SourceName}} &middot; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}}{{else}}0 sources{{end -}}
             </span>
             <span class="story-queue-indicators">
               {{- if .ProviderLabel}}<span class="story-provider{{if .IsLLMProvider}} is-llm{{end}}" title="Summarized via {{.Provider}}">{{.ProviderLabel}}</span>{{end -}}
               {{- if .ReadAt}}<span class="story-read-indicator">&#10003; Read</span>{{end -}}
+              {{- if .PrimaryReaderURL}}<a class="queue-reader-link" href="{{.PrimaryReaderURL}}" data-queue-reader="{{.ID}}" data-reader-url="{{.PrimaryReaderURL}}">Reader &rarr;</a>{{end -}}
             </span>
           </div>
           <div class="story-meta">
-            <a href="/stories/{{.ID}}"><strong>Detailed summary &amp; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>
-            {{if .ProviderLabel}}<span>&middot;</span><span class="story-provider{{if .IsLLMProvider}} is-llm{{end}}" title="Summarized via {{.Provider}}">{{.ProviderLabel}}</span>{{end}}
-            {{range .Articles}}
-              <span>&middot;</span>
-              <a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.SourceName}}</a>
-              {{if .AllowCopy}}
-                <span class="pill open-copy">Open copy{{if .License}} ({{.License}}){{end}}</span>
-              {{end}}
+            <div class="story-card-actions-bar">
+              <div class="story-primary-actions">
+                {{if .PrimaryReaderURL}}
+                <a class="btn btn-sm{{if not .ReadAt}} btn-primary{{end}} story-reader-cta" href="{{.PrimaryReaderURL}}">Reader View</a>
+                {{end}}
+                <a class="btn btn-sm story-summary-cta" href="/stories/{{.ID}}">Summary{{if gt (len .Articles) 1}} ({{len .Articles}}){{end}}</a>
+              </div>
+              <span class="story-actions">
+                <form class="inline-form" method="post" action="/stories/{{.ID}}/read" data-story-action-form data-story-action="read" data-story-id="{{.ID}}">
+                  <input type="hidden" name="read" value="{{if .ReadAt}}0{{else}}1{{end}}">
+                  <input type="hidden" name="return_to" value="{{.ReadReturnTo}}">
+                  <button class="btn btn-sm" type="submit">{{if .ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
+                </form>
+                <form class="inline-form" method="post" action="/stories/{{.ID}}/save" data-story-action-form data-story-action="save" data-story-id="{{.ID}}">
+                  <input type="hidden" name="saved" value="{{if .Saved}}0{{else}}1{{end}}">
+                  <input type="hidden" name="return_to" value="{{.SaveReturnTo}}">
+                  <button class="btn btn-sm{{if .Saved}} btn-saved{{end}}" type="submit">{{if .Saved}}Unsave{{else}}Save{{end}}</button>
+                </form>
+              </span>
+            </div>
+            {{if gt (len .ReadableSources) 1}}
+            <details class="card-alt-sources">
+              <summary>Choose source for Reader View ({{len .ReadableSources}})</summary>
+              <div class="card-alt-sources-list">
+                {{range .ReadableSources}}
+                <a class="pill" href="{{.ReaderURL}}">{{.SourceName}}{{if .AllowCopy}} &middot; Open copy{{end}}</a>
+                {{end}}
+              </div>
+            </details>
             {{end}}
-            <span class="story-actions">
-              <form class="inline-form" method="post" action="/stories/{{.ID}}/read" data-story-action-form data-story-action="read" data-story-id="{{.ID}}">
-                <input type="hidden" name="read" value="{{if .ReadAt}}0{{else}}1{{end}}">
-                <input type="hidden" name="return_to" value="{{.ReadReturnTo}}">
-                <button class="btn btn-sm" type="submit">{{if .ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
-              </form>
-              <form class="inline-form" method="post" action="/stories/{{.ID}}/save" data-story-action-form data-story-action="save" data-story-id="{{.ID}}">
-                <input type="hidden" name="saved" value="{{if .Saved}}0{{else}}1{{end}}">
-                <input type="hidden" name="return_to" value="{{.SaveReturnTo}}">
-                <button class="btn btn-sm{{if .Saved}} btn-saved{{end}}" type="submit">{{if .Saved}}Unsave{{else}}Save{{end}}</button>
-              </form>
-            </span>
+            <div class="story-tablet-links">
+              <a href="/stories/{{.ID}}"><strong>Detailed summary &amp; {{len .Articles}} {{if eq (len .Articles) 1}}source{{else}}sources{{end}} &rarr;</strong></a>
+              {{if .ProviderLabel}}<span>&middot;</span><span class="story-provider{{if .IsLLMProvider}} is-llm{{end}}" title="Summarized via {{.Provider}}">{{.ProviderLabel}}</span>{{end}}
+              {{range .Articles}}
+                <span>&middot;</span>
+                <a href="{{outboundURL .}}" target="_blank" rel="noopener noreferrer">{{.SourceName}}</a>
+                {{if .AllowCopy}}
+                  <span class="pill open-copy">Open copy{{if .License}} ({{.License}}){{end}}</span>
+                {{end}}
+              {{end}}
+            </div>
           </div>
         </article>
         {{end}}
@@ -176,7 +205,7 @@
       {{end}}
     </div>
     <div class="queue-shortcuts-hint" data-shortcuts-hint hidden>
-      <kbd>j</kbd>/<kbd>k</kbd> next &middot; <kbd>m</kbd> mark read &middot; <kbd>s</kbd> save &middot; <kbd>r</kbd> reader
+      <kbd>j</kbd>/<kbd>k</kbd> next &middot; <kbd>m</kbd> mark read &middot; <kbd>s</kbd> save &middot; <kbd>r</kbd> toggle reader
     </div>
     {{else if or .SelectedTopic .SelectedFilter}}
       <div class="empty">
@@ -212,10 +241,24 @@
 
 {{define "reading_pane"}}
 {{if .}}
-<div class="reading-pane-inner" data-reading-pane-story="{{.Story.ID}}">
+<div class="reading-pane-inner" data-reading-pane-story="{{.Story.ID}}" data-reading-pane-mode="summary"{{if .PrimaryReaderURL}} data-pane-primary-reader="{{.PrimaryReaderURL}}"{{end}}>
   <div class="reading-pane-eyebrow">
-    <a class="topic-link" href="{{.TopicURL}}">{{.Topic}}</a>
-    <span class="reading-pane-counter" data-pane-counter>Story {{.Index}} of {{.Total}}</span>
+    <div class="reading-pane-eyebrow-meta">
+      <a class="topic-link" href="{{.TopicURL}}">{{.Topic}}</a>
+      <span class="reading-pane-counter" data-pane-counter>Story {{.Index}} of {{.Total}}</span>
+    </div>
+    <div class="reading-pane-eyebrow-controls">
+      {{if .PrimaryReaderURL}}
+      <div class="mode-switcher" role="group" aria-label="Reading mode">
+        <span class="mode-tab active" aria-current="page">Summary</span>
+        <a class="mode-tab" href="{{.PrimaryReaderURL}}" data-pane-reader-link data-reader-url="{{.PrimaryReaderURL}}">Reader View</a>
+      </div>
+      {{end}}
+      {{if .PrimaryOutboundURL}}
+      <a class="btn btn-sm" href="{{.PrimaryOutboundURL}}" target="_blank" rel="noopener noreferrer">Open &nearr;</a>
+      {{end}}
+      <a class="btn btn-sm" href="{{.StoryURL}}">Full page</a>
+    </div>
   </div>
 
   <h2 class="story-title reading-pane-title">
@@ -241,9 +284,9 @@
         <button class="btn btn-sm{{if .Story.Saved}} btn-saved{{end}}" type="submit">{{if .Story.Saved}}Unsave{{else}}Save{{end}}</button>
       </form>
       {{if .PrimaryReaderURL}}
-      <a class="btn btn-sm btn-primary" href="{{.PrimaryReaderURL}}" data-pane-reader-link>Reader View</a>
+      <a class="btn btn-sm btn-primary" href="{{.PrimaryReaderURL}}" data-pane-reader-link data-reader-url="{{.PrimaryReaderURL}}">Reader View</a>
       {{else}}
-      <a class="btn btn-sm btn-primary" href="{{.StoryURL}}" data-pane-reader-link>Open Story</a>
+      <a class="btn btn-sm btn-primary" href="{{.StoryURL}}">Open Story</a>
       {{end}}
     </div>
   </div>
@@ -270,7 +313,7 @@
           </div>
           <div class="source-item-actions">
             {{if .ReaderURL}}
-            <a class="btn btn-sm" href="{{.ReaderURL}}">Reader View</a>
+            <a class="btn btn-sm" href="{{.ReaderURL}}" data-pane-reader-source data-reader-url="{{.ReaderURL}}">Reader View</a>
             {{end}}
             {{if .OutboundURL}}
             <a class="btn btn-sm" href="{{.OutboundURL}}" target="_blank" rel="noopener noreferrer">Open &nearr;</a>
