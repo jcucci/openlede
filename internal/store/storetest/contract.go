@@ -927,6 +927,9 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 		if err := repoA.SetOnboardingSkipped(ctx, true); err != nil {
 			t.Fatalf("A SetOnboardingSkipped: %v", err)
 		}
+		if err := repoA.SetHideRead(ctx, true); err != nil {
+			t.Fatalf("A SetHideRead: %v", err)
+		}
 
 		rtA, err := repoA.GetRuntimeStatus(ctx)
 		if err != nil || rtA.LastRun == nil || rtA.LastRun.AI == nil || rtA.LastRun.AI.FallbackCount != 2 || len(rtA.LastRun.AI.Fallbacks) != 1 {
@@ -947,6 +950,18 @@ func RunRepositoryContract(t *testing.T, newRepo func(t *testing.T) store.Reposi
 		}
 		if skippedB, err := repoB.GetOnboardingSkipped(ctx); err != nil || skippedB {
 			t.Fatalf("B must not inherit A's onboarding skipped state, got (%v, %v)", skippedB, err)
+		}
+		if hideA, err := repoA.GetHideRead(ctx); err != nil || !hideA {
+			t.Fatalf("A GetHideRead expected true, got (%v, %v)", hideA, err)
+		}
+		if hideB, err := repoB.GetHideRead(ctx); err != nil || hideB {
+			t.Fatalf("B must not inherit A's hide_read state, got (%v, %v)", hideB, err)
+		}
+		if err := repoA.SetHideRead(ctx, false); err != nil {
+			t.Fatalf("A SetHideRead(false): %v", err)
+		}
+		if hideA, err := repoA.GetHideRead(ctx); err != nil || hideA {
+			t.Fatalf("A GetHideRead expected false after clear, got (%v, %v)", hideA, err)
 		}
 		// SeedFromConfig on A must not mark B as seeded.
 		cfg := config.Default()

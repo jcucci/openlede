@@ -12,6 +12,8 @@
   var activeTopic = workspace.getAttribute("data-edition-topic") || "";
   var editionDate = workspace.getAttribute("data-edition-date") || "";
   var clearFilterURL = workspace.getAttribute("data-clear-filter-url") || "/";
+  var hideReadEnabled = workspace.getAttribute("data-hide-read") === "1";
+  var hideReadReturnTo = workspace.getAttribute("data-hide-read-return-to") || "/";
   var paneCache = Object.create(null);
   var activeController = null;
   var paneFetchSeq = 0;
@@ -150,6 +152,58 @@
     return url;
   }
 
+  function pruneAutoReadCards(exceptCard) {
+    if (activeFilter !== "unread") {
+      return;
+    }
+    var cards = getCards();
+    for (var i = 0; i < cards.length; i++) {
+      var c = cards[i];
+      if (c === exceptCard) {
+        continue;
+      }
+      if (c.getAttribute("data-auto-read") === "1" && c.getAttribute("data-story-read") === "1") {
+        removeCardForFilter(c, c.getAttribute("data-story-id") || "", { keepSelection: true });
+      }
+    }
+  }
+
+  function syncInlineReaderAutoRead(card, pane, countSeq) {
+    if (!card || !pane) {
+      return;
+    }
+    var paneInner = pane.querySelector("[data-reading-pane-story]");
+    if (!paneInner) {
+      return;
+    }
+    var storyId = card.getAttribute("data-story-id") || "";
+    var isRead = paneInner.getAttribute("data-pane-story-read") === "1";
+    var isSaved = paneInner.getAttribute("data-pane-story-saved") === "1";
+    var wasRead = card.getAttribute("data-story-read") === "1";
+    if (isRead && !wasRead) {
+      delete paneCache[storyId];
+      syncCardState(card, { read: true, saved: isSaved });
+      card.setAttribute("data-auto-read", "1");
+    }
+    if (typeof countSeq === "number" && countSeq < latestCountsSeq) {
+      return;
+    }
+    var allRaw = paneInner.getAttribute("data-counts-all");
+    var unreadRaw = paneInner.getAttribute("data-counts-unread");
+    var savedRaw = paneInner.getAttribute("data-counts-saved");
+    if (allRaw !== null && unreadRaw !== null && savedRaw !== null) {
+      var allNum = parseInt(allRaw, 10);
+      var unreadNum = parseInt(unreadRaw, 10);
+      var savedNum = parseInt(savedRaw, 10);
+      if (!isNaN(allNum) && !isNaN(unreadNum) && !isNaN(savedNum)) {
+        if (typeof countSeq === "number") {
+          latestCountsSeq = countSeq;
+        }
+        syncFilterCounts({ all: allNum, unread: unreadNum, saved: savedNum });
+      }
+    }
+  }
+
   function openReaderInPane(card, readerURL, opts) {
     if (!card || !isSafeLocalURL(readerURL)) {
       return;
@@ -166,7 +220,9 @@
 
     abortActivePaneFetch(pane);
     var reqSeq = paneFetchSeq;
+    var countSeq = ++actionSeq;
     setActiveCard(card);
+    pruneAutoReadCards(card);
     syncQueueReaderState(storyId);
 
     if (opts.scrollCard && typeof card.scrollIntoView === "function") {
@@ -216,6 +272,7 @@
           throw new Error("unexpected reader pane response");
         }
         replacePaneFromDoc(pane, parsed);
+        syncInlineReaderAutoRead(card, pane, countSeq);
         updatePaneCounter();
         activeController = null;
         pane.removeAttribute("aria-busy");
@@ -255,6 +312,7 @@
     abortActivePaneFetch(pane);
     var reqSeq = paneFetchSeq;
     setActiveCard(card);
+    pruneAutoReadCards(card);
     syncQueueReaderState("");
 
     if (opts.scrollCard && typeof card.scrollIntoView === "function") {
@@ -275,6 +333,7 @@
       var cachedDoc = parseValidPaneDocument(paneCache[storyId]);
       if (cachedDoc) {
         replacePaneFromDoc(pane, cachedDoc);
+        updatePaneCounter();
         return;
       }
       delete paneCache[storyId];
@@ -306,6 +365,7 @@
         }
         paneCache[storyId] = htmlText;
         replacePaneFromDoc(pane, parsed);
+        updatePaneCounter();
         activeController = null;
         pane.removeAttribute("aria-busy");
       })
@@ -573,13 +633,43 @@
       emptyDiv.appendChild(msgP);
 
       var clearURL = isSafeLocalURL(clearFilterURL) ? clearFilterURL : "/";
-      var btnP = document.createElement("p");
+      var actionsDiv = document.createElement("div");
+      actionsDiv.className = "empty-actions";
+
       var btnLink = document.createElement("a");
       btnLink.className = "btn";
       btnLink.setAttribute("href", clearURL);
       btnLink.textContent = "Show all stories";
-      btnP.appendChild(btnLink);
-      emptyDiv.appendChild(btnP);
+      actionsDiv.appendChild(btnLink);
+
+      if (hideReadEnabled) {
+        var prefForm = document.createElement("form");
+        prefForm.className = "inline-form";
+        prefForm.method = "post";
+        prefForm.action = "/preferences/hide-read";
+
+        var hideInput = document.createElement("input");
+        hideInput.type = "hidden";
+        hideInput.name = "hide_read";
+        hideInput.value = "0";
+        prefForm.appendChild(hideInput);
+
+        var retInput = document.createElement("input");
+        retInput.type = "hidden";
+        retInput.name = "return_to";
+        retInput.value = isSafeLocalURL(hideReadReturnTo) ? hideReadReturnTo : "/";
+        prefForm.appendChild(retInput);
+
+        var offBtn = document.createElement("button");
+        offBtn.className = "btn";
+        offBtn.type = "submit";
+        offBtn.textContent = "Turn off Hide read";
+        prefForm.appendChild(offBtn);
+
+        actionsDiv.appendChild(prefForm);
+      }
+
+      emptyDiv.appendChild(actionsDiv);
 
       queueCol.appendChild(emptyDiv);
     }
@@ -593,9 +683,11 @@
     }
   }
 
-  function removeCardForFilter(card, storyId) {
+  function removeCardForFilter(card, storyId, opts) {
+    opts = opts || {};
+    var keepSelection = Boolean(opts.keepSelection);
     if (!card) {
-      if (getCards().length === 0) {
+      if (!keepSelection && getCards().length === 0) {
         renderFilteredEmptyState();
       }
       return;
@@ -607,12 +699,16 @@
     var pane = getReadingPane();
     var paneStoryEl = pane ? pane.querySelector("[data-reading-pane-story]") : null;
     var paneStoryID = paneStoryEl ? paneStoryEl.getAttribute("data-reading-pane-story") : "";
-    var wasActive = card.classList.contains("is-active") || (paneStoryID !== "" && paneStoryID === String(storyId));
-    var hadFocus = Boolean(document.activeElement && card.contains(document.activeElement));
+    var wasActive = !keepSelection && (card.classList.contains("is-active") || (paneStoryID !== "" && paneStoryID === String(storyId)));
+    var hadFocus = !keepSelection && Boolean(document.activeElement && card.contains(document.activeElement));
 
     card.setAttribute("data-removing", "1");
     card.classList.add("is-removing");
-    paneCache = Object.create(null);
+    if (keepSelection) {
+      delete paneCache[String(storyId)];
+    } else {
+      paneCache = Object.create(null);
+    }
 
     var remaining = getCards();
     if (remaining.length > 0) {
@@ -625,7 +721,7 @@
       } else {
         updatePaneCounter();
       }
-    } else if (pane) {
+    } else if (pane && !keepSelection) {
       abortActivePaneFetch(pane);
     }
 
@@ -855,6 +951,9 @@
         storyActionSeq[storyId] = seq;
 
         var card = findCardByStoryID(storyId);
+        if (card && !data.read) {
+          card.removeAttribute("data-auto-read");
+        }
         if (!storyMatchesActiveFilter(data)) {
           removeCardForFilter(card, storyId);
           return;

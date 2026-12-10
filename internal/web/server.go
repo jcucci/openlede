@@ -183,6 +183,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /ingest", s.handleRunIngest)
 	mux.HandleFunc("POST /preferences/theme", s.handleSetTheme)
+	mux.HandleFunc("POST /preferences/hide-read", s.handleSetHideRead)
 
 	// Protect all state-changing endpoints against cross-origin CSRF via Fetch Metadata / Origin checks,
 	// then enforce opt-in authentication middleware (pass-through when auth.mode == "none").
@@ -672,7 +673,20 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 	repo := s.storeForRequest(r)
 
 	selectedTopic := strings.TrimSpace(r.URL.Query().Get("topic"))
-	selectedFilter := normalizeEditionFilter(r.URL.Query().Get("filter"))
+	queryFilter := normalizeEditionFilter(r.URL.Query().Get("filter"))
+	hideRead := false
+	if repo != nil {
+		if hr, err := repo.GetHideRead(r.Context()); err == nil {
+			hideRead = hr
+		}
+	}
+	hidingRead := hideRead && queryFilter == ""
+	selectedFilter := queryFilter
+	if hidingRead {
+		selectedFilter = "unread"
+	} else if selectedFilter == "all" {
+		selectedFilter = ""
+	}
 	selectedStoryParam, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("story")), 10, 64)
 	if selectedStoryParam < 0 {
 		selectedStoryParam = 0
@@ -695,7 +709,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 			dateLinks = append(dateLinks, editionDateLink{
 				Date:   item.Date,
 				Active: ed != nil && item.Date == ed.Date,
-				URL:    buildEditionURL("/editions/"+item.Date, selectedTopic, selectedFilter),
+				URL:    buildEditionURL("/editions/"+item.Date, selectedTopic, queryFilter),
 			})
 		}
 	}
@@ -709,7 +723,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 				s.internalError(w, "load blocked domains", err)
 				return
 			}
-			topicPills = buildTopicPills(ed.Stories, basePath, selectedTopic, selectedFilter)
+			topicPills = buildTopicPills(ed.Stories, basePath, selectedTopic, queryFilter)
 		}
 		idxByTopic := make(map[string]int)
 		for _, st := range ed.Stories {
@@ -725,7 +739,9 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 				savedCount++
 			}
 			if selectedFilter == "unread" && st.ReadAt != nil {
-				continue
+				if !(paneOnly && selectedStoryParam > 0 && st.ID == selectedStoryParam) {
+					continue
+				}
 			}
 			if selectedFilter == "saved" && !st.Saved {
 				continue
@@ -762,8 +778,8 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 				}
 				item.ProviderLabel = provLabel
 				item.IsLLMProvider = isLLM
-				item.SelectURL = buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, false)
-				item.PaneURL = buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, st.ID, true)
+				item.SelectURL = buildEditionURLWithStory(basePath, selectedTopic, queryFilter, st.ID, false)
+				item.PaneURL = buildEditionURLWithStory(basePath, selectedTopic, queryFilter, st.ID, true)
 				item.PrimaryReaderURL = firstReaderURL(storyArticles)
 				item.PrimarySource = primarySource
 				item.OtherSourceCount = otherSources
@@ -796,7 +812,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		}
 	}
 
-	currentURL := buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, selectedStoryParam, false)
+	currentURL := buildEditionURLWithStory(basePath, selectedTopic, queryFilter, selectedStoryParam, false)
 
 	var (
 		activeStory      *store.Story
@@ -819,7 +835,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 			if selectedFilter == "unread" && item.ReadAt == nil {
 				readAnchorID = neighborID
 				if selectedStoryParam == item.ID {
-					readBaseURL = buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, neighborID, false)
+					readBaseURL = buildEditionURLWithStory(basePath, selectedTopic, queryFilter, neighborID, false)
 				}
 			}
 			saveBaseURL := currentURL
@@ -827,7 +843,7 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 			if selectedFilter == "saved" && item.Saved {
 				saveAnchorID = neighborID
 				if selectedStoryParam == item.ID {
-					saveBaseURL = buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, neighborID, false)
+					saveBaseURL = buildEditionURLWithStory(basePath, selectedTopic, queryFilter, neighborID, false)
 				}
 			}
 			item.ReadReturnTo = storyAnchorReturnURL(readBaseURL, readAnchorID)
@@ -860,14 +876,14 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 			}
 		}
 		articles := buildStoryArticleViews(activeStory, detector)
-		paneReturnTo := buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, activeStory.ID, false)
+		paneReturnTo := buildEditionURLWithStory(basePath, selectedTopic, queryFilter, activeStory.ID, false)
 		paneReadReturnTo := storyAnchorReturnURL(paneReturnTo, activeStory.ID)
 		if selectedFilter == "unread" && activeStory.ReadAt == nil {
-			paneReadReturnTo = storyAnchorReturnURL(buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, activeNeighborID, false), activeNeighborID)
+			paneReadReturnTo = storyAnchorReturnURL(buildEditionURLWithStory(basePath, selectedTopic, queryFilter, activeNeighborID, false), activeNeighborID)
 		}
 		paneSaveReturnTo := storyAnchorReturnURL(paneReturnTo, activeStory.ID)
 		if selectedFilter == "saved" && activeStory.Saved {
-			paneSaveReturnTo = storyAnchorReturnURL(buildEditionURLWithStory(basePath, selectedTopic, selectedFilter, activeNeighborID, false), activeNeighborID)
+			paneSaveReturnTo = storyAnchorReturnURL(buildEditionURLWithStory(basePath, selectedTopic, queryFilter, activeNeighborID, false), activeNeighborID)
 		}
 		topic := normalizeTopic(activeStory.PrimaryTopic)
 		selectedPane = &readingPaneView{
@@ -906,6 +922,22 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		base.PageScript = editionPageScriptPath
 	}
 
+	allFilterParam := ""
+	clearFilterURL := basePath
+	if hideRead {
+		allFilterParam = "all"
+		clearFilterURL = buildEditionURL(basePath, "", "all")
+	}
+	hideReadToggleFilter := ""
+	if queryFilter == "saved" {
+		hideReadToggleFilter = "saved"
+	}
+	hideReadReturnTo := buildEditionURL(basePath, selectedTopic, hideReadToggleFilter)
+	readCount := topicMatchCount - unreadCount
+	if readCount < 0 {
+		readCount = 0
+	}
+
 	data := struct {
 		baseView
 		ShowOnboardingBanner bool
@@ -915,6 +947,11 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		TopicPills           []topicPill
 		SelectedTopic        string
 		SelectedFilter       string
+		QueryFilter          string
+		HideRead             bool
+		HidingRead           bool
+		ReadCount            int
+		HideReadReturnTo     string
 		SelectedPane         *readingPaneView
 		BasePath             string
 		TopicMatchCount      int
@@ -934,15 +971,20 @@ func (s *Server) renderEdition(w http.ResponseWriter, r *http.Request, ed *store
 		TopicPills:           topicPills,
 		SelectedTopic:        selectedTopic,
 		SelectedFilter:       selectedFilter,
+		QueryFilter:          queryFilter,
+		HideRead:             hideRead,
+		HidingRead:           hidingRead,
+		ReadCount:            readCount,
+		HideReadReturnTo:     hideReadReturnTo,
 		SelectedPane:         selectedPane,
 		BasePath:             basePath,
 		TopicMatchCount:      topicMatchCount,
 		UnreadCount:          unreadCount,
 		SavedCount:           savedCount,
-		AllFilterURL:         buildEditionURL(basePath, selectedTopic, ""),
+		AllFilterURL:         buildEditionURL(basePath, selectedTopic, allFilterParam),
 		UnreadFilterURL:      buildEditionURL(basePath, selectedTopic, "unread"),
 		SavedFilterURL:       buildEditionURL(basePath, selectedTopic, "saved"),
-		ClearFilterURL:       basePath,
+		ClearFilterURL:       clearFilterURL,
 		CurrentURL:           currentURL,
 	}
 	s.render(w, "edition.html", data)
@@ -1945,6 +1987,15 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Query().Get("auto_read") != "0" && st.ReadAt == nil {
+		if _, markErr := repo.SetStoryRead(r.Context(), st.ID, true); markErr != nil {
+			log.Printf("auto-mark-read story %d failed: %v", st.ID, markErr)
+		} else {
+			nowUTC := s.now().UTC()
+			st.ReadAt = &nowUTC
+		}
+	}
+
 	detector, customBlocked, configBlocked, err := s.effectivePaywallState(r.Context(), repo)
 	if err != nil {
 		s.internalError(w, "load blocked domains", err)
@@ -1957,9 +2008,17 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 	readableSources := buildReadableSourceOptions(articles, 0)
 
 	storyURL := fmt.Sprintf("/stories/%d", st.ID)
+	currentURL := storyURL
+	if st.ReadAt == nil && r.URL.Query().Get("auto_read") == "0" {
+		currentURL = appendQueryParams(storyURL, map[string]string{"auto_read": "0"})
+	}
+	readReturnTo := storyURL
+	if st.ReadAt != nil {
+		readReturnTo = appendQueryParams(storyURL, map[string]string{"auto_read": "0"})
+	}
 	editionURL := editionURLForDate(st.EditionDate)
 	flash := formatDomainBlockFlash(r.URL.Query(), knownBlocked)
-	base := s.buildBaseView(r, st.Title, "edition", storyURL, flash)
+	base := s.buildBaseView(r, st.Title, "edition", currentURL, flash)
 	base.LayoutClass = "wrap-reading"
 	data := struct {
 		baseView
@@ -1970,6 +2029,7 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		PrimaryReaderURL string
 		Paragraphs       []string
 		CurrentURL       string
+		ReadReturnTo     string
 		EditionURL       string
 		TopicURL         string
 	}{
@@ -1980,7 +2040,8 @@ func (s *Server) handleStory(w http.ResponseWriter, r *http.Request) {
 		ReadableSources:  readableSources,
 		PrimaryReaderURL: firstReaderURL(articles),
 		Paragraphs:       paras,
-		CurrentURL:       storyURL,
+		CurrentURL:       currentURL,
+		ReadReturnTo:     readReturnTo,
 		EditionURL:       editionURL,
 		TopicURL:         buildEditionURL(editionURL, normalizeTopic(st.PrimaryTopic), ""),
 	}
@@ -2009,6 +2070,7 @@ type readerViewData struct {
 	ReadableSources []readerSourceOption
 	ReadReturnTo    string
 	SaveReturnTo    string
+	Counts          *editionCountTotals
 }
 
 type readerRequestMeta struct {
@@ -2125,6 +2187,17 @@ func (s *Server) handleStoryReader(w http.ResponseWriter, r *http.Request) {
 			"Readable content could not be extracted",
 			"OpenLede could not extract clean article text from this page — it may require JavaScript or use an unsupported layout. You can open the original article directly in a new tab.")
 		return
+	}
+
+	if r.URL.Query().Get("auto_read") != "0" && st.ReadAt == nil {
+		repo := s.storeForRequest(r)
+		if _, markErr := repo.SetStoryRead(r.Context(), st.ID, true); markErr != nil {
+			log.Printf("auto-mark-read reader story %d failed: %v", st.ID, markErr)
+		} else {
+			nowUTC := s.now().UTC()
+			st.ReadAt = &nowUTC
+			meta.story = st
+		}
 	}
 
 	s.renderReaderExtracted(w, r, meta, verdict)
@@ -2261,14 +2334,20 @@ func (s *Server) renderReaderPage(w http.ResponseWriter, r *http.Request, meta r
 	// Avoid redirecting back to meta.readerURL on standalone state toggles, which would
 	// trigger a redundant live upstream fetch to the publisher.
 	readReturnTo := meta.storyURL
-	if meta.story != nil && meta.story.ReadAt == nil {
+	if meta.story != nil && meta.story.ReadAt != nil {
+		readReturnTo = appendQueryParams(meta.storyURL, map[string]string{"auto_read": "0"})
+	} else if meta.story != nil && meta.story.ReadAt == nil {
 		readReturnTo = storyAnchorReturnURL(meta.editionURL, meta.story.ID)
 	}
 	saveReturnTo := meta.storyURL
+	var paneCounts *editionCountTotals
 	if meta.paneOnly {
 		paneReturnTo := safeRedirectTarget(r.URL.Query().Get("return_to"), meta.editionURL)
 		readReturnTo = paneReturnTo
 		saveReturnTo = paneReturnTo
+		if meta.story != nil {
+			paneCounts = computeEditionCountsForReturnTo(r.Context(), s.storeForRequest(r), meta.story.EditionDate, paneReturnTo)
+		}
 	}
 	data := readerViewData{
 		Story:           meta.story,
@@ -2289,6 +2368,7 @@ func (s *Server) renderReaderPage(w http.ResponseWriter, r *http.Request, meta r
 		ReadableSources: meta.readableSources,
 		ReadReturnTo:    readReturnTo,
 		SaveReturnTo:    saveReturnTo,
+		Counts:          paneCounts,
 	}
 	if meta.paneOnly {
 		s.renderFragment(w, statusCode, "reader.html", "reader_pane", data)
@@ -2436,6 +2516,11 @@ func (s *Server) handleSetStoryRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := safeRedirectTarget(r.FormValue("return_to"), fmt.Sprintf("/stories/%d", id))
+	if !read {
+		if u, parseErr := url.Parse(target); parseErr == nil && u.Path == fmt.Sprintf("/stories/%d", id) {
+			target = appendQueryParams(target, map[string]string{"auto_read": "0"})
+		}
+	}
 	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
@@ -3516,6 +3601,27 @@ func (s *Server) handleSetTheme(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
+func (s *Server) handleSetHideRead(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	hide, ok := parseBoolFormValue(r.FormValue("hide_read"))
+	if !ok {
+		http.Error(w, "hide_read must be 0 or 1", http.StatusBadRequest)
+		return
+	}
+	if repo := s.storeForRequest(r); repo != nil {
+		if err := repo.SetHideRead(r.Context(), hide); err != nil {
+			s.internalError(w, "set hide read preference", err)
+			return
+		}
+	}
+	target := safeRedirectTarget(r.FormValue("return_to"), "/")
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
 func parseThemePreference(raw string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case themeLight:
@@ -3602,6 +3708,8 @@ func normalizeTopic(topic string) string {
 
 func normalizeEditionFilter(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "all":
+		return "all"
 	case "unread":
 		return "unread"
 	case "saved":

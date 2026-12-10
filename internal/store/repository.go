@@ -151,6 +151,8 @@ type RuntimeRepository interface {
 	ClearRunningRefresh(ctx context.Context) error
 	GetOnboardingSkipped(ctx context.Context) (bool, error)
 	SetOnboardingSkipped(ctx context.Context, skipped bool) error
+	GetHideRead(ctx context.Context) (bool, error)
+	SetHideRead(ctx context.Context, hide bool) error
 }
 
 // Repository is the storage abstraction used by the ingestion pipeline, web server, and CLI.

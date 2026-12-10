@@ -32,7 +32,7 @@
       {{end}}
       <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/read">
         <input type="hidden" name="read" value="{{if .Story.ReadAt}}0{{else}}1{{end}}">
-        <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+        <input type="hidden" name="return_to" value="{{.ReadReturnTo}}">
         <button class="btn btn-sm" type="submit">{{if .Story.ReadAt}}Mark unread{{else}}Mark read{{end}}</button>
       </form>
       <form class="inline-form" method="post" action="/stories/{{.Story.ID}}/save">

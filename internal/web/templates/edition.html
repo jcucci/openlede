@@ -49,13 +49,21 @@
       {{end}}
     </div>
   </div>
-  <div class="filter-row">
+  <div class="filter-row filter-row-status">
     <span class="filter-label">Status</span>
     <div class="pill-group">
       <a class="pill{{if eq .SelectedFilter ""}} active{{end}}" href="{{.AllFilterURL}}">All <span class="pill-count" data-filter-count="all">{{.TopicMatchCount}}</span></a>
       <a class="pill{{if eq .SelectedFilter "unread"}} active{{end}}" href="{{.UnreadFilterURL}}">Unread <span class="pill-count" data-filter-count="unread">{{.UnreadCount}}</span></a>
       <a class="pill{{if eq .SelectedFilter "saved"}} active{{end}}" href="{{.SavedFilterURL}}">Saved <span class="pill-count" data-filter-count="saved">{{.SavedCount}}</span></a>
     </div>
+    <form class="inline-form hide-read-form" method="post" action="/preferences/hide-read">
+      <input type="hidden" name="hide_read" value="{{if .HideRead}}0{{else}}1{{end}}">
+      <input type="hidden" name="return_to" value="{{.HideReadReturnTo}}">
+      <button class="hide-read-toggle{{if .HideRead}} is-on{{end}}" type="submit" aria-pressed="{{if .HideRead}}true{{else}}false{{end}}" title="{{if .HideRead}}Hiding read stories by default (click to show all){{else}}Automatically hide read stories across visits{{end}}">
+        <span class="hide-read-label">Hide read</span>
+        <span class="toggle-switch-track" aria-hidden="true"><span class="toggle-switch-thumb"></span></span>
+      </button>
+    </form>
   </div>
 </div>
 {{end}}
@@ -65,7 +73,9 @@
   data-edition-filter="{{.SelectedFilter}}"
   data-edition-topic="{{.SelectedTopic}}"
   data-edition-date="{{.Edition.Date}}"
-  data-clear-filter-url="{{.ClearFilterURL}}">
+  data-clear-filter-url="{{.ClearFilterURL}}"
+  data-hide-read="{{if .HideRead}}1{{else}}0{{end}}"
+  data-hide-read-return-to="{{.HideReadReturnTo}}">
   <div class="edition-queue-col">
     <section class="queue-filter-card" aria-label="Edition filters">
       <div class="queue-filter-controls">
@@ -90,7 +100,7 @@
         </div>
         {{if .TopicPills}}
         <form class="queue-filter-field queue-topic-form" method="get" action="{{.BasePath}}" data-topic-form>
-          {{if .SelectedFilter}}<input type="hidden" name="filter" value="{{.SelectedFilter}}">{{end}}
+          {{if .QueryFilter}}<input type="hidden" name="filter" value="{{.QueryFilter}}">{{end}}
           <label class="queue-filter-label" for="queue-topic-select">Topic</label>
           <div class="queue-topic-row">
             <select id="queue-topic-select" class="queue-select" name="topic" data-topic-select>
@@ -113,6 +123,14 @@
           <a class="pill{{if eq .SelectedFilter "unread"}} active{{end}}" href="{{.UnreadFilterURL}}">Unread <span class="pill-count" data-filter-count="unread">{{.UnreadCount}}</span></a>
           <a class="pill{{if eq .SelectedFilter "saved"}} active{{end}}" href="{{.SavedFilterURL}}">Saved <span class="pill-count" data-filter-count="saved">{{.SavedCount}}</span></a>
         </div>
+        <form class="inline-form hide-read-form" method="post" action="/preferences/hide-read">
+          <input type="hidden" name="hide_read" value="{{if .HideRead}}0{{else}}1{{end}}">
+          <input type="hidden" name="return_to" value="{{.HideReadReturnTo}}">
+          <button class="hide-read-toggle{{if .HideRead}} is-on{{end}}" type="submit" aria-pressed="{{if .HideRead}}true{{else}}false{{end}}" title="{{if .HideRead}}Hiding read stories by default (click to show all){{else}}Automatically hide read stories across visits{{end}}">
+            <span class="hide-read-label">Hide read</span>
+            <span class="toggle-switch-track" aria-hidden="true"><span class="toggle-switch-thumb"></span></span>
+          </button>
+        </form>
       </div>
       {{end}}
     </section>
@@ -207,13 +225,27 @@
     <div class="queue-shortcuts-hint" data-shortcuts-hint hidden>
       <kbd>j</kbd>/<kbd>k</kbd> next &middot; <kbd>m</kbd> mark read &middot; <kbd>s</kbd> save &middot; <kbd>r</kbd> toggle reader
     </div>
-    {{else if or .SelectedTopic .SelectedFilter}}
+    {{else if or .SelectedTopic .SelectedFilter .HidingRead}}
       <div class="empty">
         <p>
-          No{{if eq .SelectedFilter "unread"}} unread{{else if eq .SelectedFilter "saved"}} saved{{end}} stories
-          {{if .SelectedTopic}}in <strong>{{.SelectedTopic}}</strong> {{end}}for {{.Edition.Date}}.
+          {{if and .HidingRead (gt .ReadCount 0)}}
+            All {{.ReadCount}} {{if eq .ReadCount 1}}story{{else}}stories{{end}}
+            {{if .SelectedTopic}}in <strong>{{.SelectedTopic}}</strong> {{end}}for {{.Edition.Date}} {{if eq .ReadCount 1}}has{{else}}have{{end}} been read.
+          {{else}}
+            No{{if eq .SelectedFilter "unread"}} unread{{else if eq .SelectedFilter "saved"}} saved{{end}} stories
+            {{if .SelectedTopic}}in <strong>{{.SelectedTopic}}</strong> {{end}}for {{.Edition.Date}}.
+          {{end}}
         </p>
-        <p><a class="btn" href="{{.ClearFilterURL}}">Show all stories</a></p>
+        <div class="empty-actions">
+          <a class="btn" href="{{.ClearFilterURL}}">Show all stories</a>
+          {{if .HideRead}}
+          <form class="inline-form" method="post" action="/preferences/hide-read">
+            <input type="hidden" name="hide_read" value="0">
+            <input type="hidden" name="return_to" value="{{.HideReadReturnTo}}">
+            <button class="btn" type="submit">Turn off Hide read</button>
+          </form>
+          {{end}}
+        </div>
       </div>
     {{else}}
       <div class="empty">

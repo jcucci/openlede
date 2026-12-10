@@ -122,7 +122,15 @@
 {{template "footer" .}}
 
 {{define "reader_pane"}}
-<div class="reading-pane-inner reading-pane-reader" data-reading-pane-story="{{.Story.ID}}" data-reading-pane-mode="reader" data-reader-article="{{.Article.ID}}">
+<div class="reading-pane-inner reading-pane-reader"
+  data-reading-pane-story="{{.Story.ID}}"
+  data-reading-pane-mode="reader"
+  data-reader-article="{{.Article.ID}}"
+  data-pane-story-read="{{if .Story.ReadAt}}1{{else}}0{{end}}"
+  data-pane-story-saved="{{if .Story.Saved}}1{{else}}0{{end}}"{{if .Counts}}
+  data-counts-all="{{.Counts.All}}"
+  data-counts-unread="{{.Counts.Unread}}"
+  data-counts-saved="{{.Counts.Saved}}"{{end}}>
   <div class="reading-pane-eyebrow">
     <div class="reading-pane-eyebrow-meta">
       <a class="topic-link" href="{{.TopicURL}}">{{.Topic}}</a>

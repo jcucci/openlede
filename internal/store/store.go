@@ -904,6 +904,7 @@ const (
 	metaKeyRefreshRequested  = "refresh_requested"
 	metaKeyLastRunStats      = "last_run_stats"
 	metaKeyOnboardingSkipped = "onboarding_skipped"
+	metaKeyHideRead          = "hide_read"
 	metaKeyAggregatorAICfg   = "aggregator_ai_config"
 )
 
@@ -1104,6 +1105,30 @@ func (s *Store) GetOnboardingSkipped(ctx context.Context) (bool, error) {
 func (s *Store) SetOnboardingSkipped(ctx context.Context, skipped bool) error {
 	key := s.userMetaKey(metaKeyOnboardingSkipped)
 	if skipped {
+		_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')`, key)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, key)
+	return err
+}
+
+// GetHideRead reports whether this user enabled auto-hiding read stories on the Daily Edition.
+func (s *Store) GetHideRead(ctx context.Context) (bool, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, s.userMetaKey(metaKeyHideRead)).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(raw) == "1", nil
+}
+
+// SetHideRead persists or clears whether this user hides read stories on the Daily Edition.
+func (s *Store) SetHideRead(ctx context.Context, hide bool) error {
+	key := s.userMetaKey(metaKeyHideRead)
+	if hide {
 		_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')`, key)
 		return err
 	}
