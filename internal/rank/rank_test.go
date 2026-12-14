@@ -53,7 +53,7 @@ func TestNewConfigDefaultsAndInheritance(t *testing.T) {
 	if !ok || lrDiff == nil {
 		t.Fatalf("expected *LLMRanker for anthropic override, got %T", rDiff)
 	}
-	if lrDiff.Name() != "anthropic:claude-haiku-4-5" {
+	if lrDiff.Name() != "anthropic:claude-haiku-5-5" {
 		t.Errorf("expected anthropic default model, got %q", lrDiff.Name())
 	}
 	if lrDiff.Completer.Endpoint != "https://api.anthropic.com" {

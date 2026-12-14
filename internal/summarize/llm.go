@@ -17,11 +17,11 @@ const (
 	defaultOllamaEndpoint    = "http://127.0.0.1:11434"
 	defaultOllamaModel       = "llama3.2"
 	defaultOpenAIEndpoint    = "https://api.openai.com/v1"
-	defaultOpenAIModel       = "gpt-4o-mini"
+	defaultOpenAIModel       = "gpt-6-luna"
 	defaultGeminiEndpoint    = "https://generativelanguage.googleapis.com/v1beta"
-	defaultGeminiModel       = "gemini-2.5-flash"
+	defaultGeminiModel       = "gemini-3.5-flash-lite"
 	defaultAnthropicEndpoint = "https://api.anthropic.com"
-	defaultAnthropicModel    = "claude-haiku-4-5"
+	defaultAnthropicModel    = "claude-haiku-5-5"
 	anthropicAPIVersion      = "2023-06-01"
 )
 
@@ -57,6 +57,21 @@ func DefaultEndpoint(provider string) string {
 	default:
 		return ""
 	}
+}
+
+func normalizeGeminiModel(raw string) string {
+	m := strings.TrimSpace(raw)
+	if len(m) >= len("models/") && strings.EqualFold(m[:len("models/")], "models/") {
+		m = strings.TrimSpace(m[len("models/"):])
+	}
+	if m == "" {
+		return defaultGeminiModel
+	}
+	return m
+}
+
+func anthropicDisableThinking(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "claude-haiku-5")
 }
 
 // DefaultModel returns the default model identifier for a supported LLM provider.
@@ -126,7 +141,9 @@ func NewJSONCompleter(cfg JSONCompleterConfig) *JSONCompleter {
 		endpoint = DefaultEndpoint(provider)
 	}
 	model := strings.TrimSpace(cfg.Model)
-	if model == "" {
+	if provider == "gemini" {
+		model = normalizeGeminiModel(model)
+	} else if model == "" {
 		model = DefaultModel(provider)
 	}
 	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
@@ -156,10 +173,14 @@ func (c *JSONCompleter) resolvedProvider() string {
 }
 
 func (c *JSONCompleter) resolvedModel() string {
+	prov := c.resolvedProvider()
+	if prov == "gemini" {
+		return normalizeGeminiModel(c.Model)
+	}
 	if model := strings.TrimSpace(c.Model); model != "" {
 		return model
 	}
-	return DefaultModel(c.resolvedProvider())
+	return DefaultModel(prov)
 }
 
 // Name returns the normalized "provider:model" identity for this completer.
@@ -322,9 +343,7 @@ func callGeminiJSON(ctx context.Context, client *http.Client, endpoint, model, a
 	if endpoint == "" {
 		endpoint = defaultGeminiEndpoint
 	}
-	if strings.TrimSpace(model) == "" {
-		model = defaultGeminiModel
-	}
+	model = normalizeGeminiModel(model)
 	// Pass API key via header (never in URL query string) so transport errors never leak secrets.
 	reqURL := fmt.Sprintf("%s/models/%s:generateContent", endpoint, url.PathEscape(model))
 	payload := map[string]any{
@@ -405,7 +424,8 @@ func callAnthropicJSON(ctx context.Context, client *http.Client, endpoint, model
 	if apiKey == "" {
 		return JSONCompletionResponse{}, fmt.Errorf("missing API key env var for anthropic provider")
 	}
-	if strings.TrimSpace(model) == "" {
+	model = strings.TrimSpace(model)
+	if model == "" {
 		model = defaultAnthropicModel
 	}
 	maxTokens := req.AnthropicMaxTokens
@@ -420,6 +440,9 @@ func callAnthropicJSON(ctx context.Context, client *http.Client, endpoint, model
 		"messages": []map[string]string{
 			{"role": "user", "content": req.UserPrompt},
 		},
+	}
+	if anthropicDisableThinking(model) {
+		payload["thinking"] = map[string]string{"type": "disabled"}
 	}
 	headers := map[string]string{
 		"x-api-key":         apiKey,

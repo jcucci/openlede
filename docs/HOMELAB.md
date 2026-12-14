@@ -33,7 +33,7 @@ The Portainer stack in [`deploy/portainer/stack.yml`](../deploy/portainer/stack.
 | `OPENLEDE_IMAGE` | `ghcr.io/jcucci/openlede:latest` | Container image tag (pin a release tag like `ghcr.io/jcucci/openlede:v0.2.0` if preferred). |
 | `OPENLEDE_AI_PROVIDER` | `extractive` | Summarizer provider: `extractive` (offline default), `ollama`, `openai`, `gemini`, or `anthropic`. |
 | `OPENLEDE_AI_ENDPOINT` | *(provider default)* | Custom LLM endpoint (e.g. `http://host.docker.internal:11434` for Ollama on the Docker host, or a LAN IP). |
-| `OPENLEDE_AI_MODEL` | *(provider default)* | Model name (e.g. `llama3.2`, `qwen2.5`, `gpt-4o-mini`, `gemini-2.5-flash`, `claude-haiku-4-5`). |
+| `OPENLEDE_AI_MODEL` | *(provider default)* | Model name (e.g. `llama3.2`, `qwen2.5`, `gpt-6-luna`, `gemini-3.5-flash-lite`, `claude-haiku-5-5`). |
 | `OPENLEDE_AI_API_KEY` | *(empty)* | API key for `openai`, `gemini`, or `anthropic` providers. |
 | `OPENLEDE_AUTH_MODE` | `local` | Authentication mode: `local` (default built-in family accounts with `/setup`), `proxy` (reverse-proxy SSO headers), or `none` (explicit single-user opt-out). |
 | `OPENLEDE_AUTH_SESSION_TTL` | `720h` | Session lifetime for `local` auth mode (default 30 days). |

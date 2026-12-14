@@ -18,12 +18,12 @@ func TestProviderDefaults(t *testing.T) {
 	t.Setenv("TEST_API_KEY", "secret-123")
 
 	oa := New(config.SummarizerConfig{Provider: "openai", APIKeyEnv: "TEST_API_KEY", FallbackToLocal: false}).(*OpenAISummarizer)
-	if oa.Endpoint != "https://api.openai.com/v1" || oa.Model != "gpt-4o-mini" {
+	if oa.Endpoint != "https://api.openai.com/v1" || oa.Model != "gpt-6-luna" {
 		t.Errorf("unexpected openai defaults: endpoint=%q model=%q", oa.Endpoint, oa.Model)
 	}
 
 	gm := New(config.SummarizerConfig{Provider: "gemini", APIKeyEnv: "TEST_API_KEY", FallbackToLocal: false}).(*GeminiSummarizer)
-	if gm.Endpoint != "https://generativelanguage.googleapis.com/v1beta" || gm.Model != "gemini-2.5-flash" {
+	if gm.Endpoint != "https://generativelanguage.googleapis.com/v1beta" || gm.Model != "gemini-3.5-flash-lite" {
 		t.Errorf("unexpected gemini defaults: endpoint=%q model=%q", gm.Endpoint, gm.Model)
 	}
 
@@ -33,12 +33,12 @@ func TestProviderDefaults(t *testing.T) {
 	}
 
 	an := New(config.SummarizerConfig{Provider: "anthropic", APIKeyEnv: "TEST_API_KEY", FallbackToLocal: false}).(*AnthropicSummarizer)
-	if an.Endpoint != "https://api.anthropic.com" || an.Model != "claude-haiku-4-5" || an.APIKey != "secret-123" || an.Name() != "anthropic:claude-haiku-4-5" {
+	if an.Endpoint != "https://api.anthropic.com" || an.Model != "claude-haiku-5-5" || an.APIKey != "secret-123" || an.Name() != "anthropic:claude-haiku-5-5" {
 		t.Errorf("unexpected anthropic defaults: endpoint=%q model=%q apiKey=%q name=%q", an.Endpoint, an.Model, an.APIKey, an.Name())
 	}
 
 	cl := New(config.SummarizerConfig{Provider: "claude", APIKeyEnv: "TEST_API_KEY", FallbackToLocal: false}).(*AnthropicSummarizer)
-	if cl.Endpoint != "https://api.anthropic.com" || cl.Model != "claude-haiku-4-5" || cl.Name() != "anthropic:claude-haiku-4-5" {
+	if cl.Endpoint != "https://api.anthropic.com" || cl.Model != "claude-haiku-5-5" || cl.Name() != "anthropic:claude-haiku-5-5" {
 		t.Errorf("unexpected claude alias defaults: endpoint=%q model=%q name=%q", cl.Endpoint, cl.Model, cl.Name())
 	}
 }
@@ -216,7 +216,7 @@ func TestDetailLevelPropagationAndTargetDetailLevel(t *testing.T) {
 	if got := TargetDetailLevel(fb); got != config.DetailLevelComprehensive {
 		t.Errorf("expected TargetDetailLevel(fallback)=comprehensive, got %q", got)
 	}
-	if fb := New(config.SummarizerConfig{Provider: "anthropic", APIKeyEnv: "TEST_API_KEY", DetailLevel: "comprehensive", FallbackToLocal: true}).(*FallbackSummarizer); TargetProvider(fb) != "anthropic:claude-haiku-4-5" || TargetDetailLevel(fb) != config.DetailLevelComprehensive {
+	if fb := New(config.SummarizerConfig{Provider: "anthropic", APIKeyEnv: "TEST_API_KEY", DetailLevel: "comprehensive", FallbackToLocal: true}).(*FallbackSummarizer); TargetProvider(fb) != "anthropic:claude-haiku-5-5" || TargetDetailLevel(fb) != config.DetailLevelComprehensive {
 		t.Errorf("unexpected anthropic fallback target: provider=%q detail=%q", TargetProvider(fb), TargetDetailLevel(fb))
 	}
 	if got := TargetDetailLevel(nil); got != "" {
@@ -776,6 +776,22 @@ func TestPricingRegistryLookupAndSplitProviderModel(t *testing.T) {
 	if pClaudeOpus, ok := DefaultPricingRegistry().Lookup("anthropic", "claude-opus-4-6"); !ok || pClaudeOpus.InputPer1M != 5.00 || pClaudeOpus.OutputPer1M != 25.00 {
 		t.Errorf("expected built-in pricing for claude-opus-4-6, got (%+v, %v)", pClaudeOpus, ok)
 	}
+	// Current-generation defaults and models resolve with expected rates (including -preview suffix).
+	if pGem35, ok := DefaultPricingRegistry().Lookup("gemini", "gemini-3.5-flash-lite"); !ok || pGem35.InputPer1M != 0.30 || pGem35.OutputPer1M != 2.50 {
+		t.Errorf("expected built-in pricing for gemini-3.5-flash-lite, got (%+v, %v)", pGem35, ok)
+	}
+	if pGem31Pro, ok := DefaultPricingRegistry().Lookup("gemini", "gemini-3.1-pro-preview"); !ok || pGem31Pro.InputPer1M != 2.00 || pGem31Pro.OutputPer1M != 12.00 {
+		t.Errorf("expected built-in pricing for gemini-3.1-pro-preview, got (%+v, %v)", pGem31Pro, ok)
+	}
+	if pGem4H, ok := DefaultPricingRegistry().Lookup("gemini", "gemini-4-hydrogen"); !ok || pGem4H.InputPer1M != 1.50 || pGem4H.OutputPer1M != 7.50 {
+		t.Errorf("expected built-in pricing for gemini-4-hydrogen, got (%+v, %v)", pGem4H, ok)
+	}
+	if pGPT6Luna, ok := DefaultPricingRegistry().Lookup("openai", "gpt-6-luna"); !ok || pGPT6Luna.InputPer1M != 0.10 || pGPT6Luna.OutputPer1M != 0.50 {
+		t.Errorf("expected built-in pricing for gpt-6-luna, got (%+v, %v)", pGPT6Luna, ok)
+	}
+	if pClaude55, ok := DefaultPricingRegistry().Lookup("anthropic", "claude-haiku-5-5"); !ok || pClaude55.InputPer1M != 0.10 || pClaude55.OutputPer1M != 0.50 {
+		t.Errorf("expected built-in pricing for claude-haiku-5-5, got (%+v, %v)", pClaude55, ok)
+	}
 	if _, ok := DefaultPricingRegistry().Lookup("anthropic", "claude-haiku-4-5-custom-unpriced"); ok {
 		t.Errorf("expected unknown custom Claude variant not to falsely match built-in pricing")
 	}
@@ -1235,6 +1251,106 @@ func TestJSONCompleterDefaultsEmptyModelForOllamaAndOpenAI(t *testing.T) {
 	if len(seenModels) != 2 || seenModels[0] != defaultOllamaModel || seenModels[1] != defaultOpenAIModel {
 		t.Errorf("expected defaulted models [%q %q] sent over wire, got %v", defaultOllamaModel, defaultOpenAIModel, seenModels)
 	}
+}
+
+func TestJSONCompleterGeminiNormalizationAndAnthropicThinking(t *testing.T) {
+	t.Run("gemini_defaults_and_strips_models_prefix", func(t *testing.T) {
+		var seenPaths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenPaths = append(seenPaths, r.URL.Path)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{
+					{"content": map[string]any{"parts": []map[string]string{{"text": `{"ok":true}`}}}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		for _, rawModel := range []string{"", "   ", "models/", "models/gemini-3.5-flash-lite", "  MODELS/gemini-3.5-flash-lite  "} {
+			res, err := callGeminiJSON(context.Background(), srv.Client(), srv.URL, rawModel, "test-key", DefaultPricingRegistry(), JSONCompletionRequest{UserPrompt: "hi"})
+			if err != nil {
+				t.Fatalf("callGeminiJSON(%q) failed: %v", rawModel, err)
+			}
+			if res.Provider != "gemini:"+defaultGeminiModel {
+				t.Errorf("callGeminiJSON(%q) provider = %q, want %q", rawModel, res.Provider, "gemini:"+defaultGeminiModel)
+			}
+		}
+		wantPath := "/models/" + defaultGeminiModel + ":generateContent"
+		for i, p := range seenPaths {
+			if p != wantPath {
+				t.Errorf("request[%d] path = %q, want %q", i, p, wantPath)
+			}
+		}
+
+		t.Setenv("TEST_GEMINI_NORM_KEY", "k")
+		gm := New(config.SummarizerConfig{
+			Provider:        "gemini",
+			Model:           "models/gemini-3.8-flash",
+			APIKeyEnv:       "TEST_GEMINI_NORM_KEY",
+			FallbackToLocal: false,
+		}).(*GeminiSummarizer)
+		if gm.Model != "gemini-3.8-flash" || gm.Name() != "gemini:gemini-3.8-flash" {
+			t.Errorf("unexpected normalized GeminiSummarizer: model=%q name=%q", gm.Model, gm.Name())
+		}
+		comp := NewJSONCompleter(JSONCompleterConfig{
+			Provider:  "gemini",
+			Model:     "models/gemini-3.8-flash",
+			APIKeyEnv: "TEST_GEMINI_NORM_KEY",
+		})
+		if comp.Model != "gemini-3.8-flash" || comp.Name() != "gemini:gemini-3.8-flash" {
+			t.Errorf("unexpected normalized Gemini JSONCompleter: model=%q name=%q", comp.Model, comp.Name())
+		}
+	})
+
+	t.Run("anthropic_defaults_and_disables_thinking_only_for_haiku_5", func(t *testing.T) {
+		type captured struct {
+			Model    string            `json:"model"`
+			Thinking map[string]string `json:"thinking"`
+		}
+		var seen []captured
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body captured
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seen = append(seen, body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": []map[string]string{{"type": "text", "text": `{"ok":true}`}},
+			})
+		}))
+		defer srv.Close()
+
+		cases := []struct {
+			inputModel          string
+			wantModel           string
+			wantThinkingDisable bool
+		}{
+			{"", defaultAnthropicModel, true},
+			{"   ", defaultAnthropicModel, true},
+			{"claude-haiku-5-5", "claude-haiku-5-5", true},
+			{"claude-sonnet-5-5", "claude-sonnet-5-5", false},
+			{"claude-opus-5-5", "claude-opus-5-5", false},
+			{"claude-haiku-4-5", "claude-haiku-4-5", false},
+		}
+		for i, tc := range cases {
+			res, err := callAnthropicJSON(context.Background(), srv.Client(), srv.URL, tc.inputModel, "sk-ant-test", DefaultPricingRegistry(), JSONCompletionRequest{UserPrompt: "hi"})
+			if err != nil {
+				t.Fatalf("callAnthropicJSON(%q) failed: %v", tc.inputModel, err)
+			}
+			if res.Provider != "anthropic:"+tc.wantModel {
+				t.Errorf("case %d (%q): provider = %q, want %q", i, tc.inputModel, res.Provider, "anthropic:"+tc.wantModel)
+			}
+			got := seen[i]
+			if got.Model != tc.wantModel {
+				t.Errorf("case %d (%q): wire model = %q, want %q", i, tc.inputModel, got.Model, tc.wantModel)
+			}
+			if tc.wantThinkingDisable {
+				if got.Thinking == nil || got.Thinking["type"] != "disabled" {
+					t.Errorf("case %d (%q): expected thinking.type=disabled, got %+v", i, tc.inputModel, got.Thinking)
+				}
+			} else if got.Thinking != nil {
+				t.Errorf("case %d (%q): expected thinking omitted, got %+v", i, tc.inputModel, got.Thinking)
+			}
+		}
+	})
 }
 
 func TestSummarizersStripNPREmbedBoilerplateFromInputs(t *testing.T) {

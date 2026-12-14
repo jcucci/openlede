@@ -71,10 +71,10 @@ func New(cfg config.SummarizerConfig) Summarizer {
 	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
 	case "ollama":
 		if endpoint == "" {
-			endpoint = "http://127.0.0.1:11434"
+			endpoint = defaultOllamaEndpoint
 		}
 		if model == "" {
-			model = "llama3.2"
+			model = defaultOllamaModel
 		}
 		primary = &OllamaSummarizer{
 			Endpoint:    endpoint,
@@ -85,10 +85,10 @@ func New(cfg config.SummarizerConfig) Summarizer {
 		}
 	case "openai":
 		if endpoint == "" {
-			endpoint = "https://api.openai.com/v1"
+			endpoint = defaultOpenAIEndpoint
 		}
 		if model == "" {
-			model = "gpt-4o-mini"
+			model = defaultOpenAIModel
 		}
 		primary = &OpenAISummarizer{
 			Endpoint:    endpoint,
@@ -100,11 +100,9 @@ func New(cfg config.SummarizerConfig) Summarizer {
 		}
 	case "gemini":
 		if endpoint == "" {
-			endpoint = "https://generativelanguage.googleapis.com/v1beta"
+			endpoint = defaultGeminiEndpoint
 		}
-		if model == "" {
-			model = "gemini-2.5-flash"
-		}
+		model = normalizeGeminiModel(model)
 		primary = &GeminiSummarizer{
 			Endpoint:    endpoint,
 			Model:       model,
@@ -695,7 +693,11 @@ type GeminiSummarizer struct {
 	Pricing     *PricingRegistry
 }
 
-func (g *GeminiSummarizer) Name() string { return "gemini:" + g.Model }
+func (g *GeminiSummarizer) resolvedModel() string {
+	return normalizeGeminiModel(g.Model)
+}
+
+func (g *GeminiSummarizer) Name() string { return "gemini:" + g.resolvedModel() }
 func (g *GeminiSummarizer) SummaryDetailLevel() string {
 	return config.NormalizeDetailLevel(g.DetailLevel)
 }
@@ -704,7 +706,7 @@ func (g *GeminiSummarizer) Summarize(ctx context.Context, topic string, articles
 	if len(articles) == 0 {
 		return Summary{}, nil
 	}
-	res, err := callGeminiJSON(ctx, g.Client, g.Endpoint, g.Model, g.APIKey, g.Pricing, JSONCompletionRequest{
+	res, err := callGeminiJSON(ctx, g.Client, g.Endpoint, g.resolvedModel(), g.APIKey, g.Pricing, JSONCompletionRequest{
 		SystemPrompt: systemPromptFor(g.DetailLevel),
 		UserPrompt:   buildUserPrompt(topic, articles, g.DetailLevel),
 	})
