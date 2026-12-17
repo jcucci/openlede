@@ -104,13 +104,15 @@ func MatchWithEmbeddings(title, body string, tree []store.Interest, sem *Semanti
 
 // FilterActiveMatchedPaths returns the subset of matchedPaths (preserving order, deduplicated)
 // that correspond to enabled interest nodes in tree whose ancestors are also enabled and whose
-// branch is not vetoed by a title exclusion term.
-func FilterActiveMatchedPaths(title string, matchedPaths []string, tree []store.Interest) []string {
+// branch is not vetoed by title or body/excerpt exclusion terms (mirroring evalNode).
+func FilterActiveMatchedPaths(title, body string, matchedPaths []string, tree []store.Interest) []string {
 	if len(matchedPaths) == 0 || len(tree) == 0 {
 		return nil
 	}
 	rawTitle := strings.ToLower(title)
+	rawBody := strings.ToLower(body)
 	normTitle := normalizeText(rawTitle)
+	normBody := normalizeText(rawBody)
 
 	active := make(map[string]struct{})
 	var walk func(nodes []store.Interest)
@@ -119,15 +121,36 @@ func FilterActiveMatchedPaths(title string, matchedPaths []string, tree []store.
 			if !node.Enabled {
 				continue
 			}
-			excluded := false
+			titleExcluded := false
 			for _, ex := range node.Exclude {
 				if containsTerm(rawTitle, normTitle, ex) {
-					excluded = true
+					titleExcluded = true
 					break
 				}
 			}
-			if excluded {
+			if titleExcluded {
 				continue
+			}
+			if rawBody != "" && len(node.Exclude) > 0 {
+				bodyExcluded := false
+				for _, ex := range node.Exclude {
+					if containsTerm(rawBody, normBody, ex) {
+						bodyExcluded = true
+						break
+					}
+				}
+				if bodyExcluded {
+					titleHit := false
+					for _, kw := range node.Keywords {
+						if containsTerm(rawTitle, normTitle, kw) {
+							titleHit = true
+							break
+						}
+					}
+					if !titleHit && !anyDescendantTitleHit(node.Children, rawTitle, normTitle) {
+						continue
+					}
+				}
 			}
 			if p := strings.TrimSpace(node.Path); p != "" {
 				active[p] = struct{}{}

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jcucci/openlede/internal/store"
 )
@@ -428,5 +429,112 @@ func TestInterestsPageHighlightsUncoveredTopicsAndRecommendedSources(t *testing.
 	}
 	if !strings.Contains(rec3.Body.String(), "Add Matching News Sources") {
 		t.Errorf("expected post-catalog-add callout when unadded recommended sources exist")
+	}
+}
+
+func TestInterestsCoverageRespectsCustomFeedStoriesAndDisabledCatalogSources(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nflID, err := st.AddInterest(ctx, &sportsID, "NFL", []string{"nfl"}, nil, 1.4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddInterest(ctx, &nflID, "Cincinnati Bengals", []string{"cincinnati bengals", "bengals"}, nil, 1.9, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Custom non-catalog feed + a recent saved edition story under Sports > NFL > Cincinnati Bengals.
+	customSrcID, err := st.AddSource(ctx, store.Source{
+		Name:    "Custom Bengals Blog",
+		URL:     "https://bengals-fan-blog.example/rss.xml",
+		Kind:    "rss",
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	artID, err := st.UpsertArticle(ctx, store.Article{
+		SourceID:       customSrcID,
+		CanonicalURL:   "https://bengals-fan-blog.example/sunday-win",
+		OriginalURL:    "https://bengals-fan-blog.example/sunday-win",
+		Title:          "Bengals rally for Sunday win",
+		PublishedAt:    now.Add(-24 * time.Hour),
+		PaywallStatus:  "free",
+		ContentHash:    "hash-bengals-1",
+		MatchedTopics:  []string{"Sports > NFL > Cincinnati Bengals"},
+		RelevanceScore: 4.5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEdition(ctx, store.Edition{
+		Date:         "2026-12-16",
+		GeneratedAt:  now.Add(-12 * time.Hour),
+		StoryCount:   1,
+		ArticleCount: 1,
+		Stories: []store.Story{
+			{
+				EditionDate:  "2026-12-16",
+				ClusterKey:   "bengals-win",
+				PrimaryTopic: "Sports > NFL > Cincinnati Bengals",
+				Title:        "Bengals Rally for Sunday Win",
+				BriefSummary: "Cincinnati secured a late victory.",
+				Score:        4.5,
+				Provider:     "extractive",
+				Articles:     []store.Article{{ID: artID}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.nowFunc = func() time.Time { return now }
+	h := srv.Handler()
+
+	// 1. Recent story from custom non-catalog feed covers Sports > NFL > Cincinnati Bengals and its ancestors.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("GET /interests returned %d", rec1.Code)
+	}
+	body1 := rec1.Body.String()
+	if strings.Contains(body1, "No source yet") || strings.Contains(body1, "Add Matching News Sources") {
+		t.Fatalf("expected recent story from custom feed to clear uncovered source warning")
+	}
+
+	// 2. Disable all recommended catalog sources in the DB (simulating a user who intentionally disabled them)
+	// and verify computeInterestSourceCoverage does not count disabled catalog sources as unadded.
+	for _, entry := range srv.sourceCatalog().Recommend([]string{"Sports", "Sports > NFL", "Sports > NFL > Cincinnati Bengals"}, srv.interestCatalog()) {
+		if _, err := st.AddSource(ctx, store.Source{
+			Name:    entry.Source.Name,
+			URL:     entry.Source.URL,
+			Kind:    entry.Source.Kind,
+			Enabled: false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/interests?status=catalog_added&added=1", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /interests?status=catalog_added&added=1 returned %d", rec2.Code)
+	}
+	if strings.Contains(rec2.Body.String(), "Add Matching News Sources") {
+		t.Errorf("expected disabled catalog sources not to trigger un-dismissible recommendation callout")
 	}
 }

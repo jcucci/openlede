@@ -288,15 +288,17 @@ func TestFilterActiveMatchedPaths(t *testing.T) {
 			Enabled: true,
 			Children: []store.Interest{
 				{
-					Name:    "NFL",
-					Path:    "Sports > NFL",
-					Exclude: []string{"soccer"},
-					Enabled: true,
+					Name:     "NFL",
+					Path:     "Sports > NFL",
+					Keywords: []string{"nfl", "quarterback"},
+					Exclude:  []string{"soccer"},
+					Enabled:  true,
 					Children: []store.Interest{
 						{
-							Name:    "Cincinnati Bengals",
-							Path:    "Sports > NFL > Cincinnati Bengals",
-							Enabled: true,
+							Name:     "Cincinnati Bengals",
+							Path:     "Sports > NFL > Cincinnati Bengals",
+							Keywords: []string{"bengals"},
+							Enabled:  true,
 						},
 					},
 				},
@@ -316,7 +318,7 @@ func TestFilterActiveMatchedPaths(t *testing.T) {
 		},
 	}
 
-	got := FilterActiveMatchedPaths("Sunday matchup recap", []string{
+	got := FilterActiveMatchedPaths("Sunday matchup recap", "Bengals win late.", []string{
 		"Sports > NFL > Cincinnati Bengals",
 		"Sports > Rugby > NZ All Blacks",
 		"Sports > Deleted",
@@ -327,12 +329,31 @@ func TestFilterActiveMatchedPaths(t *testing.T) {
 	}
 
 	// Title exclusion on parent vetoes both parent and descendant.
-	vetoed := FilterActiveMatchedPaths("Soccer match recap", []string{
+	vetoed := FilterActiveMatchedPaths("Soccer match recap", "", []string{
 		"Sports > NFL > Cincinnati Bengals",
 		"Sports > NFL",
 		"Sports",
 	}, tree)
 	if len(vetoed) != 1 || vetoed[0] != "Sports" {
 		t.Fatalf("expected title exclusion to veto NFL subtree leaving Sports, got %+v", vetoed)
+	}
+
+	// Body/excerpt exclusion vetoes branch when neither node nor descendant hits title.
+	bodyVetoed := FilterActiveMatchedPaths("Sunday matchup recap", "Premier League soccer highlights.", []string{
+		"Sports > NFL > Cincinnati Bengals",
+		"Sports > NFL",
+		"Sports",
+	}, tree)
+	if len(bodyVetoed) != 1 || bodyVetoed[0] != "Sports" {
+		t.Fatalf("expected body exclusion to veto NFL subtree leaving Sports, got %+v", bodyVetoed)
+	}
+
+	// Explicit descendant title hit rescues body exclusion (mirroring evalNode).
+	rescued := FilterActiveMatchedPaths("Bengals win Sunday thriller", "Soccer fans also watched.", []string{
+		"Sports > NFL > Cincinnati Bengals",
+		"Sports > NFL",
+	}, tree)
+	if len(rescued) != 2 || rescued[0] != "Sports > NFL > Cincinnati Bengals" {
+		t.Fatalf("expected descendant title hit to rescue body exclusion, got %+v", rescued)
 	}
 }

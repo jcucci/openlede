@@ -697,20 +697,29 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		// When an article was ingested in an earlier pass without persisted full text
 		// (AllowCopy=false) and was not re-fetched in this pass (e.g. conditional 304),
 		// re-scoring against only the short RSS excerpt would wipe valid body matches to 0.
-		// Preserve still-active, non-title-excluded topic matches from the original full-text
-		// pass unless the current rescore produces an equal or stronger match.
+		// Preserve still-active, non-excluded topic matches from the original full-text
+		// pass unless the current rescore produces an equal or stronger real interest match.
 		if !hasFullBody && art.RelevanceScore > 0 && len(art.MatchedTopics) > 0 {
-			preserved := topics.FilterActiveMatchedPaths(art.Title, art.MatchedTopics, interestTree)
+			preserved := topics.FilterActiveMatchedPaths(art.Title, body, art.MatchedTopics, interestTree)
 			if len(preserved) > 0 {
 				preservedScore := art.RelevanceScore
 				if len(preserved) < len(art.MatchedTopics) {
 					preservedScore = art.RelevanceScore * float64(len(preserved)) / float64(len(art.MatchedTopics))
-					if p.Cfg.Edition.MinRelevanceScore > 0 && preservedScore < p.Cfg.Edition.MinRelevanceScore {
+					if art.RelevanceScore >= p.Cfg.Edition.MinRelevanceScore && p.Cfg.Edition.MinRelevanceScore > 0 && preservedScore < p.Cfg.Edition.MinRelevanceScore {
 						preservedScore = p.Cfg.Edition.MinRelevanceScore
 					}
 				}
-				if relevanceScore < preservedScore {
-					matchedTopics = mergeTopicPaths(preserved, matchedTopics)
+				isGeneralFallback := len(interestTree) > 0 && m.PrimaryTopic == "General" && len(m.MatchedPaths) == 1
+				effectiveScore := relevanceScore
+				if isGeneralFallback {
+					effectiveScore = 0
+				}
+				if effectiveScore < preservedScore {
+					if isGeneralFallback {
+						matchedTopics = preserved
+					} else {
+						matchedTopics = mergeTopicPaths(preserved, matchedTopics)
+					}
 					relevanceScore = preservedScore
 				}
 			}
@@ -856,12 +865,12 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		},
 	)
 	stats.TopicsRanked = topicsRanked
-	if len(dedupRes.Clusters) > len(clusters) {
-		stats.DroppedByCaps = len(dedupRes.Clusters) - len(clusters)
-	}
 	if rankErr != nil {
 		flushPendingUsages(nil)
 		return stats, rankErr
+	}
+	if len(dedupRes.Clusters) > len(clusters) {
+		stats.DroppedByCaps = len(dedupRes.Clusters) - len(clusters)
 	}
 
 	existingEd, err := p.Store.GetEdition(ctx, editionDate)
