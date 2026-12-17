@@ -4,6 +4,28 @@
 <div class="edition-bar flash-banner" role="status">{{.Flash}}</div>
 {{end}}
 
+{{if .ShowSourceCallout}}
+<section class="card interest-library-callout" aria-label="Recommended sources for your interests">
+  <div class="interest-library-callout-body">
+    <div>
+      <h2 class="topic-heading">Add Matching News Sources</h2>
+      <p class="form-intro">
+        {{if .UncoveredTopics}}
+          {{len .UncoveredTopics}} active {{if eq (len .UncoveredTopics) 1}}topic has{{else}}topics have{{end}} no recent stories or matching curated source yet ({{join .UncoveredPreview ", "}}{{if gt .UncoveredOverflow 0}}, +{{.UncoveredOverflow}} more{{end}}).
+          {{if gt .UnaddedRecommendedCount 0}}{{.UnaddedRecommendedCount}} recommended paywall-free {{if eq .UnaddedRecommendedCount 1}}source is{{else}}sources are{{end}} ready to add.{{end}}
+        {{else}}
+          {{.UnaddedRecommendedCount}} recommended paywall-free {{if eq .UnaddedRecommendedCount 1}}source matches{{else}}sources match{{end}} your interests and can be enabled in one click.
+        {{end}}
+      </p>
+    </div>
+    <div class="interest-library-callout-actions">
+      <a class="btn btn-primary" href="/onboarding/sources">Pick Recommended Sources</a>
+      <a class="btn" href="/sources#curated-sources">Browse All Sources</a>
+    </div>
+  </div>
+</section>
+{{end}}
+
 <section class="card interest-library-callout">
   <div class="interest-library-callout-body">
     <div>
@@ -80,6 +102,9 @@
           <span class="pill">Weight {{printf "%.1f" .Weight}}</span>
           {{if gt .MaxStories 0}}
             <span class="pill" title="Maximum stories per daily edition for this topic">Max {{.MaxStories}}/day</span>
+          {{end}}
+          {{if .NeedsSource}}
+            <a class="pill" href="/onboarding/sources" title="No recent stories or matching curated source configured yet">No source yet</a>
           {{end}}
         </div>
         <div class="interest-actions">

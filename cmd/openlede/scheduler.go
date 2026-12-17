@@ -246,9 +246,26 @@ func logUserRunResult(runCtx context.Context, u store.User, multiUser bool, trig
 		}
 		return
 	}
-	log.Printf("%sedition %s updated (%s): %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped) in %s",
+	log.Printf("%sedition %s updated (%s): %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped%s) in %s",
 		prefix, stats.EditionDate, trigger, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest,
-		stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.Duration.Round(time.Millisecond))
+		stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, formatFunnelLogSuffix(stats), stats.Duration.Round(time.Millisecond))
+}
+
+func formatFunnelLogSuffix(stats pipeline.RunStats) string {
+	var parts []string
+	if stats.RecentArticlesEvaluated > 0 {
+		parts = append(parts, fmt.Sprintf("%d/%d recent eligible", stats.EligibleArticles, stats.RecentArticlesEvaluated))
+	}
+	if prior := stats.PriorArticlesSkipped + stats.PriorStoriesSkipped; prior > 0 {
+		parts = append(parts, fmt.Sprintf("%d prior skipped", prior))
+	}
+	if stats.DroppedByCaps > 0 {
+		parts = append(parts, fmt.Sprintf("%d capped", stats.DroppedByCaps))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return ", " + strings.Join(parts, ", ")
 }
 
 // Run executes the scheduled ingestion loop and (when pollInterval > 0) per-user remote
@@ -659,9 +676,9 @@ func (d *daemonScheduler) runIngestForUsers(ctx context.Context, userFilter stri
 		if err != nil {
 			return err
 		}
-		log.Printf("edition %s ready: %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped, %d fetch errors) in %s",
+		log.Printf("edition %s ready: %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped, %d fetch errors%s) in %s",
 			stats.EditionDate, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest,
-			stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.FetchErrorSkip, stats.Duration.Round(time.Millisecond))
+			stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.FetchErrorSkip, formatFunnelLogSuffix(stats), stats.Duration.Round(time.Millisecond))
 		return nil
 	}
 
@@ -697,9 +714,9 @@ ingestLoop:
 				errMu.Unlock()
 				return
 			}
-			log.Printf("[user %d:%s] edition %s ready: %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped, %d fetch errors) in %s",
+			log.Printf("[user %d:%s] edition %s ready: %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped, %d fetch errors%s) in %s",
 				user.ID, user.ExternalSubject, stats.EditionDate, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest,
-				stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.FetchErrorSkip, stats.Duration.Round(time.Millisecond))
+				stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.FetchErrorSkip, formatFunnelLogSuffix(stats), stats.Duration.Round(time.Millisecond))
 		}(u)
 	}
 	wg.Wait()

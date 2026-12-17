@@ -418,20 +418,26 @@ func (a AIRunStatus) ConfigOnly() AIRunStatus {
 // LastRunStats captures the outcome of the most recent ingestion & edition build pass
 // so both single-process and split-container deployments can display run status in the Web UI.
 type LastRunStats struct {
-	CompletedAt        time.Time    `json:"completed_at"`
-	EditionDate        string       `json:"edition_date"`
-	StoriesBuilt       int          `json:"stories_built"`
-	ArticlesIngest     int          `json:"articles_ingested"`
-	SourcesOK          int          `json:"sources_ok"`
-	SourcesNotModified int          `json:"sources_not_modified,omitempty"`
-	SourcesBackedOff   int          `json:"sources_backed_off,omitempty"`
-	SourcesFailed      int          `json:"sources_failed"`
-	PaywalledSkip      int          `json:"paywalled_skipped"`
-	FetchErrorSkip     int          `json:"fetch_error_skipped"`
-	SummariesReused    int          `json:"summaries_reused"`
-	DurationMs         int64        `json:"duration_ms"`
-	Error              string       `json:"error,omitempty"`
-	AI                 *AIRunStatus `json:"ai,omitempty"`
+	CompletedAt             time.Time    `json:"completed_at"`
+	EditionDate             string       `json:"edition_date"`
+	StoriesBuilt            int          `json:"stories_built"`
+	ArticlesIngest          int          `json:"articles_ingested"`
+	RecentArticlesEvaluated int          `json:"recent_articles_evaluated,omitempty"`
+	EligibleArticles        int          `json:"eligible_articles,omitempty"`
+	PriorArticlesSkipped    int          `json:"prior_articles_skipped,omitempty"`
+	PriorStoriesSkipped     int          `json:"prior_stories_skipped,omitempty"`
+	ClustersBeforeSelection int          `json:"clusters_before_selection,omitempty"`
+	DroppedByCaps           int          `json:"dropped_by_caps,omitempty"`
+	SourcesOK               int          `json:"sources_ok"`
+	SourcesNotModified      int          `json:"sources_not_modified,omitempty"`
+	SourcesBackedOff        int          `json:"sources_backed_off,omitempty"`
+	SourcesFailed           int          `json:"sources_failed"`
+	PaywalledSkip           int          `json:"paywalled_skipped"`
+	FetchErrorSkip          int          `json:"fetch_error_skipped"`
+	SummariesReused         int          `json:"summaries_reused"`
+	DurationMs              int64        `json:"duration_ms"`
+	Error                   string       `json:"error,omitempty"`
+	AI                      *AIRunStatus `json:"ai,omitempty"`
 }
 
 // RuntimeStatus bundles scheduler, refresh coordination, aggregator AI config, and last-run metadata

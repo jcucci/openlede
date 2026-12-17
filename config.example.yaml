@@ -44,6 +44,7 @@ schedule:
 ingest:
   user_agent: "OpenLede/0.1 (+https://github.com/jcucci/openlede; personal news aggregator)"
   timeout_seconds: 15
+  # Can also be overridden via OPENLEDE_MAX_ITEMS_PER_FEED.
   max_items_per_feed: 30
   max_article_age_hours: 48
   fetch_article_pages: true
@@ -111,6 +112,7 @@ embeddings:
   topic_threshold: 0.62
 
 edition:
+  # Can also be overridden via OPENLEDE_MAX_STORIES_PER_DAY.
   max_stories_per_day: 25
   # Global per-interest story cap per daily edition (0 = unlimited; per-interest max_stories overrides
   # still apply, and stories are selected in a balanced way across topics up to max_stories_per_day).

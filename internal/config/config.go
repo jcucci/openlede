@@ -526,6 +526,22 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("OPENLEDE_EMBED_MODEL")); v != "" {
 		cfg.Embeddings.Model = v
 	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_MAX_ITEMS_PER_FEED")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil && n > 0 {
+			cfg.Ingest.MaxItemsPerFeed = n
+		} else {
+			log.Printf("warning: invalid OPENLEDE_MAX_ITEMS_PER_FEED %q (must be integer > 0); ignoring", v)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENLEDE_MAX_STORIES_PER_DAY")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil && n > 0 {
+			cfg.Edition.MaxStoriesPerDay = n
+		} else {
+			log.Printf("warning: invalid OPENLEDE_MAX_STORIES_PER_DAY %q (must be integer > 0); ignoring", v)
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("OPENLEDE_MAX_STORIES_PER_INTEREST")); v != "" {
 		n, err := strconv.Atoi(v)
 		if err == nil && n >= 0 {

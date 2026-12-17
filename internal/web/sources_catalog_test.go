@@ -336,3 +336,97 @@ func TestWebOnboardingStep2RecommendationsBulkSaveAndCSRF(t *testing.T) {
 		t.Errorf("expected 400 for unknown source_id on /onboarding/sources, got %d", badRec.Code)
 	}
 }
+
+func TestInterestsPageHighlightsUncoveredTopicsAndRecommendedSources(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Configure Sports > Rugby and Sports > NFL > Cincinnati Bengals, but only a Rugby/NZ feed (RNZ Sport).
+	sportsID, err := st.AddInterest(ctx, nil, "Sports", []string{"championship"}, nil, 1.0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddInterest(ctx, &sportsID, "Rugby", []string{"rugby"}, nil, 1.4, 0); err != nil {
+		t.Fatal(err)
+	}
+	nflID, err := st.AddInterest(ctx, &sportsID, "NFL", []string{"nfl", "quarterback"}, nil, 1.4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddInterest(ctx, &nflID, "Cincinnati Bengals", []string{"cincinnati bengals", "bengals"}, nil, 1.9, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.AddSource(ctx, store.Source{
+		Name:    "RNZ Sport",
+		URL:     "https://www.rnz.co.nz/rss/sport.xml",
+		Kind:    "rss",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer("OpenLede Test", st, nil, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Before adding an NFL source, /interests should highlight NFL & Cincinnati Bengals as uncovered
+	// (RNZ Sport tagged "Sports" + "Sports > Rugby" must NOT mask missing NFL coverage).
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("GET /interests returned %d", rec1.Code)
+	}
+	body1 := rec1.Body.String()
+	for _, want := range []string{
+		"Add Matching News Sources",
+		"Sports &gt; NFL",
+		"Sports &gt; NFL &gt; Cincinnati Bengals",
+		`href="/onboarding/sources"`,
+		"No source yet",
+	} {
+		if !strings.Contains(body1, want) {
+			t.Errorf("expected /interests to contain %q", want)
+		}
+	}
+
+	// 2. Adding ESPN (NFL) covers both Sports > NFL and Sports > NFL > Cincinnati Bengals -> callout clears.
+	if _, err := st.AddSource(ctx, store.Source{
+		Name:    "ESPN (NFL)",
+		URL:     "https://www.espn.com/espn/rss/nfl/news",
+		Kind:    "rss",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/interests", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /interests after adding NFL source returned %d", rec2.Code)
+	}
+	body2 := rec2.Body.String()
+	if strings.Contains(body2, "No source yet") {
+		t.Errorf("expected no uncovered badges after adding ESPN (NFL)")
+	}
+	if strings.Contains(body2, "Add Matching News Sources") {
+		t.Errorf("expected source gap callout hidden once all active topics are covered")
+	}
+
+	// 3. Even when covered, arriving right after /interests/browse with status=catalog_added&added=1
+	// still offers recommended sources if unadded catalog matches remain.
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/interests?status=catalog_added&added=1", nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("GET /interests?status=catalog_added&added=1 returned %d", rec3.Code)
+	}
+	if !strings.Contains(rec3.Body.String(), "Add Matching News Sources") {
+		t.Errorf("expected post-catalog-add callout when unadded recommended sources exist")
+	}
+}

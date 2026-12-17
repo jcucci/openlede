@@ -279,3 +279,60 @@ func TestMatchWithEmbeddingsSupplementsKeywordsAndHonorsExclusions(t *testing.T)
 		t.Errorf("expected NaN threshold to fall back to default semantic threshold, got %+v", nanRes)
 	}
 }
+
+func TestFilterActiveMatchedPaths(t *testing.T) {
+	tree := []store.Interest{
+		{
+			Name:    "Sports",
+			Path:    "Sports",
+			Enabled: true,
+			Children: []store.Interest{
+				{
+					Name:    "NFL",
+					Path:    "Sports > NFL",
+					Exclude: []string{"soccer"},
+					Enabled: true,
+					Children: []store.Interest{
+						{
+							Name:    "Cincinnati Bengals",
+							Path:    "Sports > NFL > Cincinnati Bengals",
+							Enabled: true,
+						},
+					},
+				},
+				{
+					Name:    "Rugby",
+					Path:    "Sports > Rugby",
+					Enabled: false,
+					Children: []store.Interest{
+						{
+							Name:    "NZ All Blacks",
+							Path:    "Sports > Rugby > NZ All Blacks",
+							Enabled: true,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	got := FilterActiveMatchedPaths("Sunday matchup recap", []string{
+		"Sports > NFL > Cincinnati Bengals",
+		"Sports > Rugby > NZ All Blacks",
+		"Sports > Deleted",
+		"Sports > NFL > Cincinnati Bengals",
+	}, tree)
+	if len(got) != 1 || got[0] != "Sports > NFL > Cincinnati Bengals" {
+		t.Fatalf("expected only active Bengals path, got %+v", got)
+	}
+
+	// Title exclusion on parent vetoes both parent and descendant.
+	vetoed := FilterActiveMatchedPaths("Soccer match recap", []string{
+		"Sports > NFL > Cincinnati Bengals",
+		"Sports > NFL",
+		"Sports",
+	}, tree)
+	if len(vetoed) != 1 || vetoed[0] != "Sports" {
+		t.Fatalf("expected title exclusion to veto NFL subtree leaving Sports, got %+v", vetoed)
+	}
+}
