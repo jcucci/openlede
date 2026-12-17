@@ -1950,13 +1950,18 @@ func (m *memoryWebRepo) SetHideRead(_ context.Context, hide bool) error {
 	m.hideRead = hide
 	return nil
 }
-func (m *memoryWebRepo) SearchStories(_ context.Context, _ store.SearchOptions) ([]store.SearchResult, error) {
+func (m *memoryWebRepo) ListPriorStories(_ context.Context, _, _ string) ([]store.PriorStoryRef, error) {
 	if m.edition == nil {
 		return nil, nil
 	}
-	out := make([]store.SearchResult, 0, len(m.edition.Stories))
+	out := make([]store.PriorStoryRef, 0, len(m.edition.Stories))
 	for _, st := range m.edition.Stories {
-		out = append(out, store.SearchResult{Story: st})
+		out = append(out, store.PriorStoryRef{
+			ID:           st.ID,
+			EditionDate:  st.EditionDate,
+			PrimaryTopic: st.PrimaryTopic,
+			Title:        st.Title,
+		})
 	}
 	return out, nil
 }

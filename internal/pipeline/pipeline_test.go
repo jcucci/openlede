@@ -3859,3 +3859,101 @@ func TestPipelineRescorePreservesBodyMatchAndReplacesBoilerplateExcerpts(t *test
 		t.Fatalf("Pass 3 expected only Cincinnati Bengals story, got %+v (err=%v)", ed3, err)
 	}
 }
+
+func TestPipelineRescoreHonorsExcerptExclusionAndGeneralMatchFallback(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 11, 30, 0, 0, time.UTC)
+
+	const feedETag = `"feed-excl-general-v1"`
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			if r.Header.Get("If-None-Match") == feedETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/rss+xml")
+			w.Header().Set("ETag", feedETag)
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Open Wire</title>
+<item>
+  <title>Weekend stadium notebook</title>
+  <link>%s/notebook</link>
+  <description>Coverage of Sunday stadium attendance and exhibition soccer friendlies across town.</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, now.Add(-1*time.Hour).Format(time.RFC1123Z))
+		case "/notebook":
+			padding := strings.Repeat("Fans gathered early outside the gates ahead of kickoff with crisp winter air. ", 6)
+			fmt.Fprintf(w, `<html><body><article><p>%s</p><p>The Cincinnati Bengals wrapped up their final home stand.</p></article></body></html>`, padding)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Edition.IncludeGeneralMatch = true
+	cfg.Edition.MinRelevanceScore = 1.0
+	cfg.Sources = []config.SourceConfig{{Name: "Open Wire", URL: srv.URL + "/feed.xml"}}
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Cincinnati Bengals", Keywords: []string{"cincinnati bengals"}, Weight: 1.0}, // body match = 1.0 == MinRelevanceScore
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+
+	// Pass 1: body match scores 1.0 under "Cincinnati Bengals".
+	if _, err := pipe.RunOnce(ctx); err != nil {
+		t.Fatalf("Pass 1 RunOnce: %v", err)
+	}
+	ed1, err := st.GetEdition(ctx, "2026-12-14")
+	if err != nil || ed1 == nil || len(ed1.Stories) != 1 || ed1.Stories[0].PrimaryTopic != "Cincinnati Bengals" {
+		t.Fatalf("Pass 1 expected Cincinnati Bengals story, got %+v (err=%v)", ed1, err)
+	}
+
+	// Pass 2 (304): IncludeGeneralMatch=true must NOT replace "Cincinnati Bengals" (score 1.0)
+	// with "General" (score 1.0) or append "General" into MatchedTopics.
+	now = now.Add(1 * time.Hour)
+	if _, err := pipe.RunOnce(ctx); err != nil {
+		t.Fatalf("Pass 2 RunOnce: %v", err)
+	}
+	ed2, err := st.GetEdition(ctx, "2026-12-14")
+	if err != nil || ed2 == nil || len(ed2.Stories) != 1 || ed2.Stories[0].PrimaryTopic != "Cincinnati Bengals" {
+		t.Fatalf("Pass 2 (304) expected preserved Cincinnati Bengals topic, got %+v (err=%v)", ed2, err)
+	}
+	for _, topic := range ed2.Stories[0].Articles[0].MatchedTopics {
+		if topic == "General" {
+			t.Fatalf("Pass 2 must not merge General fallback into real MatchedTopics: %+v", ed2.Stories[0].Articles[0].MatchedTopics)
+		}
+	}
+
+	// Pass 3 (304): Adding an exclude keyword ("soccer") that appears in the stored excerpt
+	// must veto "Cincinnati Bengals" (falling back to "General" only because IncludeGeneralMatch=true).
+	flat, err := st.ListInterestsFlat(ctx, false)
+	if err != nil || len(flat) != 1 {
+		t.Fatalf("ListInterestsFlat: (%+v, %v)", flat, err)
+	}
+	if err := st.UpdateInterest(ctx, flat[0].ID, flat[0].Name, flat[0].Keywords, []string{"soccer"}, flat[0].Weight, 0); err != nil {
+		t.Fatalf("UpdateInterest add exclude: %v", err)
+	}
+	now = now.Add(1 * time.Hour)
+	if _, err := pipe.RunOnce(ctx); err != nil {
+		t.Fatalf("Pass 3 RunOnce: %v", err)
+	}
+	ed3, err := st.GetEdition(ctx, "2026-12-14")
+	if err != nil || ed3 == nil || len(ed3.Stories) != 1 || ed3.Stories[0].PrimaryTopic != "General" {
+		t.Fatalf("Pass 3 expected excerpt exclusion to veto Cincinnati Bengals (falling back to General), got %+v (err=%v)", ed3, err)
+	}
+}

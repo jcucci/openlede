@@ -446,7 +446,9 @@ func (s *Server) computeInterestSourceCoverage(ctx context.Context, repo store.R
 	}
 
 	srcCat := s.sourceCatalog()
-	existingSources, err := repo.ListSources(ctx, true)
+	// Load all configured sources (enabled and disabled) for existingNorm so disabled
+	// catalog feeds are not repeatedly suggested when /onboarding/sources marks them Already added.
+	existingSources, err := repo.ListSources(ctx, false)
 	if err != nil {
 		return cov
 	}
@@ -454,17 +456,23 @@ func (s *Server) computeInterestSourceCoverage(ctx context.Context, repo store.R
 
 	enabledCatalogEntries := make([]catalog.SourceEntry, 0, len(existingSources))
 	for _, src := range existingSources {
+		if !src.Enabled {
+			continue
+		}
 		if entry, ok := srcCat.ByNormalizedURL(src.URL); ok {
 			enabledCatalogEntries = append(enabledCatalogEntries, entry)
 		}
 	}
 
-	// Any topic (or ancestor of a topic) that already produced stories in recent editions
+	// Any topic (or ancestor of a topic) that produced stories in the last 14 days
 	// is considered covered (including via custom non-catalog RSS/Reddit/etc. feeds).
 	coveredByStories := make(map[string]bool)
-	if recent, err := repo.SearchStories(ctx, store.SearchOptions{Limit: 200}); err == nil {
-		for _, res := range recent {
-			cur := strings.TrimSpace(res.Story.PrimaryTopic)
+	nowUTC := s.now().UTC()
+	sinceDate := nowUTC.AddDate(0, 0, -14).Format("2006-01-02")
+	beforeDate := nowUTC.AddDate(0, 0, 2).Format("2006-01-02")
+	if recent, err := repo.ListPriorStories(ctx, sinceDate, beforeDate); err == nil {
+		for _, ref := range recent {
+			cur := strings.TrimSpace(ref.PrimaryTopic)
 			for cur != "" {
 				coveredByStories[cur] = true
 				idx := strings.LastIndex(cur, " > ")
