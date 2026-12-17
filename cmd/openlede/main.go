@@ -551,9 +551,9 @@ func runLoopWithPollInterval(
 			}
 			return
 		}
-		log.Printf("edition %s updated (%s): %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped) in %s",
+		log.Printf("edition %s updated (%s): %d stories (%d summaries cached) from %d articles (%d sources ok, %d failed, %d paywalled skipped%s) in %s",
 			stats.EditionDate, trigger, stats.StoriesBuilt, stats.SummariesReused, stats.ArticlesIngest,
-			stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, stats.Duration.Round(time.Millisecond))
+			stats.SourcesFetched, stats.SourcesFailed, stats.PaywalledSkip, formatFunnelLogSuffix(stats), stats.Duration.Round(time.Millisecond))
 	}
 
 	var pollWG sync.WaitGroup

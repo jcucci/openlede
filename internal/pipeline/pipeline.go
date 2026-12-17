@@ -28,23 +28,27 @@ var ErrAlreadyRunning = errors.New("ingestion run already in progress")
 
 // RunStats reports what happened during an ingestion and edition generation pass.
 type RunStats struct {
-	EditionDate          string
-	SourcesFetched       int
-	SourcesNotModified   int
-	SourcesBackedOff     int
-	SourcesFailed        int
-	ArticlesIngest       int
-	PaywalledSkip        int
-	FetchErrorSkip       int
-	PriorArticlesSkipped int
-	PriorStoriesSkipped  int
-	UpdateStoriesBuilt   int
-	StoriesBuilt         int
-	SummariesReused      int
-	TopicsRanked         int
-	AIFallbacks          int
-	AIStatus             store.AIRunStatus
-	Duration             time.Duration
+	EditionDate             string
+	SourcesFetched          int
+	SourcesNotModified      int
+	SourcesBackedOff        int
+	SourcesFailed           int
+	ArticlesIngest          int
+	RecentArticlesEvaluated int
+	EligibleArticles        int
+	PaywalledSkip           int
+	FetchErrorSkip          int
+	PriorArticlesSkipped    int
+	PriorStoriesSkipped     int
+	ClustersBeforeSelection int
+	DroppedByCaps           int
+	UpdateStoriesBuilt      int
+	StoriesBuilt            int
+	SummariesReused         int
+	TopicsRanked            int
+	AIFallbacks             int
+	AIStatus                store.AIRunStatus
+	Duration                time.Duration
 }
 
 // Pipeline coordinates fetching, paywall/license filtering, topic matching, dedup, and summarization.
@@ -347,19 +351,25 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			stats.AIStatus = aiSnap
 			stats.AIFallbacks = aiSnap.FallbackCount
 			rec := store.LastRunStats{
-				CompletedAt:        p.now().UTC(),
-				EditionDate:        stats.EditionDate,
-				StoriesBuilt:       stats.StoriesBuilt,
-				ArticlesIngest:     stats.ArticlesIngest,
-				SourcesOK:          stats.SourcesFetched,
-				SourcesNotModified: stats.SourcesNotModified,
-				SourcesBackedOff:   stats.SourcesBackedOff,
-				SourcesFailed:      stats.SourcesFailed,
-				PaywalledSkip:      stats.PaywalledSkip,
-				FetchErrorSkip:     stats.FetchErrorSkip,
-				SummariesReused:    stats.SummariesReused,
-				DurationMs:         stats.Duration.Milliseconds(),
-				AI:                 &aiSnap,
+				CompletedAt:             p.now().UTC(),
+				EditionDate:             stats.EditionDate,
+				StoriesBuilt:            stats.StoriesBuilt,
+				ArticlesIngest:          stats.ArticlesIngest,
+				RecentArticlesEvaluated: stats.RecentArticlesEvaluated,
+				EligibleArticles:        stats.EligibleArticles,
+				PriorArticlesSkipped:    stats.PriorArticlesSkipped,
+				PriorStoriesSkipped:     stats.PriorStoriesSkipped,
+				ClustersBeforeSelection: stats.ClustersBeforeSelection,
+				DroppedByCaps:           stats.DroppedByCaps,
+				SourcesOK:               stats.SourcesFetched,
+				SourcesNotModified:      stats.SourcesNotModified,
+				SourcesBackedOff:        stats.SourcesBackedOff,
+				SourcesFailed:           stats.SourcesFailed,
+				PaywalledSkip:           stats.PaywalledSkip,
+				FetchErrorSkip:          stats.FetchErrorSkip,
+				SummariesReused:         stats.SummariesReused,
+				DurationMs:              stats.Duration.Milliseconds(),
+				AI:                      &aiSnap,
 			}
 			if err != nil {
 				rec.Error = err.Error()
@@ -662,6 +672,15 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		if len(body) < len(art.Excerpt) {
 			body = art.Excerpt
 		}
+		hasFullBody := art.FullText != ""
+		if t := transientTextByID[art.ID]; len(t) > len(body) {
+			body = t
+			hasFullBody = true
+		}
+		if t := transientTextByURL[art.CanonicalURL]; len(t) > len(body) {
+			body = t
+			hasFullBody = true
+		}
 		var semOpts *topics.SemanticOptions
 		vec := articleVecs[art.ID]
 		if activeEmbedder != nil && len(vec) > 0 && len(interestVecs) > 0 {
@@ -672,8 +691,33 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			}
 		}
 		m := p.scoreTopics(art.Title, body, interestTree, semOpts)
-		art.MatchedTopics = m.MatchedPaths
-		art.RelevanceScore = m.Score
+		matchedTopics := m.MatchedPaths
+		relevanceScore := m.Score
+
+		// When an article was ingested in an earlier pass without persisted full text
+		// (AllowCopy=false) and was not re-fetched in this pass (e.g. conditional 304),
+		// re-scoring against only the short RSS excerpt would wipe valid body matches to 0.
+		// Preserve still-active, non-title-excluded topic matches from the original full-text
+		// pass unless the current rescore produces an equal or stronger match.
+		if !hasFullBody && art.RelevanceScore > 0 && len(art.MatchedTopics) > 0 {
+			preserved := topics.FilterActiveMatchedPaths(art.Title, art.MatchedTopics, interestTree)
+			if len(preserved) > 0 {
+				preservedScore := art.RelevanceScore
+				if len(preserved) < len(art.MatchedTopics) {
+					preservedScore = art.RelevanceScore * float64(len(preserved)) / float64(len(art.MatchedTopics))
+					if p.Cfg.Edition.MinRelevanceScore > 0 && preservedScore < p.Cfg.Edition.MinRelevanceScore {
+						preservedScore = p.Cfg.Edition.MinRelevanceScore
+					}
+				}
+				if relevanceScore < preservedScore {
+					matchedTopics = mergeTopicPaths(preserved, matchedTopics)
+					relevanceScore = preservedScore
+				}
+			}
+		}
+
+		art.MatchedTopics = matchedTopics
+		art.RelevanceScore = relevanceScore
 		_ = p.Store.UpdateArticleTopics(ctx, art.ID, art.MatchedTopics, art.RelevanceScore)
 		if art.RelevanceScore >= p.Cfg.Edition.MinRelevanceScore {
 			if activeEmbedder != nil && len(vec) > 0 {
@@ -682,6 +726,8 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 			eligible = append(eligible, art)
 		}
 	}
+	stats.RecentArticlesEvaluated = len(activeRecent)
+	stats.EligibleArticles = len(eligible)
 
 	// Step 5: cross-day deduplicate, cluster, and summarize top stories.
 	lookbackDays := p.Cfg.Edition.CrossDayLookbackDays
@@ -728,6 +774,7 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 	})
 	stats.PriorArticlesSkipped = dedupRes.SkippedPriorArticles
 	stats.PriorStoriesSkipped = dedupRes.SkippedPriorStories
+	stats.ClustersBeforeSelection = len(dedupRes.Clusters)
 
 	type pendingAIUsage struct {
 		clusterKey string
@@ -809,6 +856,9 @@ func (p *Pipeline) runOnceLocked(ctx context.Context, markRunning bool) (stats R
 		},
 	)
 	stats.TopicsRanked = topicsRanked
+	if len(dedupRes.Clusters) > len(clusters) {
+		stats.DroppedByCaps = len(dedupRes.Clusters) - len(clusters)
+	}
 	if rankErr != nil {
 		flushPendingUsages(nil)
 		return stats, rankErr
@@ -1058,10 +1108,7 @@ func (p *Pipeline) analyzeCandidate(ctx context.Context, detector *paywall.Detec
 	if len(verdict.ExtractedText) > len(analysisText) {
 		analysisText = verdict.ExtractedText
 	}
-	excerpt := item.Excerpt
-	if excerpt == "" {
-		excerpt = ingest.Truncate(analysisText, 400)
-	}
+	excerpt := chooseArticleExcerpt(item.Excerpt, analysisText)
 
 	match := p.scoreTopics(item.Title, analysisText, interestTree, nil)
 	if match.Score == 0 && !retainZeroMatch {
@@ -1095,6 +1142,67 @@ func (p *Pipeline) analyzeCandidate(ctx context.Context, detector *paywall.Detec
 		analysisText:   analysisText,
 		keywordMatched: match.Score > 0,
 	}
+}
+
+func mergeTopicPaths(primary, extra []string) []string {
+	seen := make(map[string]struct{}, len(primary)+len(extra))
+	out := make([]string, 0, len(primary)+len(extra))
+	for _, p := range primary {
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for _, p := range extra {
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isBoilerplateExcerpt(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if lower == "" || lower == "comments" || lower == "discussion" || lower == "read more" {
+		return true
+	}
+	if strings.HasPrefix(lower, "article url:") && strings.Contains(lower, "comments url:") {
+		return true
+	}
+	return false
+}
+
+// chooseArticleExcerpt returns a concise (<= 400-rune) excerpt for metadata, dedup,
+// and ranking without storing full copyrighted text. It replaces empty or low-signal
+// aggregator boilerplate excerpts (e.g. Lobste.rs "Comments" or hnrss.org "Article URL: ...")
+// with a truncated lead snippet from analysisText when richer text was extracted.
+func chooseArticleExcerpt(feedExcerpt, analysisText string) string {
+	ex := strings.TrimSpace(feedExcerpt)
+	analysis := strings.TrimSpace(analysisText)
+	if ex == "" {
+		return ingest.Truncate(analysis, 400)
+	}
+	if analysis == "" {
+		return ex
+	}
+	candidate := ingest.Truncate(analysis, 400)
+	if isBoilerplateExcerpt(candidate) {
+		return ex
+	}
+	if isBoilerplateExcerpt(ex) {
+		return candidate
+	}
+	if len([]rune(ex)) < 40 && len([]rune(candidate)) > len([]rune(ex)) {
+		return candidate
+	}
+	return ex
 }
 
 func canReuseCachedSummary(cached store.Story, inputHash, targetProvider string) bool {

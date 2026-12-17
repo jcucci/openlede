@@ -102,6 +102,62 @@ func MatchWithEmbeddings(title, body string, tree []store.Interest, sem *Semanti
 	}
 }
 
+// FilterActiveMatchedPaths returns the subset of matchedPaths (preserving order, deduplicated)
+// that correspond to enabled interest nodes in tree whose ancestors are also enabled and whose
+// branch is not vetoed by a title exclusion term.
+func FilterActiveMatchedPaths(title string, matchedPaths []string, tree []store.Interest) []string {
+	if len(matchedPaths) == 0 || len(tree) == 0 {
+		return nil
+	}
+	rawTitle := strings.ToLower(title)
+	normTitle := normalizeText(rawTitle)
+
+	active := make(map[string]struct{})
+	var walk func(nodes []store.Interest)
+	walk = func(nodes []store.Interest) {
+		for _, node := range nodes {
+			if !node.Enabled {
+				continue
+			}
+			excluded := false
+			for _, ex := range node.Exclude {
+				if containsTerm(rawTitle, normTitle, ex) {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				continue
+			}
+			if p := strings.TrimSpace(node.Path); p != "" {
+				active[p] = struct{}{}
+			}
+			if len(node.Children) > 0 {
+				walk(node.Children)
+			}
+		}
+	}
+	walk(tree)
+
+	seen := make(map[string]struct{}, len(matchedPaths))
+	out := make([]string, 0, len(matchedPaths))
+	for _, p := range matchedPaths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, ok := active[p]; !ok {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
 func evalNode(node store.Interest, depth int, rawTitle, rawBody, normTitle, normBody string, sem *SemanticOptions, out *[]nodeMatch) {
 	if !node.Enabled {
 		return

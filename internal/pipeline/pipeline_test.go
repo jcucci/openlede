@@ -3273,6 +3273,13 @@ func TestPipelineBalancedEditionLimitsAndPreSummarizationTrimming(t *testing.T) 
 	if stats.StoriesBuilt != 6 {
 		t.Fatalf("expected 6 stories built, got %d", stats.StoriesBuilt)
 	}
+	if stats.RecentArticlesEvaluated != 12 || stats.EligibleArticles != 12 || stats.ClustersBeforeSelection != 12 || stats.DroppedByCaps != 6 {
+		t.Fatalf("unexpected funnel stats: evaluated=%d eligible=%d clusters=%d dropped_by_caps=%d",
+			stats.RecentArticlesEvaluated, stats.EligibleArticles, stats.ClustersBeforeSelection, stats.DroppedByCaps)
+	}
+	if lr, err := st.GetLastRunStats(ctx); err != nil || lr == nil || lr.DroppedByCaps != 6 || lr.ClustersBeforeSelection != 12 {
+		t.Fatalf("expected persisted LastRunStats funnel metrics, got (%+v, %v)", lr, err)
+	}
 	if counter.calls != 6 {
 		t.Fatalf("expected pre-summarization trimming to invoke Summarize exactly 6 times (not for trimmed clusters), got %d", counter.calls)
 	}
@@ -3708,5 +3715,147 @@ func TestPipelinePersistsAIFallbackDiagnosticsAndRedactsSecrets(t *testing.T) {
 	}
 	if !strings.Contains(string(rawJSON), "[REDACTED]") {
 		t.Errorf("expected redacted marker in persisted AI diagnostics: %s", string(rawJSON))
+	}
+}
+
+func TestPipelineRescorePreservesBodyMatchAndReplacesBoilerplateExcerpts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 11, 30, 0, 0, time.UTC)
+
+	const feedETag = `"feed-body-match-v1"`
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed.xml":
+			if r.Header.Get("If-None-Match") == feedETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/rss+xml")
+			w.Header().Set("ETag", feedETag)
+			fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>Aggregator Feed</title>
+<item>
+  <title>PgBouncer 1.26.2 released with security fixes</title>
+  <link>%s/pgbouncer</link>
+  <description>Comments</description>
+  <pubDate>%s</pubDate>
+</item>
+<item>
+  <title>Weekend recap from Cincinnati</title>
+  <link>%s/bengals-recap</link>
+  <description>Article URL: %s/bengals-recap Comments URL: https://news.ycombinator.com/item?id=999 Points: 50 # Comments: 12</description>
+  <pubDate>%s</pubDate>
+</item>
+</channel></rss>`, srv.URL, now.Add(-2*time.Hour).Format(time.RFC1123Z), srv.URL, srv.URL, now.Add(-1*time.Hour).Format(time.RFC1123Z))
+		case "/pgbouncer":
+			// Keyword "database" appears only after the first 400 characters so it is NOT in the stored excerpt!
+			padding := strings.Repeat("The maintenance release includes numerous connection pooler stability improvements and authentication updates. ", 6)
+			fmt.Fprintf(w, `<html><body><article><p>%s</p><p>Administrators running production database clusters should upgrade promptly.</p></article></body></html>`, padding)
+		case "/bengals-recap":
+			padding := strings.Repeat("Sunday afternoon weather brought heavy winds across the riverfront stadium during the late quarter drive. ", 6)
+			fmt.Fprintf(w, `<html><body><article><p>%s</p><p>The Cincinnati Bengals secured a dramatic victory in the final minute.</p></article></body></html>`, padding)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Storage.SQLitePath = ":memory:"
+	cfg.Sources = []config.SourceConfig{{Name: "Aggregator Feed", URL: srv.URL + "/feed.xml"}} // AllowFullCopy=false
+	cfg.Interests = []config.InterestConfig{
+		{Name: "Technology", Keywords: []string{"database"}, Weight: 1.5},
+		{
+			Name:     "Sports",
+			Keywords: []string{"championship"},
+			Weight:   1.0,
+			Children: []config.InterestConfig{
+				{Name: "Cincinnati Bengals", Keywords: []string{"cincinnati bengals"}, Weight: 1.9},
+			},
+		},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SeedFromConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	pipe := pipeline.New(cfg, st)
+	pipe.Fetcher.AllowPrivateNetworks = true
+	pipe.Now = func() time.Time { return now }
+
+	// Pass 1: Step 4 must use transient full text so body-only matches are NOT wiped to 0,
+	// boilerplate excerpts ("Comments", "Article URL: ...") are replaced with real lead snippets,
+	// and FullText remains empty in SQLite for non-CC sources.
+	stats1, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Pass 1 RunOnce failed: %v", err)
+	}
+	if stats1.StoriesBuilt != 2 {
+		t.Fatalf("Pass 1 expected 2 stories (body-only matches must survive Step 4), got %+v", stats1)
+	}
+
+	ed1, err := st.GetEdition(ctx, "2026-12-14")
+	if err != nil || ed1 == nil || len(ed1.Stories) != 2 {
+		t.Fatalf("GetEdition after Pass 1 unexpected: ed=%+v err=%v", ed1, err)
+	}
+	for _, stry := range ed1.Stories {
+		art := stry.Articles[0]
+		if art.FullText != "" {
+			t.Errorf("non-CC article %q leaked FullText into SQLite", art.Title)
+		}
+		if art.Excerpt == "Comments" || strings.HasPrefix(art.Excerpt, "Article URL:") || len(art.Excerpt) < 50 {
+			t.Errorf("expected boilerplate excerpt replaced for %q, got %q", art.Title, art.Excerpt)
+		}
+		if art.RelevanceScore < 1.0 {
+			t.Errorf("expected preserved relevance score >= 1.0 for %q, got %v", art.Title, art.RelevanceScore)
+		}
+	}
+
+	// Pass 2: Feed returns 304 Not Modified (no transient full text in memory).
+	// Previously matched body-only articles must still survive Step 4 rescore!
+	now = now.Add(2 * time.Hour)
+	stats2, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Pass 2 RunOnce failed: %v", err)
+	}
+	if stats2.SourcesNotModified != 1 || stats2.StoriesBuilt != 2 {
+		t.Fatalf("Pass 2 (304) expected 2 stories preserved, got %+v", stats2)
+	}
+
+	// Pass 3: Pausing Technology must immediately drop the PgBouncer body-matched article
+	// while keeping the active Cincinnati Bengals story.
+	flat, err := st.ListInterestsFlat(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var techID int64
+	for _, it := range flat {
+		if it.Path == "Technology" {
+			techID = it.ID
+			break
+		}
+	}
+	if techID == 0 {
+		t.Fatalf("Technology interest not found")
+	}
+	if found, err := st.SetInterestEnabled(ctx, techID, false); err != nil || !found {
+		t.Fatalf("SetInterestEnabled(false): found=%v err=%v", found, err)
+	}
+	now = now.Add(1 * time.Hour)
+	stats3, err := pipe.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("Pass 3 RunOnce failed: %v", err)
+	}
+	if stats3.StoriesBuilt != 1 {
+		t.Fatalf("Pass 3 expected 1 story after pausing Technology, got %+v", stats3)
+	}
+	ed3, err := st.GetEdition(ctx, "2026-12-14")
+	if err != nil || ed3 == nil || len(ed3.Stories) != 1 || ed3.Stories[0].PrimaryTopic != "Sports > Cincinnati Bengals" {
+		t.Fatalf("Pass 3 expected only Cincinnati Bengals story, got %+v (err=%v)", ed3, err)
 	}
 }

@@ -583,21 +583,27 @@ type searchResultView struct {
 }
 
 type healthLastRun struct {
-	OK                 bool      `json:"ok"`
-	CompletedAt        time.Time `json:"completed_at"`
-	EditionDate        string    `json:"edition_date"`
-	StoriesBuilt       int       `json:"stories_built"`
-	ArticlesIngest     int       `json:"articles_ingested"`
-	SourcesOK          int       `json:"sources_ok"`
-	SourcesNotModified int       `json:"sources_not_modified,omitempty"`
-	SourcesBackedOff   int       `json:"sources_backed_off,omitempty"`
-	SourcesFailed      int       `json:"sources_failed"`
-	PaywalledSkip      int       `json:"paywalled_skipped"`
-	FetchErrorSkip     int       `json:"fetch_error_skipped"`
-	SummariesReused    int       `json:"summaries_reused"`
-	DurationMs         int64     `json:"duration_ms"`
-	AISummarizer       string    `json:"ai_summarizer,omitempty"`
-	AIFallbackCount    int       `json:"ai_fallback_count,omitempty"`
+	OK                      bool      `json:"ok"`
+	CompletedAt             time.Time `json:"completed_at"`
+	EditionDate             string    `json:"edition_date"`
+	StoriesBuilt            int       `json:"stories_built"`
+	ArticlesIngest          int       `json:"articles_ingested"`
+	RecentArticlesEvaluated int       `json:"recent_articles_evaluated,omitempty"`
+	EligibleArticles        int       `json:"eligible_articles,omitempty"`
+	PriorArticlesSkipped    int       `json:"prior_articles_skipped,omitempty"`
+	PriorStoriesSkipped     int       `json:"prior_stories_skipped,omitempty"`
+	ClustersBeforeSelection int       `json:"clusters_before_selection,omitempty"`
+	DroppedByCaps           int       `json:"dropped_by_caps,omitempty"`
+	SourcesOK               int       `json:"sources_ok"`
+	SourcesNotModified      int       `json:"sources_not_modified,omitempty"`
+	SourcesBackedOff        int       `json:"sources_backed_off,omitempty"`
+	SourcesFailed           int       `json:"sources_failed"`
+	PaywalledSkip           int       `json:"paywalled_skipped"`
+	FetchErrorSkip          int       `json:"fetch_error_skipped"`
+	SummariesReused         int       `json:"summaries_reused"`
+	DurationMs              int64     `json:"duration_ms"`
+	AISummarizer            string    `json:"ai_summarizer,omitempty"`
+	AIFallbackCount         int       `json:"ai_fallback_count,omitempty"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -621,19 +627,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			}
 			if rt.LastRun != nil {
 				hlr := healthLastRun{
-					OK:                 rt.LastRun.Error == "",
-					CompletedAt:        rt.LastRun.CompletedAt,
-					EditionDate:        rt.LastRun.EditionDate,
-					StoriesBuilt:       rt.LastRun.StoriesBuilt,
-					ArticlesIngest:     rt.LastRun.ArticlesIngest,
-					SourcesOK:          rt.LastRun.SourcesOK,
-					SourcesNotModified: rt.LastRun.SourcesNotModified,
-					SourcesBackedOff:   rt.LastRun.SourcesBackedOff,
-					SourcesFailed:      rt.LastRun.SourcesFailed,
-					PaywalledSkip:      rt.LastRun.PaywalledSkip,
-					FetchErrorSkip:     rt.LastRun.FetchErrorSkip,
-					SummariesReused:    rt.LastRun.SummariesReused,
-					DurationMs:         rt.LastRun.DurationMs,
+					OK:                      rt.LastRun.Error == "",
+					CompletedAt:             rt.LastRun.CompletedAt,
+					EditionDate:             rt.LastRun.EditionDate,
+					StoriesBuilt:            rt.LastRun.StoriesBuilt,
+					ArticlesIngest:          rt.LastRun.ArticlesIngest,
+					RecentArticlesEvaluated: rt.LastRun.RecentArticlesEvaluated,
+					EligibleArticles:        rt.LastRun.EligibleArticles,
+					PriorArticlesSkipped:    rt.LastRun.PriorArticlesSkipped,
+					PriorStoriesSkipped:     rt.LastRun.PriorStoriesSkipped,
+					ClustersBeforeSelection: rt.LastRun.ClustersBeforeSelection,
+					DroppedByCaps:           rt.LastRun.DroppedByCaps,
+					SourcesOK:               rt.LastRun.SourcesOK,
+					SourcesNotModified:      rt.LastRun.SourcesNotModified,
+					SourcesBackedOff:        rt.LastRun.SourcesBackedOff,
+					SourcesFailed:           rt.LastRun.SourcesFailed,
+					PaywalledSkip:           rt.LastRun.PaywalledSkip,
+					FetchErrorSkip:          rt.LastRun.FetchErrorSkip,
+					SummariesReused:         rt.LastRun.SummariesReused,
+					DurationMs:              rt.LastRun.DurationMs,
 				}
 				if rt.LastRun.AI != nil {
 					hlr.AISummarizer = rt.LastRun.AI.Summarizer
@@ -3321,10 +3333,12 @@ type interestRowView struct {
 	store.Interest
 	ParentPath     string
 	AncestorPaused bool
+	NeedsSource    bool
 }
 
 func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
-	interests, err := s.storeForRequest(r).ListInterestsFlat(r.Context(), false)
+	repo := s.storeForRequest(r)
+	interests, err := repo.ListInterestsFlat(r.Context(), false)
 	if err != nil {
 		s.internalError(w, "list interests", err)
 		return
@@ -3365,14 +3379,39 @@ func (s *Server) handleInterestsPage(w http.ResponseWriter, r *http.Request) {
 			AncestorPaused: ancestorPaused,
 		})
 	}
+	cov := s.computeInterestSourceCoverage(r.Context(), repo, rows)
+	for i := range rows {
+		if cov.NeedsSourceByPath[rows[i].Path] {
+			rows[i].NeedsSource = true
+		}
+	}
+	uncoveredPreview := cov.UncoveredTopics
+	uncoveredOverflow := 0
+	if len(uncoveredPreview) > 4 {
+		uncoveredOverflow = len(uncoveredPreview) - 4
+		uncoveredPreview = uncoveredPreview[:4]
+	}
+	justAddedFromCatalog := r.URL.Query().Get("status") == "catalog_added" && parseNonNegInt(r.URL.Query().Get("added")) > 0
+	showSourceCallout := len(cov.UncoveredTopics) > 0 || (justAddedFromCatalog && cov.UnaddedRecommendedCount > 0)
+
 	base := s.buildBaseView(r, "Interests", "interests", "/interests", formatInterestsFlash(r.URL.Query()))
 	base.LayoutClass = "wrap-wide"
 	data := struct {
 		baseView
-		Interests []interestRowView
+		Interests               []interestRowView
+		ShowSourceCallout       bool
+		UnaddedRecommendedCount int
+		UncoveredTopics         []string
+		UncoveredPreview        []string
+		UncoveredOverflow       int
 	}{
-		baseView:  base,
-		Interests: rows,
+		baseView:                base,
+		Interests:               rows,
+		ShowSourceCallout:       showSourceCallout,
+		UnaddedRecommendedCount: cov.UnaddedRecommendedCount,
+		UncoveredTopics:         cov.UncoveredTopics,
+		UncoveredPreview:        uncoveredPreview,
+		UncoveredOverflow:       uncoveredOverflow,
 	}
 	s.render(w, "interests.html", data)
 }

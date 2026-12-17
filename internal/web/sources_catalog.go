@@ -399,3 +399,118 @@ func (s *Server) renderOnboardingSources(w http.ResponseWriter, r *http.Request,
 	}
 	s.renderStatus(w, statusCode, "onboarding_sources.html", data)
 }
+
+type interestSourceCoverage struct {
+	NeedsSourceByPath       map[string]bool
+	UncoveredTopics         []string
+	UnaddedRecommendedCount int
+}
+
+// interestTopicCoveredByCatalogEntry reports whether a curated source covers interestPath.
+// For specific subtopics (depth >= 2, e.g. "Sports > NFL" or "Sports > NFL > Cincinnati Bengals"),
+// a source must match the topic, a descendant, or a specific (non-root) ancestor so broad
+// root-only feeds (e.g. a rugby feed tagged "Sports") are not treated as covering unrelated sports.
+func interestTopicCoveredByCatalogEntry(interestPath string, entry catalog.SourceEntry) bool {
+	p := strings.TrimSpace(interestPath)
+	if p == "" {
+		return false
+	}
+	isRoot := !strings.Contains(p, " > ")
+	for _, tp := range entry.TopicPaths {
+		if tp == p || strings.HasPrefix(tp, p+" > ") {
+			return true
+		}
+		if !isRoot && strings.Contains(tp, " > ") && strings.HasPrefix(p, tp+" > ") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) computeInterestSourceCoverage(ctx context.Context, repo store.Repository, rows []interestRowView) interestSourceCoverage {
+	cov := interestSourceCoverage{
+		NeedsSourceByPath: make(map[string]bool),
+	}
+	if repo == nil || len(rows) == 0 {
+		return cov
+	}
+
+	activePaths := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if row.Enabled && !row.AncestorPaused {
+			activePaths = append(activePaths, row.Path)
+		}
+	}
+	if len(activePaths) == 0 {
+		return cov
+	}
+
+	srcCat := s.sourceCatalog()
+	existingSources, err := repo.ListSources(ctx, true)
+	if err != nil {
+		return cov
+	}
+	existingNorm := existingNormalizedSourceURLs(existingSources)
+
+	enabledCatalogEntries := make([]catalog.SourceEntry, 0, len(existingSources))
+	for _, src := range existingSources {
+		if entry, ok := srcCat.ByNormalizedURL(src.URL); ok {
+			enabledCatalogEntries = append(enabledCatalogEntries, entry)
+		}
+	}
+
+	// Any topic (or ancestor of a topic) that already produced stories in recent editions
+	// is considered covered (including via custom non-catalog RSS/Reddit/etc. feeds).
+	coveredByStories := make(map[string]bool)
+	if recent, err := repo.SearchStories(ctx, store.SearchOptions{Limit: 200}); err == nil {
+		for _, res := range recent {
+			cur := strings.TrimSpace(res.Story.PrimaryTopic)
+			for cur != "" {
+				coveredByStories[cur] = true
+				idx := strings.LastIndex(cur, " > ")
+				if idx < 0 {
+					break
+				}
+				cur = strings.TrimSpace(cur[:idx])
+			}
+		}
+	}
+
+	recs := srcCat.Recommend(activePaths, s.interestCatalog())
+	unaddedEntries := make([]catalog.SourceEntry, 0, len(recs))
+	for _, rec := range recs {
+		if _, exists := existingNorm[rec.Source.NormalizedURL]; !exists {
+			cov.UnaddedRecommendedCount++
+			unaddedEntries = append(unaddedEntries, rec.Source)
+		}
+	}
+
+	for _, p := range activePaths {
+		if coveredByStories[p] {
+			continue
+		}
+		coveredByConfigured := false
+		for _, entry := range enabledCatalogEntries {
+			if interestTopicCoveredByCatalogEntry(p, entry) {
+				coveredByConfigured = true
+				break
+			}
+		}
+		if coveredByConfigured {
+			continue
+		}
+		hasCatalogOption := false
+		for _, entry := range unaddedEntries {
+			if interestTopicCoveredByCatalogEntry(p, entry) {
+				hasCatalogOption = true
+				break
+			}
+		}
+		if hasCatalogOption {
+			cov.NeedsSourceByPath[p] = true
+			cov.UncoveredTopics = append(cov.UncoveredTopics, p)
+		}
+	}
+
+	return cov
+}

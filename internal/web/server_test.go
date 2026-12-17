@@ -1950,6 +1950,16 @@ func (m *memoryWebRepo) SetHideRead(_ context.Context, hide bool) error {
 	m.hideRead = hide
 	return nil
 }
+func (m *memoryWebRepo) SearchStories(_ context.Context, _ store.SearchOptions) ([]store.SearchResult, error) {
+	if m.edition == nil {
+		return nil, nil
+	}
+	out := make([]store.SearchResult, 0, len(m.edition.Stories))
+	for _, st := range m.edition.Stories {
+		out = append(out, store.SearchResult{Story: st})
+	}
+	return out, nil
+}
 
 func TestServerServesWithNonSQLiteRepository(t *testing.T) {
 	now := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)

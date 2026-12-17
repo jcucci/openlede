@@ -392,7 +392,7 @@ interests:
             weight: 1.9
       - name: "Formula 1"
         description: "Grand Prix weekends, constructors, drivers, and motorsport engineering"
-        keywords: ["formula 1", "formula one", "f1", "grand prix", "fia", "qualifying", "paddock", "constructors championship"]
+        keywords: ["formula 1", "formula one", "f1", "grand prix", "fia", "f1 qualifying", "pole position", "paddock", "constructors championship"]
         weight: 1.5
         children:
           - name: "Alpine"
@@ -472,7 +472,7 @@ interests:
             weight: 1.9
           - name: "Cincinnati Bengals"
             description: "Cincinnati Bengals NFL games, roster moves, and AFC North news"
-            keywords: ["cincinnati bengals", "bengals nfl", "paycor stadium", "who dey"]
+            keywords: ["cincinnati bengals", "bengals", "bengals nfl", "paycor stadium", "who dey"]
             weight: 1.9
           - name: "Cleveland Browns"
             description: "Cleveland Browns NFL games, roster moves, and AFC North news"
@@ -492,7 +492,7 @@ interests:
             weight: 1.9
           - name: "Green Bay Packers"
             description: "Green Bay Packers NFL games, roster moves, and NFC North news"
-            keywords: ["green bay packers", "lambeau field", "packers nfl"]
+            keywords: ["green bay packers", "packers", "lambeau field", "packers nfl"]
             weight: 1.9
           - name: "Houston Texans"
             description: "Houston Texans NFL games, roster moves, and AFC South news"
@@ -562,7 +562,7 @@ interests:
             weight: 1.9
           - name: "Seattle Seahawks"
             description: "Seattle Seahawks NFL games, roster moves, and NFC West news"
-            keywords: ["seattle seahawks", "lumen field", "seahawks nfl"]
+            keywords: ["seattle seahawks", "seahawks", "lumen field", "seahawks nfl"]
             weight: 1.9
           - name: "Tampa Bay Buccaneers"
             description: "Tampa Bay Buccaneers NFL games, roster moves, and NFC South news"
@@ -583,7 +583,7 @@ interests:
         children:
           - name: "Arizona Diamondbacks"
             description: "Arizona Diamondbacks MLB games, trades, and NL West news"
-            keywords: ["arizona diamondbacks", "d-backs", "chase field", "diamondbacks mlb"]
+            keywords: ["arizona diamondbacks", "diamondbacks", "d-backs", "chase field", "diamondbacks mlb"]
             weight: 1.9
           - name: "Athletics"
             description: "Athletics MLB games, roster news, and AL West updates"
@@ -595,7 +595,7 @@ interests:
             weight: 1.9
           - name: "Baltimore Orioles"
             description: "Baltimore Orioles MLB games, prospects, and AL East news"
-            keywords: ["baltimore orioles", "camden yards", "orioles mlb"]
+            keywords: ["baltimore orioles", "orioles", "camden yards", "orioles mlb"]
             weight: 1.9
           - name: "Boston Red Sox"
             description: "Boston Red Sox MLB games, trades, and AL East news"
@@ -603,7 +603,7 @@ interests:
             weight: 1.9
           - name: "Chicago Cubs"
             description: "Chicago Cubs MLB games, trades, and NL Central news"
-            keywords: ["chicago cubs", "wrigley field", "cubs mlb"]
+            keywords: ["chicago cubs", "cubs", "wrigley field", "cubs mlb"]
             weight: 1.9
           - name: "Chicago White Sox"
             description: "Chicago White Sox MLB games, prospects, and AL Central news"
@@ -627,7 +627,7 @@ interests:
             weight: 1.9
           - name: "Houston Astros"
             description: "Houston Astros MLB games, trades, and AL West news"
-            keywords: ["houston astros", "daikin park", "astros mlb"]
+            keywords: ["houston astros", "astros", "daikin park", "astros mlb"]
             weight: 1.9
           - name: "Kansas City Royals"
             description: "Kansas City Royals MLB games, trades, and AL Central news"
@@ -639,15 +639,15 @@ interests:
             weight: 1.9
           - name: "Los Angeles Dodgers"
             description: "Los Angeles Dodgers MLB games, trades, and NL West news"
-            keywords: ["los angeles dodgers", "la dodgers", "dodger stadium", "dodgers mlb"]
+            keywords: ["los angeles dodgers", "la dodgers", "dodgers", "dodger stadium", "dodgers mlb"]
             weight: 1.9
           - name: "Miami Marlins"
             description: "Miami Marlins MLB games, prospects, and NL East news"
-            keywords: ["miami marlins", "loandepot park", "marlins mlb"]
+            keywords: ["miami marlins", "marlins", "loandepot park", "marlins mlb"]
             weight: 1.9
           - name: "Milwaukee Brewers"
             description: "Milwaukee Brewers MLB games, trades, and NL Central news"
-            keywords: ["milwaukee brewers", "american family field", "brewers mlb"]
+            keywords: ["milwaukee brewers", "brewers", "american family field", "brewers mlb"]
             weight: 1.9
           - name: "Minnesota Twins"
             description: "Minnesota Twins MLB games, trades, and AL Central news"
@@ -655,15 +655,15 @@ interests:
             weight: 1.9
           - name: "New York Mets"
             description: "New York Mets MLB games, trades, and NL East news"
-            keywords: ["new york mets", "ny mets", "citi field", "mets mlb"]
+            keywords: ["new york mets", "ny mets", "mets", "citi field", "mets mlb"]
             weight: 1.9
           - name: "New York Yankees"
             description: "New York Yankees MLB games, trades, and AL East news"
-            keywords: ["new york yankees", "ny yankees", "yankee stadium", "bronx bombers"]
+            keywords: ["new york yankees", "ny yankees", "yankees", "yankee stadium", "bronx bombers"]
             weight: 1.9
           - name: "Philadelphia Phillies"
             description: "Philadelphia Phillies MLB games, trades, and NL East news"
-            keywords: ["philadelphia phillies", "citizens bank park", "phillies mlb"]
+            keywords: ["philadelphia phillies", "phillies", "citizens bank park", "phillies mlb"]
             weight: 1.9
           - name: "Pittsburgh Pirates"
             description: "Pittsburgh Pirates MLB games, prospects, and NL Central news"
@@ -671,7 +671,7 @@ interests:
             weight: 1.9
           - name: "San Diego Padres"
             description: "San Diego Padres MLB games, trades, and NL West news"
-            keywords: ["san diego padres", "petco park", "padres mlb"]
+            keywords: ["san diego padres", "padres", "petco park", "padres mlb"]
             weight: 1.9
           - name: "San Francisco Giants"
             description: "San Francisco Giants MLB games, trades, and NL West news"

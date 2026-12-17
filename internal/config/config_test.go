@@ -735,3 +735,37 @@ auth:
 		t.Fatalf("unexpected env override auth config: %+v", envCfg.Auth)
 	}
 }
+
+func TestEditionAndIngestCapEnvOverrides(t *testing.T) {
+	t.Setenv("OPENLEDE_MAX_STORIES_PER_DAY", "40")
+	t.Setenv("OPENLEDE_MAX_STORIES_PER_INTEREST", "4")
+	t.Setenv("OPENLEDE_MAX_ITEMS_PER_FEED", "60")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with cap env overrides failed: %v", err)
+	}
+	if cfg.Edition.MaxStoriesPerDay != 40 {
+		t.Errorf("expected MaxStoriesPerDay=40, got %d", cfg.Edition.MaxStoriesPerDay)
+	}
+	if cfg.Edition.MaxStoriesPerInterest != 4 {
+		t.Errorf("expected MaxStoriesPerInterest=4, got %d", cfg.Edition.MaxStoriesPerInterest)
+	}
+	if cfg.Ingest.MaxItemsPerFeed != 60 {
+		t.Errorf("expected MaxItemsPerFeed=60, got %d", cfg.Ingest.MaxItemsPerFeed)
+	}
+
+	// Invalid values are ignored and defaults preserved.
+	t.Setenv("OPENLEDE_MAX_STORIES_PER_DAY", "0")
+	t.Setenv("OPENLEDE_MAX_ITEMS_PER_FEED", "-5")
+	cfgInvalid, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with invalid cap env failed: %v", err)
+	}
+	if cfgInvalid.Edition.MaxStoriesPerDay != 25 {
+		t.Errorf("expected default MaxStoriesPerDay=25 on invalid override, got %d", cfgInvalid.Edition.MaxStoriesPerDay)
+	}
+	if cfgInvalid.Ingest.MaxItemsPerFeed != 30 {
+		t.Errorf("expected default MaxItemsPerFeed=30 on invalid override, got %d", cfgInvalid.Ingest.MaxItemsPerFeed)
+	}
+}
